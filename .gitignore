@@ -25,3 +25,21 @@ dist-ssr
 
 *venv
 *venv*
+
+.env
+
+
+# --- Visual Studio 관련 ---
+.vs/
+[Bb]in/
+[Obj]/
+*.user
+*.suo
+
+# --- VS Code 관련 ---
+.vscode/
+.history/
+
+# --- 기타 (OS, 언어 등) ---
+node_modules/
+.DS_Store
