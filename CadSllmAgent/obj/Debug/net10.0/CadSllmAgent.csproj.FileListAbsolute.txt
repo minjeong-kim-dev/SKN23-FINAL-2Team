@@ -1,0 +1,5 @@
+C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\CadSllmAgent\CadSllmAgent\obj\Debug\net10.0\CadSllmAgent.csproj.AssemblyReference.cache
+C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\CadSllmAgent\CadSllmAgent\obj\Debug\net10.0\CadSllmAgent.GeneratedMSBuildEditorConfig.editorconfig
+C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\CadSllmAgent\CadSllmAgent\obj\Debug\net10.0\CadSllmAgent.AssemblyInfoInputs.cache
+C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\CadSllmAgent\CadSllmAgent\obj\Debug\net10.0\CadSllmAgent.AssemblyInfo.cs
+C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\CadSllmAgent\CadSllmAgent\obj\Debug\net10.0\CadSllmAgent.csproj.CoreCompileInputs.cache
