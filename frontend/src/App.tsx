@@ -1,3 +1,12 @@
+/*
+File : front/src/App.tsx
+Author : 김지우
+Create : 2026-03-31
+Description : 메인 애플리케이션
+
+Modification History :
+- 2026-03-31 (김지우) : 초기 생성
+*/
 import React, { useState, useEffect, useRef } from 'react';
 
 type ChatMessage = {
