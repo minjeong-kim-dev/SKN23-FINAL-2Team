@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  db:
+    image: pgvector/pgvector:pg16 # 일반 postgres 대신 pgvector가 포함된 이미지
+    container_name: weldbot_db_container
+    restart: always
+    ports:
+      - "5432:5432"
+    env_file:
+      - .env  # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
+    volumes:
+      - pgdata:/var/lib/postgresql/data # 컨테이너가 꺼져도 데이터 유지
+
+volumes:
+  pgdata:
