@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cat /c/Users/Playdata/SKN23-FINAL-2TEAM/CadSllmAgent/Properties/*.*)",
+      "WebFetch(domain:drive.google.com)",
+      "WebFetch(domain:docs.google.com)",
+      "WebFetch(domain:doc-0k-00-sheets.googleusercontent.com)",
+      "Read(//c/Users/Playdata/Downloads/**)",
+      "Bash(python3 -c ':*)",
+      "Bash(python \"C:\\\\Users\\\\Playdata\\\\Downloads\\\\check.py\")",
+      "Bash(py --version)",
+      "Bash(conda run:*)",
+      "Bash(py -c \"import openpyxl; print\\('ok'\\)\")",
+      "Bash(py -m pip install openpyxl -q)",
+      "Bash(py:*)",
+      "Read(//c/Users/Playdata/**)",
+      "Bash(python -c ':*)",
+      "Bash(curl:*)",
+      "Bash(python3:*)",
+      "Bash(python:*)"
+    ]
+  }
+}
