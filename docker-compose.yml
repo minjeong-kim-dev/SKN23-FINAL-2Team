@@ -1,64 +1,16 @@
-# docker-compose.yml
-# 담당: 송주엽 (INF-08)
-# 실행: docker compose up -d
+version: '3.8'
 
 services:
   db:
-    image: pgvector/pgvector:pg16
-    environment:
-      POSTGRES_USER: cad_user
-      POSTGRES_PASSWORD: cad_pass
-      POSTGRES_DB: cad_db
+    image: pgvector/pgvector:pg16 # 일반 postgres 대신 pgvector가 포함된 이미지
+    container_name: weldbot_db_container
+    restart: always
     ports:
       - "5432:5432"
+    env_file:
+      - .env  # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
     volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U cad_user -d cad_db"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    ports:
-      - "8000:8000"
-    env_file: .env
-    depends_on:
-      db:
-        condition: service_healthy
-    volumes:
-      - ./backend:/app/backend   # 핫리로드용 볼륨 마운트
-    environment:
-      DATABASE_URL: postgresql+asyncpg://cad_user:cad_pass@db:5432/cad_db
-
-  mcp_server:
-    build:
-      context: ./mcp_server
-      dockerfile: Dockerfile
-    ports:
-      - "8001:8001"
-    env_file: .env
-    volumes:
-      - ./mcp_server:/app/mcp_server
-    depends_on:
-      - db
-
-  # Langfuse (평가/모니터링) — 담당: 김민정 (EVAL-01, INF-07)
-  langfuse:
-    image: langfuse/langfuse:latest
-    ports:
-      - "3000:3000"
-    environment:
-      DATABASE_URL: postgresql://cad_user:cad_pass@db:5432/cad_db
-      NEXTAUTH_SECRET: change-me
-      SALT: change-me-salt
-      NEXTAUTH_URL: http://localhost:3000
-    depends_on:
-      db:
-        condition: service_healthy
+      - pgdata:/var/lib/postgresql/data # 컨테이너가 꺼져도 데이터 유지
 
 volumes:
   pgdata:
