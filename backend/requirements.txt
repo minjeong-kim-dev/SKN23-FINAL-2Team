@@ -22,6 +22,20 @@ openpyxl==3.1.3       # Excel 리포트
 # Observability (김민정)
 langfuse==2.36.0
 
+# LangGraph 오케스트레이션 (양창일 / AI-01)
+langgraph==0.2.0
+langchain-core==0.2.0
+
+# Vector store - 세션 단위 In-Memory (송주엽 / DOC-02)
+faiss-cpu==1.8.0
+
+# File storage scheduler (송주엽 / INF-03)
+apscheduler==3.10.4
+
+# GPU 모니터링 (김민정 / API-05)
+pynvml==11.5.0
+
 # Utils
-python-multipart==0.0.9   # 파일 업로드
+python-multipart==0.0.9           # 파일 업로드
 python-jose[cryptography]==3.3.0  # JWT
+httpx==0.27.0                     # LLM health check, 외부 HTTP

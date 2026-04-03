@@ -1,38 +1,41 @@
 """
-File : mcp_server/tools/rag_tools.py
-Author : 송주엽
-Create : 2026-04-03
-Description : RAG 검색 MCP 툴 (DB-03, DB-05)
+File    : mcp_server/tools/rag_tools.py
+Author  : 송주엽
+WBS     : DB-02, DB-03, DB-05
+Create  : 2026-04-03
+Description :
+    MCP 툴 — pgvector 기반 법규 RAG 검색.
+    에이전트가 도면 위반 여부를 판단하기 위해 관련 법규 조항을 검색한다.
 
-담당 : 송주엽
+    검색 대상 컬렉션 (DB-05):
+        kec      → 전기 에이전트 (KEC 한국전기설비규정)
+        building → 건축 에이전트 (건축법)
+        nfsc     → 소방 에이전트 (NFSC/NFPA)
+        wps      → 배관 에이전트 (WPS/ASME)
+
+    검색 방식:
+        pgvector cosine similarity, top-k=5
+        검색 결과: 조항 내용 + 출처(법규명, 조항번호, 페이지) 포함
+
+TODO(송주엽):
+    - pgvector DB 연결 및 코사인 유사도 쿼리 구현 (DB-03)
+    - 임베딩 모델 선택 후 쿼리 임베딩 생성 (nomic-embed-text 또는 bge-m3)
+    - Hit@k, MRR 평가 스크립트 연동 (EVAL-03)
 """
 
-from fastapi import APIRouter
-from pydantic import BaseModel
 
-router = APIRouter()
-
-
-class RagSearchRequest(BaseModel):
-    query: str
-    domain: str     # 전기 / 배관 / 건축 / 소방
-    top_k: int = 5
-    session_id: str | None = None  # 세션 단위 시방서 우선 검색 (DOC-05)
-
-
-class RagSearchResponse(BaseModel):
-    chunks: list[dict]   # [{ "content": str, "source": str, "score": float }]
-
-
-@router.post("/search", response_model=RagSearchResponse)
-async def rag_search(body: RagSearchRequest):
+def search_regulation(query: str, domain: str, top_k: int = 5) -> list[dict]:
     """
-    pgvector에서 유사 규정 청크를 검색한다.
+    법규 DB에서 질의와 가장 유사한 조항을 검색하여 반환한다.
 
-    우선순위 (DOC-05):
-      1. 세션 단위 시방서(파란색) — In-Memory
-      2. 규정 DB (pgvector)
+    Args:
+        query  : 검색 질의 (예: "접지선 최소 단면적")
+        domain : 도메인 ("전기" | "건축" | "소방" | "배관")
+        top_k  : 반환할 최대 결과 수
 
-    TODO(송주엽): pgvector + 세션 FAISS 통합 검색 구현
+    Returns:
+        [{"content": str, "source": str, "code": str, "score": float}]
+
+    TODO(송주엽): pgvector 실제 검색 구현
     """
-    return RagSearchResponse(chunks=[])
+    return []
