@@ -38,6 +38,7 @@ class ReviewSession(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     agent_type: Mapped[AgentType] = mapped_column(SAEnum(AgentType), nullable=False)
     status: Mapped[SessionStatus] = mapped_column(SAEnum(SessionStatus), default=SessionStatus.PENDING)
+    title: Mapped[str | None] = mapped_column(String(256), default="새 대화")
     dwg_filename: Mapped[str | None] = mapped_column(String(512))
     cad_json: Mapped[str | None] = mapped_column(Text)       # CAD 추출 JSON
     result_json: Mapped[str | None] = mapped_column(Text)    # AI 검토 결과 JSON

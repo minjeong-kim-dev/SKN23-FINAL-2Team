@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 using System.IO;
+using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows.Forms.Integration;
 using Autodesk.AutoCAD.Windows;
@@ -13,120 +14,205 @@ namespace CadSllmAgent.UI
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class AgentPalette
     {
-        static PaletteSet? ps = null;
-        static WebView2? webView = null;
-        static string currentAgent = "자유질의";
+        static PaletteSet? _ps      = null;
+        static WebView2?   _webView = null;
+        static bool        _isOn    = false;
+        static string      _lastAgent = "";   // 마지막으로 열린 에이전트 ID
 
-        public static void ShowPalette(string agentName)
+        // ── 공개 메서드 ───────────────────────────────────────────────
+
+        /// <summary>
+        /// 특정 에이전트로 팔레트를 연다.
+        /// 이미 열려있으면 에이전트만 전환, 닫혀있으면 열면서 전환.
+        /// React에 OPEN_AGENT 메시지를 전송하여 대화기록 리스트를 표시하게 한다.
+        /// </summary>
+        public static void ShowWithAgent(string agentId)
         {
-            currentAgent = agentName;
+            _lastAgent = agentId;
 
+            if (!_isOn)
+                OpenPalette();
+
+            // React에 에이전트 전환 + 현재 DWG 파일명 전달
+            string dwgName = GetCurrentDwgName();
+            var payload = new
+            {
+                agent = agentId,
+                dwg   = dwgName
+            };
+            string json = JsonSerializer.Serialize(new { action = "OPEN_AGENT", payload });
+            PostMessage(json);
+
+            Log($"[CAD-Agent] {agentId} 에이전트 활성화 — {dwgName}");
+        }
+
+        /// <summary>팔레트를 연다. 이미 열려있으면 무시.</summary>
+        public static void Show()
+        {
+            if (_isOn) return;
+            OpenPalette();
+        }
+
+        /// <summary>팔레트 ON/OFF 토글.</summary>
+        public static void Toggle()
+        {
+            if (_isOn) ClosePalette();
+            else
+            {
+                OpenPalette();
+                // 마지막 에이전트가 있으면 복원
+                if (!string.IsNullOrEmpty(_lastAgent))
+                    ShowWithAgent(_lastAgent);
+            }
+        }
+
+        // ── 내부 구현 ─────────────────────────────────────────────────
+
+        private static void OpenPalette()
+        {
             try
             {
-                if (ps == null)
+                if (_ps == null)
                 {
-                    ps = new PaletteSet("CAD-SLLM AGENT", new Guid("F95D460B-B095-55D2-9CD3-2C6AD009E7F7"));
-                    ps.Style = PaletteSetStyles.ShowAutoHideButton | PaletteSetStyles.ShowCloseButton;
-                    ps.DockEnabled = DockSides.Left | DockSides.Right;
-                    ps.Dock = DockSides.Right;
-                    ps.Size = new System.Drawing.Size(450, 800);
-                    ps.MinimumSize = new System.Drawing.Size(350, 600);
+                    _ps = new PaletteSet(
+                        "CAD-SLLM AGENT",
+                        new Guid("F95D460B-B095-55D2-9CD3-2C6AD009E7F7"));
 
-                    webView = new WebView2();
+                    _ps.Style      = PaletteSetStyles.ShowAutoHideButton |
+                                     PaletteSetStyles.ShowCloseButton;
+                    _ps.DockEnabled = DockSides.Left | DockSides.Right;
+                    _ps.Dock        = DockSides.Right;
+                    _ps.Size        = new System.Drawing.Size(450, 800);
+                    _ps.MinimumSize = new System.Drawing.Size(350, 600);
 
-                    webView.CoreWebView2InitializationCompleted += (s, e) =>
+                    _ps.StateChanged += (s, e) =>
                     {
-                        if (e.IsSuccess)
+                        if (_ps != null && !_ps.Visible)
+                            SetOff();
+                    };
+
+                    _webView = new WebView2();
+
+                    _webView.CoreWebView2InitializationCompleted += (s, e) =>
+                    {
+                        if (!e.IsSuccess) return;
+
+                        var handler = new WebViewMessageHandler();
+                        handler.Initialize(_webView.CoreWebView2);
+
+                        _webView.Source = new Uri("http://localhost:5173/");
+
+                        // NavigationCompleted: 테마 동기화만 수행.
+                        // 에이전트 전환(OPEN_AGENT)은 React REACT_READY 신호 수신 후 전송.
+                        // (NavigationCompleted 직후 PostMessage하면 React 리스너 미등록 상태)
+                        _webView.NavigationCompleted += (sender, args) =>
                         {
-                            var handler = new WebViewMessageHandler();
-                            handler.Initialize(webView.CoreWebView2);
-                            LoadAgentUrl();
-
-                            webView.NavigationCompleted += (sender, args) =>
-                            {
-                                if (args.IsSuccess) SyncAutoCadTheme();
-                            };
-                        }
+                            if (args.IsSuccess) SyncTheme();
+                        };
                     };
 
-                    ElementHost host = new ElementHost
+                    var host = new ElementHost
                     {
-                        Dock = System.Windows.Forms.DockStyle.Fill,
-                        Child = webView
+                        Dock  = System.Windows.Forms.DockStyle.Fill,
+                        Child = _webView
                     };
-
-                    ps.Add("Agent UI", host);
-                }
-                else if (webView != null && webView.CoreWebView2 != null)
-                {
-                    string jsonMessage = $"{{\"action\": \"CHANGE_AGENT\", \"payload\": \"{currentAgent}\"}}";
-                    webView.CoreWebView2.PostWebMessageAsJson(jsonMessage);
+                    _ps.Add("Agent UI", host);
                 }
 
-                ps.Visible = true;
+                _ps.Visible = true;
+                _ps.Dock    = DockSides.Right;
 
-                if (ps.Dock != DockSides.Right)
-                {
-                    ps.Dock = DockSides.Right;
-                }
+                if (_webView != null && _webView.CoreWebView2 == null)
+                    _ = InitWebViewAsync();
 
-                if (webView != null && webView.CoreWebView2 == null)
-                {
-                    _ = InitializeWebViewAsync();
-                }
+                SetOn();
             }
-            catch (Exception ex)
+            catch (System.Exception ex)
             {
-                WriteLog($"\n[팔레트 오류]: {ex.Message}\n");
+                Log($"[팔레트 오류]: {ex.Message}");
             }
         }
 
-        private static void LoadAgentUrl()
+        private static void ClosePalette()
         {
-            if (webView != null && webView.CoreWebView2 != null)
-            {
-                string url = $"http://localhost:5173/?agent={Uri.EscapeDataString(currentAgent)}";
-                webView.Source = new Uri(url);
-            }
+            if (_ps != null) _ps.Visible = false;
+            SetOff();
         }
 
-        private static async Task InitializeWebViewAsync()
+        // ── 상태 동기화 ───────────────────────────────────────────────
+
+        /// <summary>
+        /// React 마운트 완료(REACT_READY) 수신 시 호출.
+        /// 대기 중인 에이전트가 있으면 OPEN_AGENT 메시지를 전송한다.
+        /// </summary>
+        public static void OnReactReady()
         {
-            try
+            if (string.IsNullOrEmpty(_lastAgent)) return;
+            string dwgName = GetCurrentDwgName();
+            string json = JsonSerializer.Serialize(new
             {
-                string userDataFolder = Path.Combine(Path.GetTempPath(), "CadSllmAgent_WebView2");
-                var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, null);
-                await webView!.EnsureCoreWebView2Async(env);
-            }
-            catch (Exception ex)
-            {
-                WriteLog($"\n[비동기 로드 오류]: {ex.Message}\n");
-            }
+                action  = "OPEN_AGENT",
+                payload = new { agent = _lastAgent, dwg = dwgName }
+            });
+            PostMessage(json);
         }
 
-        private static void SyncAutoCadTheme()
+        private static void SetOn()  => _isOn = true;
+        private static void SetOff() => _isOn = false;
+
+        // ── 유틸 ─────────────────────────────────────────────────────
+
+        /// <summary>현재 활성 DWG 파일명을 반환한다.</summary>
+        private static string GetCurrentDwgName()
         {
             try
             {
-                short themeValue = (short)AcApp.GetSystemVariable("COLORTHEME");
-                string theme = themeValue == 0 ? "dark" : "light";
-
-                string jsonMessage = $"{{\"action\": \"SET_THEME\", \"payload\": \"{theme}\"}}";
-                webView?.CoreWebView2.PostWebMessageAsJson(jsonMessage);
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc != null && !string.IsNullOrEmpty(doc.Name))
+                    return Path.GetFileName(doc.Name);
             }
-            catch (Exception ex)
-            {
-                WriteLog($"\n[테마 동기화 오류]: {ex.Message}\n");
-            }
+            catch { }
+            return "untitled.dwg";
         }
 
-        private static void WriteLog(string message)
+        private static async Task InitWebViewAsync()
         {
-            var doc = AcApp.DocumentManager.MdiActiveDocument;
-            if (doc != null)
+            try
             {
-                doc.Editor.WriteMessage(message);
+                string folder = Path.Combine(Path.GetTempPath(), "CadSllmAgent_WebView2");
+                var env = await CoreWebView2Environment.CreateAsync(null, folder, null);
+                await _webView!.EnsureCoreWebView2Async(env);
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[WebView2 초기화 오류]: {ex.Message}");
             }
         }
+
+        private static void SyncTheme()
+        {
+            try
+            {
+                short val   = (short)AcApp.GetSystemVariable("COLORTHEME");
+                string theme = val == 0 ? "dark" : "light";
+                _webView?.CoreWebView2.PostWebMessageAsJson(
+                    $"{{\"action\":\"SET_THEME\",\"payload\":\"{theme}\"}}");
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[테마 동기화 오류]: {ex.Message}");
+            }
+        }
+
+        /// <summary>React(WebView2)에 JSON 메시지를 직접 전송한다.</summary>
+        public static void PostMessage(string json)
+        {
+            try { _webView?.CoreWebView2?.PostWebMessageAsString(json); }
+            catch (System.Exception ex) { Log($"[PostMessage 오류]: {ex.Message}"); }
+        }
+
+        private static void Log(string msg) =>
+            AcApp.DocumentManager.MdiActiveDocument?.Editor
+                .WriteMessage($"\n{msg}\n");
     }
 }

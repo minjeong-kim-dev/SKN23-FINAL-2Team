@@ -1,0 +1,190 @@
+/*
+ * File        : frontend/src/api/chatApi.ts
+ * Author      : 김다빈
+ * Create      : 2026-04-06
+ * Description : 대화기록 API 레이어
+ *               - 백엔드 연결 시: fetch()로 FastAPI 호출
+ *               - 백엔드 미연결 시: localStorage 폴백 (데모 모드)
+ *
+ * 백엔드 연동 시 TODO:
+ *   1. USE_LOCAL_STORAGE = false 로 변경
+ *   2. API_BASE를 실제 백엔드 URL로 설정
+ */
+
+// ── 설정 ─────────────────────────────────────────────────────────────
+const USE_LOCAL_STORAGE = true;  // true = 데모 모드 (localStorage), false = 백엔드 API
+const API_BASE = 'http://localhost:8000/api/v1';
+const LS_KEY = 'cad-agent-sessions';
+
+// ── 타입 ─────────────────────────────────────────────────────────────
+
+export interface SessionSummary {
+  id: string;
+  agent_type: string;
+  title: string;
+  dwg_filename: string;
+  created_at: string;      // ISO 8601
+  message_count: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  session_id: string;
+  role: 'user' | 'agent';
+  content: string;
+  created_at: string;
+}
+
+export interface SessionDetail {
+  session: SessionSummary;
+  messages: ChatMessage[];
+}
+
+// ── localStorage 구조 ────────────────────────────────────────────────
+
+interface LocalSession {
+  id: string;
+  agent_type: string;
+  title: string;
+  dwg_filename: string;
+  created_at: string;
+  messages: ChatMessage[];
+}
+
+function loadLocalSessions(): LocalSession[] {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch { return []; }
+}
+
+function saveLocalSessions(sessions: LocalSession[]) {
+  localStorage.setItem(LS_KEY, JSON.stringify(sessions));
+}
+
+function generateId(): string {
+  return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+// ── API 함수 ─────────────────────────────────────────────────────────
+
+/** 에이전트별 세션 목록 조회 */
+export async function fetchSessionList(agentType: string): Promise<SessionSummary[]> {
+  if (USE_LOCAL_STORAGE) {
+    const all = loadLocalSessions();
+    return all
+      .filter(s => s.agent_type === agentType)
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .map(s => ({
+        id: s.id,
+        agent_type: s.agent_type,
+        title: s.title,
+        dwg_filename: s.dwg_filename,
+        created_at: s.created_at,
+        message_count: s.messages.length,
+      }));
+  }
+
+  // 백엔드 연동
+  const res = await fetch(`${API_BASE}/sessions?agent_type=${encodeURIComponent(agentType)}`);
+  if (!res.ok) throw new Error(`세션 목록 조회 실패: ${res.status}`);
+  return res.json();
+}
+
+/** 특정 세션의 메시지 목록 조회 */
+export async function fetchSessionMessages(sessionId: string): Promise<ChatMessage[]> {
+  if (USE_LOCAL_STORAGE) {
+    const all = loadLocalSessions();
+    const session = all.find(s => s.id === sessionId);
+    return session?.messages ?? [];
+  }
+
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`);
+  if (!res.ok) throw new Error(`메시지 조회 실패: ${res.status}`);
+  return res.json();
+}
+
+/** 새 세션 생성 */
+export async function createSession(agentType: string, dwgFilename: string): Promise<SessionSummary> {
+  const id = generateId();
+  const now = new Date().toISOString();
+
+  if (USE_LOCAL_STORAGE) {
+    const session: LocalSession = {
+      id,
+      agent_type: agentType,
+      title: '새 대화',
+      dwg_filename: dwgFilename,
+      created_at: now,
+      messages: [],
+    };
+    const all = loadLocalSessions();
+    all.unshift(session);
+    saveLocalSessions(all);
+    return {
+      id: session.id,
+      agent_type: session.agent_type,
+      title: session.title,
+      dwg_filename: session.dwg_filename,
+      created_at: session.created_at,
+      message_count: 0,
+    };
+  }
+
+  const res = await fetch(`${API_BASE}/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent_type: agentType, dwg_filename: dwgFilename }),
+  });
+  if (!res.ok) throw new Error(`세션 생성 실패: ${res.status}`);
+  return res.json();
+}
+
+/** 세션에 메시지 추가 (로컬 저장) */
+export async function addMessage(
+  sessionId: string, role: 'user' | 'agent', content: string
+): Promise<ChatMessage> {
+  const msg: ChatMessage = {
+    id: generateId(),
+    session_id: sessionId,
+    role,
+    content,
+    created_at: new Date().toISOString(),
+  };
+
+  if (USE_LOCAL_STORAGE) {
+    const all = loadLocalSessions();
+    const session = all.find(s => s.id === sessionId);
+    if (session) {
+      session.messages.push(msg);
+      // 첫 사용자 메시지라면 세션 제목 업데이트
+      if (role === 'user' && session.title === '새 대화') {
+        session.title = content.length > 30 ? content.slice(0, 30) + '...' : content;
+      }
+      saveLocalSessions(all);
+    }
+    return msg;
+  }
+
+  // 백엔드 연동 시 POST /sessions/{sessionId}/messages
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role, content }),
+  });
+  if (!res.ok) throw new Error(`메시지 저장 실패: ${res.status}`);
+  return res.json();
+}
+
+/** 세션 삭제 */
+export async function deleteSession(sessionId: string): Promise<void> {
+  if (USE_LOCAL_STORAGE) {
+    const all = loadLocalSessions();
+    const filtered = all.filter(s => s.id !== sessionId);
+    saveLocalSessions(filtered);
+    return;
+  }
+
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`세션 삭제 실패: ${res.status}`);
+}

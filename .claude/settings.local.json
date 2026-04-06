@@ -17,7 +17,12 @@
       "Bash(python -c ':*)",
       "Bash(curl:*)",
       "Bash(python3:*)",
-      "Bash(python:*)"
+      "Bash(python:*)",
+      "Bash(dotnet --version)",
+      "Bash(dotnet --list-sdks)",
+      "Bash(git -C \"C:\\\\Users\\\\Playdata\\\\SKN23-FINAL-2TEAM\" config user.name)",
+      "Bash(git -C \"C:\\\\Users\\\\Playdata\\\\SKN23-FINAL-2TEAM\" config user.email)",
+      "Bash(dotnet build:*)"
     ]
   }
 }

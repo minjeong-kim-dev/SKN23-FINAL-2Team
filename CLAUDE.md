@@ -16,112 +16,135 @@ npm install
 npm run dev       # Dev server at http://localhost:5173
 npm run build     # Production build to frontend/dist/
 npm run lint      # ESLint check
-npm run preview   # Preview production build
+```
+
+### Backend (FastAPI)
+
+Run from the **repo root** (not from `backend/`):
+
+```bash
+cp .env.example .env          # fill in LLM_API_KEY etc.
+docker compose up -d          # starts db + backend + mcp_server + langfuse
+# OR for local dev without Docker:
+cd backend && uv pip install -r requirements.txt
+uvicorn backend.app:app --reload   # http://localhost:8000/docs
+```
+
+### MCP Server (FastMCP, port 8001)
+
+```bash
+cd mcp_server && uv pip install -r requirements.txt
+python -m mcp_server.server          # stdio mode (MCP standard)
+fastmcp dev mcp_server/server.py     # dev mode with MCP Inspector
 ```
 
 ### C# Plugin (CadSllmAgent)
 
-Build with Visual Studio 2022+ or dotnet CLI:
-
 ```bash
 cd CadSllmAgent
-dotnet build      # Debug build targeting net10.0-windows
+dotnet build              # Debug, targeting net10.0-windows
 dotnet build -c Release
 ```
 
-Debug profile: launches AutoCAD 2027 (`acad.exe`) with the compiled DLL as a plugin script.
+Debug profile launches AutoCAD 2027 (`acad.exe`) with the compiled DLL as plugin.
 
 ## Architecture
 
-Three-layer system with JSON-based IPC:
+Four-layer system with JSON-based IPC:
 
 ```
-AutoCAD → C# Plugin (AgentPalette) → WebView2 → React UI → (Python backend, stub)
+AutoCAD ↔ C# Plugin (AgentPalette/WebView2) ↔ React UI ↔ FastAPI Backend ↔ LLM/pgvector
+                                                                    ↕
+                                                              MCP Server (FastMCP)
 ```
 
 ### C# Plugin (`CadSllmAgent/`)
 
-- **`PluginEntry.cs`** — `IExtensionApplication` lifecycle; registers "AI Agent" ribbon tab with a single `STARTAGENT` button on AutoCAD startup (via `Application.Idle` to avoid race conditions)
-- **`commands/AgentCommands.cs`** — `LOADRIBBON` command (manual ribbon reload) + 6 agent `[CommandMethod]` handlers (`AELEC`, `APIPE`, `AARCH`, `AFIRE`, `AQC`, `AFREE`) that call `AgentPalette.ShowPalette(agentName)`
-- **`UI/AgentPalette.cs`** — Creates an AutoCAD `PaletteSet`, embeds `WebView2` (user data at `%TEMP%/CadSllmAgent_WebView2`), loads `http://localhost:5173/?agent={agentName}`, syncs AutoCAD color theme (`COLORTHEME` sysvar) to React on navigation
-- **`Interop/WebViewMessageHandler.cs`** — Receives JSON from React, parses `action` + `payload`, handles `EXTRACT_DATA` and `USER_CHAT`
+- **`PluginEntry.cs`** — `IExtensionApplication` lifecycle; registers "AI Agent" ribbon tab via `Application.Idle` to avoid race conditions
+- **`commands/AgentCommands.cs`** — `LOADRIBBON` + 6 `[CommandMethod]` handlers (`AELEC`, `APIPE`, `AARCH`, `AFIRE`, `AQC`, `AFREE`) → `AgentPalette.ShowPalette(agentName)`
+- **`UI/AgentPalette.cs`** — `PaletteSet` + `WebView2` loading `http://localhost:5173/?agent={name}`; syncs AutoCAD `COLORTHEME` sysvar to React
+- **`Interop/WebViewMessageHandler.cs`** — Handles JSON from React: `EXTRACT_DATA`, `USER_CHAT`
 
-> **`plugin/`** — Legacy/alternative C# implementation (separate from the main `CadSllmAgent/` project, not built by the `.slnx`). Contains older versions of `UI/`, `commands/`, and `interop/`.
+> **`plugin/`** — Legacy implementation, not built by `.slnx`. Ignore for new development.
 
 ### Frontend (`frontend/src/`)
 
-- **`main.tsx`** — React root mount
-- **`App.tsx`** — Main UI: agent selector, chat panel, mock review workflow, dark theme
-- **`components/chat/AgentChat.tsx`** — Chat interface component
-- **`api/interop.ts`** — IPC bridge: `sendToCad(action, payload)` and `listenFromCad(callback)` via `window.chrome.webview`
-- **`store/agentStore.ts`** — Zustand global state: messages, cadData, active agent (currently **not wired into `App.tsx`**; `App.tsx` uses local React state instead)
+- **`api/interop.ts`** — IPC bridge via `window.chrome.webview` (detected at runtime; mock-safe)
+- **`store/agentStore.ts`** — Zustand store for messages/cadData/activeAgent — **currently not wired into `App.tsx`**; `App.tsx` uses local state instead
+- Dark mode uses Tailwind `darkMode: 'class'`; theme is driven by `SET_THEME` message from C#
 
 ### IPC Message Protocol
 
-All messages are JSON with `{ action: string, payload: any }`.
+All messages: `{ action: string, payload: any }`
 
-C# → React: `CHANGE_AGENT` (switches active agent + resets chat), `SET_THEME` (dark/light from `COLORTHEME`), `CAD_DATA_EXTRACTED`  
-React → C#: `EXTRACT_DATA`, `USER_CHAT`, `START_REVIEW`
-
-Frontend detects C# environment via `window.chrome.webview` existence.
+| Direction | Actions |
+|-----------|---------|
+| C# → React | `CHANGE_AGENT`, `SET_THEME`, `CAD_DATA_EXTRACTED` |
+| React → C# | `EXTRACT_DATA`, `USER_CHAT`, `START_REVIEW` |
 
 ### Backend (`backend/`)
 
-FastAPI 서버. `backend/app.py`가 진입점이며 모든 라우터를 등록한다.
-
-- **`core/config.py`** — `pydantic-settings` 기반 환경변수 (`.env` 로드)
-- **`core/database.py`** — SQLAlchemy async 엔진 + pgvector 초기화 (`init_db`)
-- **`api/routes/`** — 엔드포인트별 라우터 (auth, chat, documents, sessions, reports)
-- **`api/schemas/`** — Pydantic 요청/응답 모델
-- **`models/`** — ORM 모델 (`ReviewSession`, `Regulation` with pgvector `Vector` 컬럼)
-- **`services/agent_service.py`** — agent_type 문자열을 받아 도메인 에이전트로 라우팅
-- **`services/agents/`** — 도메인별 에이전트 (base_agent.py 상속); 각 담당자가 `_build_system_prompt()` 구현
-- **`services/llm_service.py`** — OpenAI-compatible 클라이언트 (GPT-4o / Qwen3 vLLM 공용)
-- **`services/rag_service.py`** — pgvector 유사도 검색 파이프라인
-
-```bash
-cd SKN23-FINAL-2TEAM
-cp .env.example .env   # LLM_API_KEY 등 채우기
-docker compose up -d   # DB + Langfuse 시작
-cd backend
-uv pip install -r requirements.txt
-uvicorn backend.app:app --reload   # http://localhost:8000/docs
-```
+- **`app.py`** — FastAPI entry; registers `ApiKeyMiddleware` (all `/api/v1/*`) + CORS; calls `init_db()` on startup
+- **`core/config.py`** — `pydantic-settings`; loads `.env` from repo root. Key vars: `DATABASE_URL`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `MCP_SERVER_URL`, `LANGFUSE_*`, `JWT_SECRET`
+- **`core/middleware.py`** — `ApiKeyMiddleware` guards all API routes
+- **`services/agent_service.py`** — Routes `agent_type` string (Korean: "전기", "배관" etc.) to domain agent class
+- **`services/agents/base_agent.py`** — Abstract base: RAG search → system prompt → LLM call → post-process. Subclasses implement `_build_system_prompt()`; optionally override `_post_process()`
+- **`services/llm_service.py`** — `AsyncOpenAI` client; appends CAD JSON to user message when `cad_data` provided. Temperature fixed at 0.1
+- **`services/rag_service.py`** — pgvector similarity search pipeline
+- **`services/graph/`** — LangGraph orchestration (**stub; not yet wired**):
+  - `state.py` — `GraphState` TypedDict shared across all nodes
+  - `orchestrator.py` — `run_graph()` currently calls nodes sequentially; LangGraph `StateGraph` is TODO
+  - `nodes/entity_parser.py`, `nodes/annotation_gen.py` — graph nodes
 
 ### MCP Server (`mcp_server/`)
 
-에이전트가 호출하는 툴 서버 (FastAPI, port 8001). `tools/` 하위에 cad_tools, rag_tools, regulation_tools가 있다.
+Uses **FastMCP** (not plain FastAPI). Runs in stdio mode per MCP standard protocol.
 
-```bash
-cd mcp_server
-uv pip install -r requirements.txt
-uvicorn mcp_server.server:app --port 8001 --reload
-```
+Registered tools: `extract_cad_data`, `search_regulation`, `lookup_regulation`, `free_query`
+
+### Infrastructure (Docker Compose)
+
+`docker compose up -d` starts all 4 services:
+
+| Service | Port | Notes |
+|---------|------|-------|
+| `db` | 5432 | pgvector/pg16; volume `pgdata` |
+| `backend` | 8000 | hot-reload via volume mount |
+| `mcp_server` | 8001 | hot-reload via volume mount |
+| `langfuse` | 3000 | monitoring dashboard |
+
+## Key Known TODOs (in-progress stubs)
+
+- `services/graph/orchestrator.py` — LangGraph `StateGraph` wiring + parallel `Send` API not yet implemented
+- `agentStore.ts` — not wired into `App.tsx`
+- `base_agent._post_process()` — JSON violation parsing not implemented
+- MCP server — FastMCP install and AutoCAD plugin connection test pending
 
 ## Team → File Ownership
 
 | 담당자 | 주요 파일/영역 |
 |--------|--------------|
-| 양창일 (PM) | `mcp_server/server.py`, `backend/core/`, `services/agents/free_agent.py`, `services/llm_service.py` (AI-01/02/03, INF-05/10) |
-| 송주엽 | `docker-compose.yml`, `backend/models/`, `services/rag_service.py`, `mcp_server/tools/rag_tools.py`, `services/agents/pipe_agent.py` (INF-01~09, DB-01~06, AI-05) |
-| 김지우 | `CadSllmAgent/` (C# 전체), `services/agents/elec_agent.py`, DOC-01~06 (CAD-01~04, AI-04) |
-| 김다빈 | `services/agents/arch_agent.py`, `api/routes/reports.py`, RES-01~07 (AI-06, API-04) |
-| 김민정 | `services/agents/fire_agent.py`, Langfuse 연동, `frontend/src/` React 웹 (AI-07, EVAL-01~06, WEB-01~03, REP-01~02) |
+| 양창일 (PM) | `mcp_server/server.py`, `backend/core/`, `services/graph/`, `services/agents/free_agent.py`, `services/llm_service.py` |
+| 송주엽 | `docker-compose.yml`, `backend/models/`, `services/rag_service.py`, `services/retriever.py`, `services/file_service.py`, `mcp_server/tools/rag_tools.py`, `services/agents/pipe_agent.py` |
+| 김지우 | `CadSllmAgent/` (C# 전체), `services/agents/elec_agent.py` |
+| 김다빈 | `services/agents/arch_agent.py`, `services/agents/qc_agent.py`, `api/routes/reports.py` |
+| 김민정 | `services/agents/fire_agent.py`, Langfuse 연동, `frontend/src/` React 웹 |
 
 ## Key Dependencies
 
-- **C#**: `AutoCAD.NET` (AutoCAD API), `Microsoft.Web.WebView2` 1.0.3065.39, `.NET 10.0-windows`
-- **Frontend**: React 19, Vite 8, TypeScript, Tailwind CSS 4 (dark mode via `darkMode: 'class'`), Zustand 5
-- **Backend**: FastAPI, SQLAlchemy async, asyncpg, pgvector, openai SDK, langfuse
+- **C#**: `AutoCAD.NET`, `Microsoft.Web.WebView2` 1.0.3065.39, `.NET 10.0-windows`
+- **Frontend**: React 19, Vite 8, TypeScript, Tailwind CSS 4, Zustand 5
+- **Backend**: FastAPI, SQLAlchemy async, asyncpg, pgvector, openai SDK, langgraph 0.2, langfuse, faiss-cpu, python-jose (JWT)
+- **MCP**: fastmcp
 - **Infra**: Docker Compose (pgvector/pg16, Langfuse), RunPod vLLM (Qwen3 72B)
 
 ## Agent Types
 
-| Command | Korean | Domain |
-|---------|--------|--------|
+| Command | agent_type (Korean) | Domain |
+|---------|---------------------|--------|
 | `AELEC` | 전기 | Electrical |
 | `APIPE` | 배관 | Piping |
 | `AARCH` | 건축 | Architecture |
 | `AFIRE` | 소방 | Fire Safety |
 | `AQC`   | 범용QC | General QC |
-| `AFREE` | 자유질의 | Free Query |
+| `AFREE` | (default) | Free Query |

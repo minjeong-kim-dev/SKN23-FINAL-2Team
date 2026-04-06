@@ -1,0 +1,458 @@
+/*
+ * File    : CadSllmAgent/Extraction/CadDataExtractor.cs
+ * Author  : 김다빈
+ * WBS     : EXT-01 (도면 데이터 추출), EXE-02 (검토 범위 선택)
+ * Create  : 2026-04-06
+ *
+ * Description :
+ *   AutoCAD Model Space에서 entity를 읽어 CadDrawingData(JSON)로 변환한다.
+ *
+ *   [EXT-01] 추출 항목:
+ *     공통 — handle, type, layer, bbox, color, linetype, lineweight
+ *     LINE       — start, end, length, angle
+ *     CIRCLE     — center, radius, diameter
+ *     ARC        — center, radius, start_angle, end_angle, arc_length
+ *     POLYLINE   — vertices[], is_closed, perimeter, area
+ *     SPLINE     — fit_points[], is_closed
+ *     ELLIPSE    — center, major_axis, minor_ratio, start_angle, end_angle
+ *     BLOCK      — block_name, attributes, insert_point, rotation, scale_x, scale_y
+ *     MTEXT/TEXT — text, insert_point, text_height, (text_width: MTEXT)
+ *     DIMENSION  — measurement, dim_type, dim_text, dim_style
+ *
+ *   [EXE-02] 검토 범위 — OFF/FREEZE 레이어 제외:
+ *     레이어명 표준이 없어 이름 기반 분류 불가.
+ *     사용자가 AutoCAD에서 불필요한 레이어를 끄면 자동으로 제외됨.
+ *     도메인 관련성 판단(전기/배관/건축 등)은 LLM이 내용을 보고 결정한다.
+ *
+ *   [C# 필터링 3단계] LLM 토큰 절감:
+ *     1 — OFF/FREEZE 레이어 제거       (EXE-02)
+ *     2 — bbox 면적 < MinBBoxArea 제거 (점·마킹 노이즈)
+ *     3 — MaxEntityCount 초과 시       bbox 면적 큰 순으로 자름
+ *
+ *   handle: DWG 내 고유 16진수 ID. Python이 돌려주면 C#이 객체를 찾아 수정.
+ *   bbox  : 도면 좌표 기준 최소/최대 x,y. RevCloud 위치 계산에 사용.
+ */
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Text.Json;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.Geometry;
+using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
+
+namespace CadSllmAgent.Extraction
+{
+    /// <summary>
+    /// EXT-01 + EXE-02: 현재 열린 도면에서 entity를 추출하여 CadDrawingData 를 반환한다.
+    /// OFF/FREEZE 레이어 제외, 최소 면적 필터, 최대 수량 캡 적용.
+    /// </summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static class CadDataExtractor
+    {
+        // ── 필터 상수 ──────────────────────────────────────────────────────
+        /// <summary>bbox 면적이 이 값 미만이면 노이즈로 간주해 제거. (도면 좌표 단위²)</summary>
+        private const double MinBBoxArea = 0.01;
+
+        /// <summary>필터 후 entity 수가 이를 넘으면 bbox 면적 큰 순으로 자른다.</summary>
+        private const int MaxEntityCount = 1500;
+
+        // ── 지원 타입 ──────────────────────────────────────────────────────
+        private static readonly HashSet<string> SupportedTypes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "LINE", "ARC", "CIRCLE", "POLYLINE", "LWPOLYLINE",
+            "INSERT", "MTEXT", "TEXT", "DIMENSION",
+            "SPLINE", "ELLIPSE", "SOLID", "HATCH"
+        };
+
+        // ──────────────────────────────────────────────────────────────────
+
+        /// <summary>현재 활성 도면에서 entity를 추출해 CadDrawingData를 반환한다.</summary>
+        public static CadDrawingData Extract()
+        {
+            var sw  = Stopwatch.StartNew();
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            var db  = doc.Database;
+            var ed  = doc.Editor;
+
+            var result = new CadDrawingData();
+
+            using var tr = db.TransactionManager.StartTransaction();
+
+            // ── 레이어 상태 수집 (EXE-02) ────────────────────────────────
+            var layerTable = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            var layerState = new Dictionary<string, bool[]>(); // [0]=isOff, [1]=isFrozen
+
+            foreach (ObjectId layerId in layerTable)
+            {
+                var lr = (LayerTableRecord)tr.GetObject(layerId, OpenMode.ForRead);
+                layerState[lr.Name] = new[] { lr.IsOff, lr.IsFrozen };
+            }
+
+            // ── Model Space entity 순회 ───────────────────────────────────
+            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var btr = (BlockTableRecord)tr.GetObject(
+                          bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+
+            var layerCountMap = new Dictionary<string, int>();
+            var rawEntities   = new List<(CadEntity ent, double area)>();
+
+            int skippedLayer = 0, skippedArea = 0;
+
+            foreach (ObjectId id in btr)
+            {
+                var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                if (ent == null) continue;
+
+                // [필터 1] EXE-02: OFF / FREEZE 레이어
+                if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1]))
+                { skippedLayer++; continue; }
+
+                var cadEnt = BuildCadEntity(tr, ent);
+                if (cadEnt == null) continue;
+
+                // [필터 2] 최소 bbox 면적
+                double area = 0;
+                if (cadEnt.BBox != null)
+                {
+                    area = (cadEnt.BBox.X2 - cadEnt.BBox.X1) * (cadEnt.BBox.Y2 - cadEnt.BBox.Y1);
+                    if (area < MinBBoxArea) { skippedArea++; continue; }
+                }
+
+                rawEntities.Add((cadEnt, area));
+                layerCountMap.TryGetValue(ent.Layer, out int cnt);
+                layerCountMap[ent.Layer] = cnt + 1;
+            }
+
+            // [필터 3] 최대 수량 캡 — bbox 면적 큰 순
+            IEnumerable<CadEntity> finalEntities = rawEntities.Count <= MaxEntityCount
+                ? rawEntities.Select(t => t.ent)
+                : rawEntities.OrderByDescending(t => t.area).Take(MaxEntityCount).Select(t => t.ent);
+
+            foreach (var e in finalEntities) result.Entities.Add(e);
+            int skippedCap = Math.Max(0, rawEntities.Count - result.Entities.Count);
+
+            // ── 레이어 요약 ──────────────────────────────────────────────
+            foreach (var (name, count) in layerCountMap)
+            {
+                var s = layerState.TryGetValue(name, out var lsVal) ? lsVal : new[] { false, false };
+                result.Layers.Add(new CadLayer
+                {
+                    Name        = name,
+                    EntityCount = count,
+                    IsOn        = !s[0] && !s[1]
+                });
+            }
+
+            tr.Commit();
+            sw.Stop();
+
+            result.ElapsedMs   = sw.ElapsedMilliseconds;
+            result.EntityCount = result.Entities.Count;
+            result.LayerCount  = result.Layers.Count;
+
+            ed.WriteMessage(
+                $"\n[EXT-01] 추출 완료: {result.EntityCount}개 entity, " +
+                $"{result.LayerCount}개 레이어, {result.ElapsedMs}ms\n" +
+                $"  제거: 레이어OFF={skippedLayer}, 면적미달={skippedArea}, 수량캡={skippedCap}\n");
+
+            return result;
+        }
+
+        /// <summary>CadDrawingData를 JSON 문자열로 직렬화한다.</summary>
+        public static string ToJson(CadDrawingData data) =>
+            JsonSerializer.Serialize(data, new JsonSerializerOptions
+            {
+                WriteIndented          = false,
+                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+            });
+
+        // ── entity 변환 (EXT-01 핵심) ────────────────────────────────────
+
+        /// <summary>AutoCAD Entity → CadEntity 변환. 지원하지 않는 타입이면 null 반환.</summary>
+        private static CadEntity? BuildCadEntity(Transaction tr, Entity ent)
+        {
+            string typeName = GetTypeName(ent);
+            if (!SupportedTypes.Contains(typeName)) return null;
+
+            var bbox = GetBBox(ent);
+            if (bbox == null) return null;
+
+            var cadEnt = new CadEntity
+            {
+                Handle     = ent.Handle.ToString(),
+                Type       = typeName,
+                Layer      = ent.Layer,
+                BBox       = bbox,
+                Color      = GetColorString(ent),
+                Linetype   = ent.Linetype,
+                Lineweight = GetLineweightString(ent),
+            };
+
+            // 타입별 기하 정보 추가
+            switch (ent)
+            {
+                case Line line:
+                    FillLine(cadEnt, line);
+                    break;
+
+                case Circle circle:
+                    FillCircle(cadEnt, circle);
+                    break;
+
+                case Arc arc:
+                    FillArc(cadEnt, arc);
+                    break;
+
+                case Polyline pl:
+                    FillPolyline(cadEnt, pl);
+                    break;
+
+                case Spline spline:
+                    FillSpline(cadEnt, spline);
+                    break;
+
+                case Ellipse ellipse:
+                    FillEllipse(cadEnt, ellipse);
+                    break;
+
+                case BlockReference bref:
+                    cadEnt.Type = "BLOCK";
+                    FillBlock(tr, cadEnt, bref);
+                    break;
+
+                case MText mt:
+                    cadEnt.Type = "MTEXT";
+                    FillMText(cadEnt, mt);
+                    break;
+
+                case DBText dt:
+                    cadEnt.Type = "TEXT";
+                    FillText(cadEnt, dt);
+                    break;
+
+                case Dimension dim:
+                    cadEnt.Type = "DIMENSION";
+                    FillDimension(cadEnt, dim);
+                    break;
+            }
+
+            return cadEnt;
+        }
+
+        // ── 타입별 기하 추출 메서드 ─────────────────────────────────────────
+
+        /// <summary>[LINE] 시작점, 끝점, 길이, 각도 추출.</summary>
+        private static void FillLine(CadEntity c, Line l)
+        {
+            c.Start  = Pt(l.StartPoint);
+            c.End    = Pt(l.EndPoint);
+            c.Length = Math.Round(l.Length, 4);
+            c.Angle  = Math.Round(l.Angle * 180.0 / Math.PI, 4); // radian → degree
+        }
+
+        /// <summary>[CIRCLE] 중심, 반지름, 지름 추출.</summary>
+        private static void FillCircle(CadEntity c, Circle ci)
+        {
+            c.Center   = Pt(ci.Center);
+            c.Radius   = Math.Round(ci.Radius, 4);
+            c.Diameter = Math.Round(ci.Radius * 2, 4);
+        }
+
+        /// <summary>[ARC] 중심, 반지름, 시작/끝 각도, 호 길이 추출.</summary>
+        private static void FillArc(CadEntity c, Arc a)
+        {
+            c.Center     = Pt(a.Center);
+            c.Radius     = Math.Round(a.Radius, 4);
+            c.StartAngle = Math.Round(a.StartAngle * 180.0 / Math.PI, 4);
+            c.EndAngle   = Math.Round(a.EndAngle   * 180.0 / Math.PI, 4);
+            // 호 길이 = 반지름 × 중심각(radian)
+            double centralAngle = a.EndAngle > a.StartAngle
+                ? a.EndAngle - a.StartAngle
+                : (Math.PI * 2 - a.StartAngle + a.EndAngle);
+            c.ArcLength = Math.Round(a.Radius * centralAngle, 4);
+        }
+
+        /// <summary>[POLYLINE] 꼭짓점 목록, 닫힘 여부, 둘레, 면적 추출.</summary>
+        private static void FillPolyline(CadEntity c, Polyline pl)
+        {
+            var verts = new List<CadVertex>();
+            for (int i = 0; i < pl.NumberOfVertices; i++)
+            {
+                var p = pl.GetPoint2dAt(i);
+                verts.Add(new CadVertex
+                {
+                    X     = Math.Round(p.X, 4),
+                    Y     = Math.Round(p.Y, 4),
+                    Bulge = Math.Round(pl.GetBulgeAt(i), 6)
+                });
+            }
+            c.Vertices  = verts;
+            c.IsClosed  = pl.Closed;
+            try { c.Perimeter = Math.Round(pl.Length, 4); } catch { }
+            try { if (pl.Closed) c.Area = Math.Round(pl.Area, 4); } catch { }
+        }
+
+        /// <summary>[SPLINE] 피팅점 목록, 닫힘 여부 추출.</summary>
+        private static void FillSpline(CadEntity c, Spline sp)
+        {
+            c.IsClosed = sp.Closed;
+            if (sp.NumFitPoints > 0)
+            {
+                var pts = new List<CadPoint>();
+                for (int i = 0; i < sp.NumFitPoints; i++)
+                    pts.Add(Pt(sp.GetFitPointAt(i)));
+                c.FitPoints = pts;
+            }
+        }
+
+        /// <summary>[ELLIPSE] 중심, 장축 벡터, 단/장축 비율, 시작/끝 각도 추출.</summary>
+        private static void FillEllipse(CadEntity c, Ellipse el)
+        {
+            c.Center     = Pt(el.Center);
+            c.MajorAxis  = new CadPoint
+            {
+                X = Math.Round(el.MajorAxis.X, 4),
+                Y = Math.Round(el.MajorAxis.Y, 4)
+            };
+            c.MinorRatio  = Math.Round(el.RadiusRatio, 6);
+            c.StartAngle  = Math.Round(el.StartAngle * 180.0 / Math.PI, 4);
+            c.EndAngle    = Math.Round(el.EndAngle   * 180.0 / Math.PI, 4);
+        }
+
+        /// <summary>[BLOCK] 블록명, 속성, 삽입점, 회전, 스케일 추출.</summary>
+        private static void FillBlock(Transaction tr, CadEntity c, BlockReference bref)
+        {
+            c.BlockName  = bref.Name;
+            c.InsertPoint = new CadPoint
+            {
+                X = Math.Round(bref.Position.X, 4),
+                Y = Math.Round(bref.Position.Y, 4)
+            };
+            c.Rotation = Math.Round(bref.Rotation * 180.0 / Math.PI, 4);
+            c.ScaleX   = Math.Round(bref.ScaleFactors.X, 6);
+            c.ScaleY   = Math.Round(bref.ScaleFactors.Y, 6);
+            c.Attributes = ExtractAttributes(tr, bref);
+        }
+
+        /// <summary>[MTEXT] 텍스트 내용, 삽입점, 글자 높이, 너비, 회전 추출.</summary>
+        private static void FillMText(CadEntity c, MText mt)
+        {
+            c.Text       = mt.Contents;
+            c.InsertPoint = new CadPoint
+            {
+                X = Math.Round(mt.Location.X, 4),
+                Y = Math.Round(mt.Location.Y, 4)
+            };
+            c.TextHeight = Math.Round(mt.TextHeight, 4);
+            c.TextWidth  = Math.Round(mt.Width, 4);
+            c.Rotation   = Math.Round(mt.Rotation * 180.0 / Math.PI, 4);
+        }
+
+        /// <summary>[TEXT] 텍스트 내용, 삽입점, 글자 높이, 회전 추출.</summary>
+        private static void FillText(CadEntity c, DBText dt)
+        {
+            c.Text       = dt.TextString;
+            c.InsertPoint = new CadPoint
+            {
+                X = Math.Round(dt.Position.X, 4),
+                Y = Math.Round(dt.Position.Y, 4)
+            };
+            c.TextHeight = Math.Round(dt.Height, 4);
+            c.Rotation   = Math.Round(dt.Rotation * 180.0 / Math.PI, 4);
+        }
+
+        /// <summary>[DIMENSION] 치수값, 치수 타입, 표시 텍스트, 스타일 추출.</summary>
+        private static void FillDimension(CadEntity c, Dimension dim)
+        {
+            c.Measurement = Math.Round(dim.Measurement, 4);
+            c.DimText     = string.IsNullOrEmpty(dim.DimensionText) ? null : dim.DimensionText;
+            c.DimStyle    = dim.DimensionStyleName;
+            c.DimType     = dim switch
+            {
+                RotatedDimension       => "LINEAR",
+                AlignedDimension       => "ALIGNED",
+                RadialDimension        => "RADIAL",
+                RadialDimensionLarge   => "RADIAL_LARGE",
+                LineAngularDimension2  => "ANGULAR",
+                OrdinateDimension      => "ORDINATE",
+                _                      => "UNKNOWN"
+            };
+        }
+
+        // ── 공통 헬퍼 ────────────────────────────────────────────────────
+
+        private static CadBBox? GetBBox(Entity ent)
+        {
+            try
+            {
+                var ext = ent.GeometricExtents;
+                return new CadBBox
+                {
+                    X1 = Math.Round(ext.MinPoint.X, 4),
+                    Y1 = Math.Round(ext.MinPoint.Y, 4),
+                    X2 = Math.Round(ext.MaxPoint.X, 4),
+                    Y2 = Math.Round(ext.MaxPoint.Y, 4),
+                };
+            }
+            catch { return null; }
+        }
+
+        private static Dictionary<string, string>? ExtractAttributes(Transaction tr, BlockReference bref)
+        {
+            if (bref.AttributeCollection.Count == 0) return null;
+            var attrs = new Dictionary<string, string>();
+            foreach (ObjectId attId in bref.AttributeCollection)
+            {
+                var att = tr.GetObject(attId, OpenMode.ForRead) as AttributeReference;
+                if (att != null) attrs[att.Tag] = att.TextString;
+            }
+            return attrs.Count > 0 ? attrs : null;
+        }
+
+        private static string GetColorString(Entity ent)
+        {
+            return ent.Color.ColorMethod switch
+            {
+                Autodesk.AutoCAD.Colors.ColorMethod.ByLayer => "BYLAYER",
+                Autodesk.AutoCAD.Colors.ColorMethod.ByBlock => "BYBLOCK",
+                _                                           => ent.Color.ColorIndex.ToString()
+            };
+        }
+
+        private static string GetLineweightString(Entity ent)
+        {
+            return ent.LineWeight switch
+            {
+                LineWeight.ByLayer => "BYLAYER",
+                LineWeight.ByBlock => "BYBLOCK",
+                _                  => (int)ent.LineWeight < 0
+                                        ? "DEFAULT"
+                                        : $"{(int)ent.LineWeight / 100.0:F2}mm"
+            };
+        }
+
+        /// <summary>Point3d → CadPoint (x, y만 사용, z 무시).</summary>
+        private static CadPoint Pt(Point3d p) =>
+            new() { X = Math.Round(p.X, 4), Y = Math.Round(p.Y, 4) };
+
+        private static string GetTypeName(Entity ent) => ent switch
+        {
+            Line           => "LINE",
+            Arc            => "ARC",
+            Circle         => "CIRCLE",
+            Polyline       => "POLYLINE",
+            Polyline2d     => "POLYLINE",
+            Polyline3d     => "POLYLINE",
+            BlockReference => "INSERT",
+            MText          => "MTEXT",
+            DBText         => "TEXT",
+            Dimension      => "DIMENSION",
+            Spline         => "SPLINE",
+            Ellipse        => "ELLIPSE",
+            _              => ent.GetType().Name.ToUpper()
+        };
+    }
+}
