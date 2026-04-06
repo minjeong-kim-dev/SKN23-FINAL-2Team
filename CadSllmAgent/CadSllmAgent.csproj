@@ -6,15 +6,9 @@
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+		<!-- AutoCAD가 bin/Debug DLL을 잠가도 빌드 가능하도록 출력 경로 분리 -->
+		<OutDir>bin\$(Configuration)\$(TargetFramework)\output\</OutDir>
 	</PropertyGroup>
-	<ItemGroup>
-	  <Compile Remove="PluginEntry.cs" />
-	</ItemGroup>
-	<ItemGroup>
-	  <None Include="PluginEntry.cs">
-	    <CopyToOutputDirectory>Always</CopyToOutputDirectory>
-	  </None>
-	</ItemGroup>
 	<ItemGroup>
 		<PackageReference Include="AutoCAD.NET" Version="*" ExcludeAssets="runtime" />
 		<PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3065.39" />

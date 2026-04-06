@@ -1,17 +1,17 @@
 {
   "format": 1,
   "restore": {
-    "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj": {}
+    "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj": {}
   },
   "projects": {
-    "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj": {
+    "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj": {
       "version": "1.0.0",
       "restore": {
-        "projectUniqueName": "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
+        "projectUniqueName": "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
         "projectName": "CadSllmAgent",
-        "projectPath": "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
+        "projectPath": "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
         "packagesPath": "C:\\Users\\Playdata\\.nuget\\packages\\",
-        "outputPath": "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\obj\\",
+        "outputPath": "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\obj\\",
         "projectStyle": "PackageReference",
         "configFilePaths": [
           "C:\\Users\\Playdata\\AppData\\Roaming\\NuGet\\NuGet.Config",
@@ -25,8 +25,7 @@
           "https://api.nuget.org/v3/index.json": {}
         },
         "frameworks": {
-          "net10.0-windows": {
-            "framework": "net10.0-windows7.0",
+          "net10.0-windows7.0": {
             "targetAlias": "net10.0-windows",
             "projectReferences": {}
           }
@@ -44,8 +43,7 @@
         "SdkAnalysisLevel": "10.0.200"
       },
       "frameworks": {
-        "net10.0-windows": {
-          "framework": "net10.0-windows7.0",
+        "net10.0-windows7.0": {
           "targetAlias": "net10.0-windows",
           "dependencies": {
             "AutoCAD.NET": {

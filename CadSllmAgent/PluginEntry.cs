@@ -1,72 +1,113 @@
-﻿using System;
+using System;
 using Autodesk.AutoCAD.Runtime;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.Windows;
-using CadSllmAgent.commands;
+using CadSllmAgent.UI;
+using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent
 {
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class PluginEntry : IExtensionApplication
     {
         public void Initialize()
         {
-            // 오토캐드가 부팅을 완전히 마치고 대기 상태(Idle)가 될 때 리본을 그리도록 예약합니다.
-            Application.Idle += Application_Idle;
+            AcApp.Idle += Application_Idle;
         }
 
-        public void Terminate()
+        public void Terminate() { }
+
+        private void Application_Idle(object? sender, EventArgs e)
         {
+            AcApp.Idle -= Application_Idle;
+            CreateAgentRibbon();
         }
 
-        private void Application_Idle(object sender, EventArgs e)
-        {
-            // 무한 반복을 막기 위해 한 번 실행되면 즉시 이벤트를 해제합니다.
-            Application.Idle -= Application_Idle;
-            LoadRibbonAutomatically();
-        }
-
-        private void LoadRibbonAutomatically()
+        private void CreateAgentRibbon()
         {
             try
             {
                 RibbonControl ribbon = ComponentManager.Ribbon;
+                if (ribbon == null) { Log("[CAD-Agent] 리본 엔진 미준비"); return; }
 
-                if (ribbon == null)
+                // 중복 방지
+                foreach (RibbonTab t in ribbon.Tabs)
+                    if (t.Id == "CAD_AGENT_TAB") return;
+
+                // ── AI Agent 탭 ───────────────────────────────────────
+                var agentTab = new RibbonTab { Title = "AI Agent", Id = "CAD_AGENT_TAB" };
+
+                // ── 에이전트 패널 (Large 버튼 → 드롭다운 접힘 없음) ───
+                var panelSrc = new RibbonPanelSource { Title = "에이전트", Id = "CAD_AGENT_PANEL" };
+
+                var agents = new (string id, string label)[]
                 {
-                    Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage("\n[오류] 리본 메뉴 엔진이 아직 준비되지 않았습니다.\n");
-                    return;
-                }
-
-                // 탭이 이미 있는지 확인
-                foreach (RibbonTab existingTab in ribbon.Tabs)
-                {
-                    if (existingTab.Id == "CAD_AGENT_TAB") return;
-                }
-
-                RibbonTab tab = new RibbonTab { Title = "AI Agent", Id = "CAD_AGENT_TAB" };
-                ribbon.Tabs.Add(tab);
-
-                RibbonPanelSource panelSource = new RibbonPanelSource { Title = "Copilot" };
-                RibbonPanel panel = new RibbonPanel { Source = panelSource };
-                tab.Panels.Add(panel);
-
-                RibbonButton button = new RibbonButton
-                {
-                    Text = "에이전트 실행",
-                    ShowText = true,
-                    CommandParameter = "STARTAGENT ",
-                    CommandHandler = new RibbonCommandHandler()
+                    ("전기",     "전기"),
+                    ("배관",     "배관"),
+                    ("건축",     "건축"),
+                    ("소방",     "소방"),
+                    ("범용QC",   "범용 QC"),
+                    ("자유질의", "자유 질의"),
                 };
 
-                panelSource.Items.Add(button);
-                tab.IsActive = true;
+                foreach (var (id, label) in agents)
+                {
+                    panelSrc.Items.Add(new RibbonButton
+                    {
+                        Text             = label,
+                        ShowText         = true,
+                        Size             = RibbonItemSize.Large,   // Large = 드롭다운 없이 직접 클릭
+                        CommandHandler   = new AgentButtonHandler(),
+                        CommandParameter = id,
+                    });
+                }
 
-                Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage("\n[시스템] AI Agent 리본 메뉴가 로드되었습니다.\n");
+                agentTab.Panels.Add(new RibbonPanel { Source = panelSrc });
+                ribbon.Tabs.Add(agentTab);
+                agentTab.IsActive = true;
+
+                Log("[CAD-Agent] AI Agent 리본 로드 완료");
             }
             catch (System.Exception ex)
             {
-                // 실패 시 오토캐드 명령창에 에러 원인을 빨간불 켜듯 알려줍니다.
-                Application.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n[리본 메뉴 치명적 오류]: {ex.Message}\n{ex.StackTrace}\n");
+                Log($"[CAD-Agent] 리본 로드 오류: {ex.Message}");
+            }
+        }
+
+        private static void Log(string msg) =>
+            AcApp.DocumentManager.MdiActiveDocument?.Editor
+                .WriteMessage($"\n{msg}\n");
+    }
+
+    /// <summary>
+    /// 리본 버튼 클릭 핸들러.
+    /// CommandParameter(에이전트 ID)를 읽어 AgentPalette.ShowWithAgent() 직접 호출.
+    /// SendStringToExecute 없이 바로 처리 → 한 번 클릭으로 팔레트 열림.
+    /// </summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public class AgentButtonHandler : System.Windows.Input.ICommand
+    {
+#pragma warning disable CS0067
+        public event EventHandler? CanExecuteChanged;
+#pragma warning restore CS0067
+
+        public bool CanExecute(object? parameter) => true;
+
+        public void Execute(object? parameter)
+        {
+            try
+            {
+                string agentId = parameter is RibbonButton btn
+                    ? btn.CommandParameter?.ToString() ?? ""
+                    : parameter?.ToString() ?? "";
+
+                if (!string.IsNullOrEmpty(agentId))
+                    AgentPalette.ShowWithAgent(agentId);
+            }
+            catch (System.Exception ex)
+            {
+                AcApp.DocumentManager.MdiActiveDocument?.Editor
+                    .WriteMessage($"\n[CAD-Agent] 버튼 오류: {ex.Message}\n");
             }
         }
     }
