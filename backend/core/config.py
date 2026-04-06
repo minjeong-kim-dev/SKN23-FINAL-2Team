@@ -1,41 +1,32 @@
 """
-File : backend/core/config.py
-Author : 양창일
-Create : 2026-04-03
-Description : 환경변수 설정 (pydantic-settings)
+File    : backend/core/config.py
+Author  : 김지우
+Create  : 2026-04-07
+Description : 환경변수 설정
+Modification History :
+    - 2026-04-07 (김지우) : .env의 개별 DB 설정값을 조합하여 접속 URL 생성
 """
-
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import List
-
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
+    # 1. .env에 있는 개별 변수들
+    DB_HOST: str
+    DB_PORT: int = 5432
+    DB_NAME: str
+    DB_USER: str
+    DB_PASSWORD: str
 
-    # DB
-    DATABASE_URL: str = "postgresql+asyncpg://cad_user:cad_pass@localhost:5432/cad_db"
+    # 2. AWS/S3 설정
+    AWS_ACCESS_KEY_ID: str
+    AWS_SECRET_ACCESS_KEY: str
+    AWS_S3_BUCKET_NAME: str
+    AWS_REGION: str = "ap-northeast-2"
 
-    # LLM (OpenAI-compatible endpoint — RunPod vLLM or GPT)
-    LLM_BASE_URL: str = "https://api.openai.com/v1"
-    LLM_API_KEY: str = "sk-placeholder"
-    LLM_MODEL: str = "gpt-4o"
+    # 3. 조립된 DATABASE_URL 
+    @property
+    def DATABASE_URL(self) -> str:
+        return f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
 
-    # MCP
-    MCP_SERVER_URL: str = "http://localhost:8001"
-
-    # Langfuse
-    LANGFUSE_PUBLIC_KEY: str = ""
-    LANGFUSE_SECRET_KEY: str = ""
-    LANGFUSE_HOST: str = "https://cloud.langfuse.com"
-
-    # CORS
-    CORS_ORIGINS: List[str] = ["http://localhost:5173", "http://localhost:3000"]
-
-    # JWT
-    JWT_SECRET: str = "change-me-in-production"
-    JWT_ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
-    REFRESH_TOKEN_EXPIRE_DAYS: int = 7
-
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 settings = Settings()
