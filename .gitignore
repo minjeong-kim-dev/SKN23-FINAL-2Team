@@ -27,6 +27,8 @@ dist-ssr
 *venv*
 
 .env
+skn23-2team-key.pem
+
 
 
 # --- Visual Studio 관련 ---
