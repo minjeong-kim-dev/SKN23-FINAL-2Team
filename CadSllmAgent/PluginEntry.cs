@@ -1,7 +1,8 @@
 using System;
 using Autodesk.AutoCAD.Runtime;
 using Autodesk.AutoCAD.ApplicationServices;
-using Autodesk.Windows;
+using Autodesk.AutoCAD.Interop;
+using Autodesk.AutoCAD.Interop.Common;
 using CadSllmAgent.UI;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
@@ -20,95 +21,60 @@ namespace CadSllmAgent
         private void Application_Idle(object? sender, EventArgs e)
         {
             AcApp.Idle -= Application_Idle;
-            CreateAgentRibbon();
+            CreateTopMenuBar();
+
+            // 플러그인 로드 시 자동 에이전트 창 열기
+            AgentPalette.Show();
         }
 
-        private void CreateAgentRibbon()
+        private void CreateTopMenuBar()
         {
             try
             {
-                RibbonControl ribbon = ComponentManager.Ribbon;
-                if (ribbon == null) { Log("[CAD-Agent] 리본 엔진 미준비"); return; }
+                // 오토캐드 상단 메뉴바 강제 활성화
+                AcApp.SetSystemVariable("MENUBAR", 1);
 
-                // 중복 방지
-                foreach (RibbonTab t in ribbon.Tabs)
-                    if (t.Id == "CAD_AGENT_TAB") return;
+                // CS0104 해결: 명시적 캐스팅 및 var 키워드 사용으로 모호성 제거
+                var acadApp = (Autodesk.AutoCAD.Interop.AcadApplication)AcApp.AcadApplication;
+                var menuGroup = acadApp.MenuGroups.Item(0);
+                var popMenus = menuGroup.Menus;
 
-                // ── AI Agent 탭 ───────────────────────────────────────
-                var agentTab = new RibbonTab { Title = "AI Agent", Id = "CAD_AGENT_TAB" };
-
-                // ── 에이전트 패널 (Large 버튼 → 드롭다운 접힘 없음) ───
-                var panelSrc = new RibbonPanelSource { Title = "에이전트", Id = "CAD_AGENT_PANEL" };
-
-                var agents = new (string id, string label)[]
+                // 중복 생성 방지를 위한 기존 메뉴 삭제
+                try
                 {
-                    ("전기",     "전기"),
-                    ("배관",     "배관"),
-                    ("건축",     "건축"),
-                    ("소방",     "소방"),
-                    ("범용QC",   "범용 QC"),
-                    ("자유질의", "자유 질의"),
-                };
-
-                foreach (var (id, label) in agents)
-                {
-                    panelSrc.Items.Add(new RibbonButton
-                    {
-                        Text             = label,
-                        ShowText         = true,
-                        Size             = RibbonItemSize.Large,   // Large = 드롭다운 없이 직접 클릭
-                        CommandHandler   = new AgentButtonHandler(),
-                        CommandParameter = id,
-                    });
+                    var existingMenu = popMenus.Item("Agent");
+                    existingMenu.RemoveFromMenuBar();
                 }
+                catch { }
 
-                agentTab.Panels.Add(new RibbonPanel { Source = panelSrc });
-                ribbon.Tabs.Add(agentTab);
-                agentTab.IsActive = true;
+                // 상단 '도움말' 옆에 들어갈 'Agent' 메뉴 탭 생성
+                var agentMenu = popMenus.Add("Agent");
 
-                Log("[CAD-Agent] AI Agent 리본 로드 완료");
+                // 드롭다운 하위 항목 추가
+                agentMenu.AddMenuItem(agentMenu.Count, "전기 에이전트", "AELEC ");
+                agentMenu.AddMenuItem(agentMenu.Count, "배관 에이전트", "APIPE ");
+                agentMenu.AddMenuItem(agentMenu.Count, "건축 에이전트", "AARCH ");
+                agentMenu.AddMenuItem(agentMenu.Count, "소방 에이전트", "AFIRE ");
+                agentMenu.AddMenuItem(agentMenu.Count, "자유 질의", "AFREE ");
+
+                // 구분선 삽입
+                agentMenu.AddSeparator(agentMenu.Count);
+
+                // 시방서 모달 항목 추가
+                agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
+
+                // 상단 메뉴바 맨 끝에 삽입
+                agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);
+
+                Log("[CAD-Agent] 상단 메뉴바 로드 완료");
             }
             catch (System.Exception ex)
             {
-                Log($"[CAD-Agent] 리본 로드 오류: {ex.Message}");
+                Log($"[CAD-Agent] 메뉴 로드 오류: {ex.Message}");
             }
         }
 
         private static void Log(string msg) =>
-            AcApp.DocumentManager.MdiActiveDocument?.Editor
-                .WriteMessage($"\n{msg}\n");
-    }
-
-    /// <summary>
-    /// 리본 버튼 클릭 핸들러.
-    /// CommandParameter(에이전트 ID)를 읽어 AgentPalette.ShowWithAgent() 직접 호출.
-    /// SendStringToExecute 없이 바로 처리 → 한 번 클릭으로 팔레트 열림.
-    /// </summary>
-    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public class AgentButtonHandler : System.Windows.Input.ICommand
-    {
-#pragma warning disable CS0067
-        public event EventHandler? CanExecuteChanged;
-#pragma warning restore CS0067
-
-        public bool CanExecute(object? parameter) => true;
-
-        public void Execute(object? parameter)
-        {
-            try
-            {
-                string agentId = parameter is RibbonButton btn
-                    ? btn.CommandParameter?.ToString() ?? ""
-                    : parameter?.ToString() ?? "";
-
-                if (!string.IsNullOrEmpty(agentId))
-                    AgentPalette.ShowWithAgent(agentId);
-            }
-            catch (System.Exception ex)
-            {
-                AcApp.DocumentManager.MdiActiveDocument?.Editor
-                    .WriteMessage($"\n[CAD-Agent] 버튼 오류: {ex.Message}\n");
-            }
-        }
+            AcApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n{msg}\n");
     }
 }
