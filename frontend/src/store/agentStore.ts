@@ -8,11 +8,11 @@ Modification History :
 - 2026-03-31 (김지우) : 초기 생성
 */
 
-import { create } from 'zustand';
+import { create } from "zustand";
 
 interface Message {
   id: string;
-  sender: 'user' | 'agent';
+  sender: "user" | "agent";
   text: string;
 }
 
@@ -24,7 +24,13 @@ interface AgentState {
 }
 
 export const useAgentStore = create<AgentState>((set) => ({
-  messages: [{ id: '1', sender: 'agent', text: 'CAD-Agent가 준비되었습니다. 도면을 분석할까요?' }],
+  messages: [
+    {
+      id: "1",
+      sender: "agent",
+      text: "CAD-Agent가 준비되었습니다. 도면을 분석할까요?",
+    },
+  ],
   cadData: null,
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
   setCadData: (data) => set({ cadData: data }),
