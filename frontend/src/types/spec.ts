@@ -3,7 +3,7 @@
  * Author      : 김지우
  * Create      : 2026-04-06
  * Description : 시방서(temp_documents) 관련 타입 정의
- * 
+ *
  * Modification History :
  *   - 2026-04-06 (김지우) : 초기 구조 생성
  */

@@ -22,7 +22,25 @@
       "Bash(dotnet --list-sdks)",
       "Bash(git -C \"C:\\\\Users\\\\Playdata\\\\SKN23-FINAL-2TEAM\" config user.name)",
       "Bash(git -C \"C:\\\\Users\\\\Playdata\\\\SKN23-FINAL-2TEAM\" config user.email)",
-      "Bash(dotnet build:*)"
+      "Bash(dotnet build:*)",
+      "Bash(pip install:*)",
+      "Bash(find /Users/gimdabin/SKN23-FINAL-2TEAM/backend /Users/gimdabin/SKN23-FINAL-2TEAM/frontend -name *.py -o -name *.ts -o -name *.tsx)",
+      "Bash(git log:*)",
+      "WebFetch(domain:api.anthropic.com)",
+      "WebSearch",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:mcpservers.org)",
+      "Bash(/dev/null echo:*)",
+      "Bash(claude mcp:*)",
+      "Bash(npx --version)",
+      "Bash(npx -y @modelcontextprotocol/server-github --help)",
+      "Bash(npm run:*)",
+      "Bash(npx tsc:*)",
+      "Bash(npm install:*)",
+      "Bash(npx vite:*)",
+      "Read(//usr/local/share/dotnet/**)",
+      "Read(//Users/gimdabin/SKN23-FINAL-2TEAM/frontend/$HOME/.dotnet/**)",
+      "Read(//usr/**)"
     ]
   }
 }

@@ -1,9 +1,36 @@
-﻿using System;
+﻿/*
+ * File    : CadSllmAgent/Interop/WebViewMessageHandler.cs
+ * Author  : 김다빈
+ * WBS     : EXE-02 (검토 범위 선택), RES-02 (위반 클릭 줌인)
+ * Create  : 2026-04-06
+ * Modified: 2026-04-07
+ *
+ * Description :
+ *   WebView2로부터 수신한 JSON 메시지를 파싱하여 AutoCAD 명령으로 위임하는 핸들러.
+ *   AgentPalette 에서 Initialize()를 호출해 WebMessageReceived 이벤트에 등록된다.
+ *
+ *   처리하는 React → C# 액션:
+ *     REACT_READY       — React 마운트 완료; 대기 중인 OPEN_AGENT 전송 트리거
+ *     EXTRACT_DATA      — CadDataExtractor.Extract() 실행 → CAD_DATA_EXTRACTED 반환
+ *     USER_CHAT         — 사용자 텍스트 수신 (현재 Editor 로그만)
+ *     REVIEW_RESULT     — Python 검토 결과 수신 → RevCloudDrawer.DrawAll()
+ *     APPROVE_FIX       — 사용자 승인 → DrawingPatcher.ApplyFix() → FIX_APPLIED 반환
+ *     REJECT_FIX        — 사용자 거절 → RevCloudDrawer.RemoveCloud() → FIX_APPLIED 반환
+ *     ZOOM_TO_ENTITY    — 위반 카드 클릭 → Editor.Zoom(bbox + 패딩) (RES-02)
+ *
+ *   세션 내 상태:
+ *     _pendingEntities  — 마지막 REVIEW_RESULT의 annotated_entities (APPROVE/REJECT 참조)
+ *     _lastExtractedData — 마지막 EXTRACT_DATA 결과 (향후 증분 추출 용도)
+ */
+
+using System;
 using System.Collections.Generic;
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
+using Autodesk.AutoCAD.Geometry;
 using CadSllmAgent.Review;
 using CadSllmAgent.Extraction;
 using CadSllmAgent.UI;
@@ -75,6 +102,12 @@ namespace CadSllmAgent.Interop
                     // React → C#: { action: "REJECT_FIX", payload: { violation_id: "V001" } }
                     case "REJECT_FIX":
                         HandleRejectFix(root, ed);
+                        break;
+
+                    // ── 위반 카드 클릭: 해당 bbox로 뷰 줌인 (RES-02) ────
+                    // React → C#: { action: "ZOOM_TO_ENTITY", payload: { x1, y1, x2, y2 } }
+                    case "ZOOM_TO_ENTITY":
+                        HandleZoomToEntity(root, ed);
                         break;
                 }
             }
@@ -162,6 +195,40 @@ namespace CadSllmAgent.Interop
 
             string notify = $"{{\"action\":\"FIX_APPLIED\",\"payload\":{{\"violation_id\":\"{violationId}\"}}}}";
             _coreWebView?.PostWebMessageAsString(notify);
+        }
+
+        /// <summary>
+        /// RES-02: React 위반 카드 클릭 → bbox 수신 → AutoCAD 뷰를 해당 영역으로 줌인.
+        /// 패딩은 bbox 크기의 50%를 더해 여백을 확보한다.
+        /// </summary>
+        private void HandleZoomToEntity(JsonElement root, Editor? ed)
+        {
+            try
+            {
+                var payload = root.GetProperty("payload");
+                double x1 = payload.GetProperty("x1").GetDouble();
+                double y1 = payload.GetProperty("y1").GetDouble();
+                double x2 = payload.GetProperty("x2").GetDouble();
+                double y2 = payload.GetProperty("y2").GetDouble();
+
+                // bbox 크기에 비례한 패딩 (최소 10 도면 단위 확보)
+                double pad = Math.Max(Math.Max((x2 - x1), (y2 - y1)) * 0.5, 10.0);
+
+                var extents = new Extents2d(
+                    new Point2d(x1 - pad, y1 - pad),
+                    new Point2d(x2 + pad, y2 + pad)
+                );
+
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc == null) return;
+
+                doc.Editor.Zoom(extents);
+                ed?.WriteMessage($"\n[CAD-Agent] 줌인: ({x1:F1},{y1:F1}) ~ ({x2:F1},{y2:F1})\n");
+            }
+            catch (Exception ex)
+            {
+                ed?.WriteMessage($"\n[CAD-Agent] 줌인 오류: {ex.Message}\n");
+            }
         }
     }
 }
