@@ -1,5 +1,5 @@
 /* 1. 최상단: 폰트 및 외부 CSS 임포트 (주석보다 먼저!) */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap");
 @import "tailwindcss";
 
 /* 2. 파일 정보 주석 (임포트 뒤로 이동) */
@@ -22,13 +22,20 @@
   box-sizing: border-box;
 }
 
-html, body, #root {
+html,
+body,
+#root {
   margin: 0;
   padding: 0;
   height: 100%;
   width: 100%;
   overflow: hidden;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-family:
+    "Inter",
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -41,11 +48,11 @@ html, body, #root {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255,255,255,0.08);
+  background: rgba(255, 255, 255, 0.08);
   border-radius: 10px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255,255,255,0.14);
+  background: rgba(255, 255, 255, 0.14);
 }
 
 /* ── 선택 영역 ────────────────────────────────────────────────────── */
@@ -60,12 +67,16 @@ html, body, #root {
 }
 
 /* ── 트랜지션 기본값 ──────────────────────────────────────────────── */
-button, a, input {
+button,
+a,
+input {
   transition: all 0.15s ease;
 }
 
 /* ── 텍스트 가독성 보정 ───────────────────────────────────────────── */
-p, span, div {
+p,
+span,
+div {
   text-rendering: optimizeLegibility;
 }
 
