@@ -279,11 +279,11 @@
   "project": {
     "version": "1.0.0",
     "restore": {
-      "projectUniqueName": "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
+      "projectUniqueName": "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
       "projectName": "CadSllmAgent",
-      "projectPath": "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
+      "projectPath": "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\CadSllmAgent.csproj",
       "packagesPath": "C:\\Users\\Playdata\\.nuget\\packages\\",
-      "outputPath": "C:\\Users\\Playdata\\SKN23-FINAL-2TEAM\\CadSllmAgent\\obj\\",
+      "outputPath": "C:\\Users\\Playdata\\Desktop\\SKN23-FINAL-2TEAM\\SKN23-FINAL\\SKN23-FINAL-2TEAM\\CadSllmAgent\\obj\\",
       "projectStyle": "PackageReference",
       "configFilePaths": [
         "C:\\Users\\Playdata\\AppData\\Roaming\\NuGet\\NuGet.Config",
@@ -298,6 +298,7 @@
       },
       "frameworks": {
         "net10.0-windows7.0": {
+          "framework": "net10.0-windows7.0",
           "targetAlias": "net10.0-windows",
           "projectReferences": {}
         }
@@ -316,6 +317,7 @@
     },
     "frameworks": {
       "net10.0-windows7.0": {
+        "framework": "net10.0-windows7.0",
         "targetAlias": "net10.0-windows",
         "dependencies": {
           "AutoCAD.NET": {
