@@ -9,27 +9,13 @@
  *   이 구조가 Python ChatRequest.cad_data 로 그대로 전달되므로
  *   Python 에이전트가 이 필드명을 그대로 읽는다.
  *
- *   핵심 구조:
+ *   핵심 필드:
  *     CadDrawingData  — 도면 전체 요약 (레이어 목록 + entity 목록)
- *     CadEntity       — 단일 객체. 공통 필드 + 타입별 기하 필드 포함
- *     CadBBox         — 바운딩 박스 (RevCloud 위치 계산)
- *     CadPoint        — 도면 좌표 (x, y)
- *     CadVertex       — 폴리라인 꼭짓점 (x, y, bulge)
+ *     CadEntity       — 단일 객체 (handle, type, layer, bbox + 타입별 추가정보)
+ *     CadBBox         — 객체의 도면 좌표 기반 바운딩 박스 (RevCloud 위치 계산에 사용)
  *
- *   타입별 기하 필드:
- *     LINE       → start, end, length, angle
- *     CIRCLE     → center, radius, diameter
- *     ARC        → center, radius, start_angle, end_angle, arc_length
- *     POLYLINE   → vertices[], is_closed, length, area
- *     SPLINE     → fit_points[], is_closed
- *     ELLIPSE    → center, major_axis, minor_ratio, start_angle, end_angle
- *     BLOCK      → insert_point, rotation, scale_x, scale_y
- *     MTEXT/TEXT → insert_point, text_height, (width: MTEXT만)
- *     DIMENSION  → dim_type, dim_text, dim_style
- *     공통       → color, linetype, lineweight
- *
- *   Python annotated_entities 반환 시 handle + bbox를 그대로 돌려줘야
- *   C# RevCloudDrawer / DrawingPatcher 가 정확히 동작한다.
+ *   Python annotated_entities 반환 시 handle과 bbox를 그대로 돌려줘야
+ *   C# RevCloudDrawer가 정확한 위치에 구름 마크를 그릴 수 있다.
  */
 
 using System.Collections.Generic;
@@ -44,11 +30,11 @@ namespace CadSllmAgent.Extraction
     /// </summary>
     public class CadDrawingData
     {
-        [JsonPropertyName("elapsed_ms")]   public long            ElapsedMs   { get; set; }
-        [JsonPropertyName("layer_count")]  public int             LayerCount  { get; set; }
-        [JsonPropertyName("entity_count")] public int             EntityCount { get; set; }
-        [JsonPropertyName("layers")]       public List<CadLayer>  Layers      { get; set; } = new();
-        [JsonPropertyName("entities")]     public List<CadEntity> Entities    { get; set; } = new();
+        [JsonPropertyName("elapsed_ms")]    public long             ElapsedMs   { get; set; } // 추출에 걸린 시간
+        [JsonPropertyName("layer_count")]   public int              LayerCount  { get; set; } // 레이어 개수
+        [JsonPropertyName("entity_count")]  public int              EntityCount { get; set; } // 엔티티 개수
+        [JsonPropertyName("layers")]        public List<CadLayer>   Layers      { get; set; } = new(); // 레이어 목록
+        [JsonPropertyName("entities")]      public List<CadEntity>  Entities    { get; set; } = new(); // 엔티티 목록
     }
 
     public class CadLayer
@@ -60,73 +46,63 @@ namespace CadSllmAgent.Extraction
 
     /// <summary>
     /// 단일 AutoCAD entity.
-    /// 공통 필드 + 타입별 기하 필드로 구성.
-    /// Python이 annotated_entities 반환 시 handle과 bbox를 그대로 사용해야 한다.
+    /// handle + bbox 는 Python이 annotated_entities 반환 시 그대로 사용한다.
     /// </summary>
     public class CadEntity
     {
-        // ── 공통 필드 (모든 entity) ──────────────────────────────────
-        [JsonPropertyName("handle")]     public string  Handle { get; set; } = "";
-        [JsonPropertyName("type")]       public string  Type   { get; set; } = "";
-        [JsonPropertyName("layer")]      public string  Layer  { get; set; } = "";
-        [JsonPropertyName("bbox")]       public CadBBox? BBox  { get; set; }
-
-        // 시각 속성 공통
-        [JsonPropertyName("color")]      public string? Color      { get; set; }  // "BYLAYER" | ACI 인덱스 문자열
-        [JsonPropertyName("linetype")]   public string? Linetype   { get; set; }  // "BYLAYER" | "CONTINUOUS" 등
-        [JsonPropertyName("lineweight")] public string? Lineweight { get; set; }  // "BYLAYER" | "0.25mm" 등
+        // ── 공통 ─────────────────────────────────────────────────────
+        [JsonPropertyName("handle")]      public string                      Handle      { get; set; } = "";
+        [JsonPropertyName("type")]        public string                      Type        { get; set; } = "";
+        [JsonPropertyName("layer")]       public string                      Layer       { get; set; } = "";
+        [JsonPropertyName("bbox")]        public CadBBox?                    BBox        { get; set; }
+        [JsonPropertyName("color")]       public string?                     Color       { get; set; }
+        [JsonPropertyName("linetype")]    public string?                     Linetype    { get; set; }
+        [JsonPropertyName("lineweight")]  public string?                     Lineweight  { get; set; }
 
         // ── LINE ─────────────────────────────────────────────────────
-        [JsonPropertyName("start")]      public CadPoint? Start  { get; set; }
-        [JsonPropertyName("end")]        public CadPoint? End    { get; set; }
-        [JsonPropertyName("length")]     public double?   Length { get; set; }
-        [JsonPropertyName("angle")]      public double?   Angle  { get; set; }  // 도(°), X축 기준
+        [JsonPropertyName("start")]       public CadPoint?                   Start       { get; set; }
+        [JsonPropertyName("end")]         public CadPoint?                   End         { get; set; }
+        [JsonPropertyName("length")]      public double?                     Length      { get; set; }
+        [JsonPropertyName("angle")]       public double?                     Angle       { get; set; }
 
-        // ── CIRCLE ───────────────────────────────────────────────────
-        [JsonPropertyName("center")]     public CadPoint? Center   { get; set; }
-        [JsonPropertyName("radius")]     public double?   Radius   { get; set; }
-        [JsonPropertyName("diameter")]   public double?   Diameter { get; set; }
+        // ── CIRCLE / ARC / ELLIPSE 공통 ──────────────────────────────
+        [JsonPropertyName("center")]      public CadPoint?                   Center      { get; set; }
+        [JsonPropertyName("radius")]      public double?                     Radius      { get; set; }
+        [JsonPropertyName("diameter")]    public double?                     Diameter    { get; set; }
+        [JsonPropertyName("start_angle")] public double?                     StartAngle  { get; set; }
+        [JsonPropertyName("end_angle")]   public double?                     EndAngle    { get; set; }
+        [JsonPropertyName("arc_length")]  public double?                     ArcLength   { get; set; }
 
-        // ── ARC (center, radius는 CIRCLE과 공유) ─────────────────────
-        [JsonPropertyName("start_angle")] public double? StartAngle { get; set; }  // 도(°)
-        [JsonPropertyName("end_angle")]   public double? EndAngle   { get; set; }  // 도(°)
-        [JsonPropertyName("arc_length")]  public double? ArcLength  { get; set; }
+        // ── ELLIPSE 전용 ─────────────────────────────────────────────
+        [JsonPropertyName("major_axis")]  public CadPoint?                   MajorAxis   { get; set; }
+        [JsonPropertyName("minor_ratio")] public double?                     MinorRatio  { get; set; }
 
-        // ── POLYLINE ─────────────────────────────────────────────────
-        [JsonPropertyName("vertices")]   public List<CadVertex>? Vertices  { get; set; }
-        [JsonPropertyName("is_closed")]  public bool?            IsClosed  { get; set; }
-        [JsonPropertyName("perimeter")]  public double?          Perimeter { get; set; }
-        [JsonPropertyName("area")]       public double?          Area      { get; set; }
+        // ── POLYLINE / SPLINE ────────────────────────────────────────
+        [JsonPropertyName("vertices")]    public List<CadVertex>?            Vertices    { get; set; }
+        [JsonPropertyName("fit_points")]  public List<CadPoint>?             FitPoints   { get; set; }
+        [JsonPropertyName("is_closed")]   public bool?                       IsClosed    { get; set; }
+        [JsonPropertyName("perimeter")]   public double?                     Perimeter   { get; set; }
+        [JsonPropertyName("area")]        public double?                     Area        { get; set; }
 
-        // ── SPLINE ───────────────────────────────────────────────────
-        [JsonPropertyName("fit_points")] public List<CadPoint>? FitPoints { get; set; }
+        // ── BLOCK ────────────────────────────────────────────────────
+        [JsonPropertyName("block_name")]  public string?                     BlockName   { get; set; }
+        [JsonPropertyName("insert_point")]public CadPoint?                   InsertPoint { get; set; }
+        [JsonPropertyName("rotation")]    public double?                     Rotation    { get; set; }
+        [JsonPropertyName("scale_x")]     public double?                     ScaleX      { get; set; }
+        [JsonPropertyName("scale_y")]     public double?                     ScaleY      { get; set; }
+        [JsonPropertyName("attributes")]  public Dictionary<string, string>? Attributes  { get; set; }
 
-        // ── ELLIPSE ──────────────────────────────────────────────────
-        [JsonPropertyName("major_axis")] public CadPoint? MajorAxis  { get; set; }
-        [JsonPropertyName("minor_ratio")] public double?  MinorRatio { get; set; }
-        // start_angle, end_angle는 ARC와 공유
+        // ── MTEXT / TEXT ─────────────────────────────────────────────
+        [JsonPropertyName("text")]        public string?                     Text        { get; set; }
+        [JsonPropertyName("text_height")] public double?                     TextHeight  { get; set; }
+        [JsonPropertyName("text_width")]  public double?                     TextWidth   { get; set; }
 
-        // ── BLOCK (INSERT) ────────────────────────────────────────────
-        [JsonPropertyName("block_name")]  public string?                     BlockName  { get; set; }
-        [JsonPropertyName("attributes")]  public Dictionary<string, string>?  Attributes { get; set; }
-        [JsonPropertyName("insert_point")] public CadPoint? InsertPoint { get; set; }
-        [JsonPropertyName("rotation")]    public double?    Rotation    { get; set; }  // 도(°)
-        [JsonPropertyName("scale_x")]     public double?    ScaleX      { get; set; }
-        [JsonPropertyName("scale_y")]     public double?    ScaleY      { get; set; }
-
-        // ── MTEXT / TEXT ──────────────────────────────────────────────
-        [JsonPropertyName("text")]        public string? Text       { get; set; }
-        [JsonPropertyName("text_height")] public double? TextHeight { get; set; }
-        [JsonPropertyName("text_width")]  public double? TextWidth  { get; set; }  // MTEXT 전용
-
-        // ── DIMENSION ─────────────────────────────────────────────────
-        [JsonPropertyName("measurement")] public double? Measurement { get; set; }
-        [JsonPropertyName("dim_type")]    public string? DimType     { get; set; }  // LINEAR|ALIGNED|RADIAL|DIAMETRIC|ANGULAR|ORDINATE
-        [JsonPropertyName("dim_text")]    public string? DimText     { get; set; }  // 실제 표시 텍스트
-        [JsonPropertyName("dim_style")]   public string? DimStyle    { get; set; }
+        // ── DIMENSION ────────────────────────────────────────────────
+        [JsonPropertyName("measurement")] public double?                     Measurement { get; set; }
+        [JsonPropertyName("dim_text")]    public string?                     DimText     { get; set; }
+        [JsonPropertyName("dim_style")]   public string?                     DimStyle    { get; set; }
+        [JsonPropertyName("dim_type")]    public string?                     DimType     { get; set; }
     }
-
-    // ── 보조 타입 ────────────────────────────────────────────────────
 
     public class CadBBox
     {
@@ -136,14 +112,14 @@ namespace CadSllmAgent.Extraction
         [JsonPropertyName("y2")] public double Y2 { get; set; }
     }
 
-    /// <summary>도면 좌표 (x, y). 기하 필드에서 공통으로 사용.</summary>
+    /// <summary>도면 좌표 (x, y). CadDataExtractor의 기하 추출에 사용.</summary>
     public class CadPoint
     {
         [JsonPropertyName("x")] public double X { get; set; }
         [JsonPropertyName("y")] public double Y { get; set; }
     }
 
-    /// <summary>폴리라인 꼭짓점. bulge=0이면 직선, 비0이면 호(arc) 세그먼트.</summary>
+    /// <summary>폴리라인 꼭짓점 (x, y, bulge).</summary>
     public class CadVertex
     {
         [JsonPropertyName("x")]     public double X     { get; set; }
