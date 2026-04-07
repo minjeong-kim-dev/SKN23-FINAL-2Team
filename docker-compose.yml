@@ -9,7 +9,7 @@ services:
     ports:
       - "5432:5432"
     env_file:
-      - .env
+      - .env # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
     volumes:
       - pgdata:/var/lib/postgresql/data
 
