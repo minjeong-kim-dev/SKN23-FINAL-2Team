@@ -1,16 +1,53 @@
 version: "3.8"
 
 services:
+  # 1. 지식 저장소 DB (pgvector)
   db:
-    image: pgvector/pgvector:pg16 # 일반 postgres 대신 pgvector가 포함된 이미지
-    container_name: weldbot_db_container
+    image: pgvector/pgvector:pg16
+    container_name: db_container
     restart: always
     ports:
       - "5432:5432"
+    # 중요: .env의 변수명을 도커가 인식하는 이름으로 연결해줍니다.
+    environment:
+      - POSTGRES_USER=${DB_USER}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_DB=${DB_NAME}
     env_file:
-      - .env # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
+      - .env
     volumes:
-      - pgdata:/var/lib/postgresql/data # 컨테이너가 꺼져도 데이터 유지
+      - pgdata:/var/lib/postgresql/data
+
+  # 2. 랭퓨즈 서버
+  langfuse-server:
+    image: langfuse/langfuse:2
+    container_name: langfuse_server
+    restart: always
+    depends_on:
+      - db
+    ports:
+      - "3000:3000"
+    # 중요: 랭퓨즈가 DB에 접속할 때 쓸 주소 정보를 연결합니다.
+    environment:
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/langfuse_db
+      - NEXTAUTH_SECRET=${NEXTAUTH_SECRET}
+      - SALT=${SALT}
+      - NEXTAUTH_URL=${NEXTAUTH_URL}
+      - TELEMETRY_ENABLED=false
+    env_file:
+      - .env
+
+  # 3. 랭퓨즈 워커
+  langfuse-worker:
+    image: langfuse/langfuse-worker:2
+    container_name: langfuse_worker
+    restart: always
+    depends_on:
+      - db
+    environment:
+      - DATABASE_URL=postgresql://${DB_USER}:${DB_PASSWORD}@db:5432/langfuse_db
+    env_file:
+      - .env
 
 volumes:
   pgdata:
