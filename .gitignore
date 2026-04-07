@@ -43,3 +43,49 @@ dist-ssr
 # --- 기타 (OS, 언어 등) ---
 node_modules/
 .DS_Store
+Thumbs.db
+
+# --- Python / FastAPI ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.python-version
+
+# --- C# / .NET ---
+obj/
+bin/
+*.dll
+*.pdb
+*.exe
+TestResults/
+*.nupkg
+publish/
+
+# --- Node / React ---
+build/
+.turbo/
+*.tsbuildinfo
+
+# --- AI / ML (파인튜닝, 모델 체크포인트) ---
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+wandb/
+runs/
+checkpoints/
+eval_results/
+outputs/
+mlruns/
+
+# --- AI Tools ---
+.forge-log
+.claude/
+CLAUDE.md
+GEMINI.md
+gemini.md
