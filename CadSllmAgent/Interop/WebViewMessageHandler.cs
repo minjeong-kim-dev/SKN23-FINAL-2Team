@@ -16,7 +16,7 @@
  *     REVIEW_RESULT     — Python 검토 결과 수신 → RevCloudDrawer.DrawAll()
  *     APPROVE_FIX       — 사용자 승인 → DrawingPatcher.ApplyFix() → FIX_APPLIED 반환
  *     REJECT_FIX        — 사용자 거절 → RevCloudDrawer.RemoveCloud() → FIX_APPLIED 반환
- *     ZOOM_TO_ENTITY    — 위반 카드 클릭 → Editor.Zoom(bbox + 패딩) (RES-02)
+ *     ZOOM_TO_ENTITY    — 위반 카드 클릭 → GetCurrentView/SetCurrentView(bbox + 패딩) (RES-02)
  *
  *   세션 내 상태:
  *     _pendingEntities  — 마지막 REVIEW_RESULT의 annotated_entities (APPROVE/REJECT 참조)
