@@ -1,16 +1,39 @@
-version: '3.8'
+version: "3.8"
 
 services:
+  # 1. 기존 지식 저장소 DB (pgvector)
   db:
-    image: pgvector/pgvector:pg16 # 일반 postgres 대신 pgvector가 포함된 이미지
+    image: pgvector/pgvector:pg16
     container_name: weldbot_db_container
     restart: always
     ports:
       - "5432:5432"
     env_file:
-      - .env  # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
+      - .env
     volumes:
-      - pgdata:/var/lib/postgresql/data # 컨테이너가 꺼져도 데이터 유지
+      - pgdata:/var/lib/postgresql/data
+
+  # 2. 랭퓨즈 서버 (대시보드 및 API)
+  langfuse-server:
+    image: langfuse/langfuse:latest
+    container_name: langfuse_server
+    restart: always
+    depends_on:
+      - db
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+
+  # 3. 랭퓨즈 워커 (백그라운드 비동기 처리)
+  langfuse-worker:
+    image: langfuse/langfuse-worker:latest
+    container_name: langfuse_worker
+    restart: always
+    depends_on:
+      - db
+    env_file:
+      - .env
 
 volumes:
   pgdata:
