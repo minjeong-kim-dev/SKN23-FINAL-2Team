@@ -1,4 +1,4 @@
-version: '3.8'
+version: "3.8"
 
 services:
   db:
@@ -8,7 +8,7 @@ services:
     ports:
       - "5432:5432"
     env_file:
-      - .env  # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
+      - .env # 방금 만든 .env 파일의 변수들을 컨테이너 안으로 불러옴
     volumes:
       - pgdata:/var/lib/postgresql/data # 컨테이너가 꺼져도 데이터 유지
 

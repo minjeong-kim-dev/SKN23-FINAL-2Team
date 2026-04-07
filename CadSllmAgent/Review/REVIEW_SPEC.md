@@ -50,21 +50,25 @@ Python `ChatResponse` 에 추가된 `annotated_entities` 필드.
   "sources": [],
   "annotated_entities": [
     {
-      "handle": "1A2B",           // AutoCAD 객체 핸들 (16진수 문자열)
-      "type": "BLOCK",            // LINE / ARC / BLOCK / MTEXT / DIMENSION
+      "handle": "1A2B", // AutoCAD 객체 핸들 (16진수 문자열)
+      "type": "BLOCK", // LINE / ARC / BLOCK / MTEXT / DIMENSION
       "layer": "E-CABLE",
-      "bbox": {                   // RevCloud 생성 위치 (도면 좌표)
-        "x1": 100.0, "y1": 200.0,
-        "x2": 300.0, "y2": 350.0
+      "bbox": {
+        // RevCloud 생성 위치 (도면 좌표)
+        "x1": 100.0,
+        "y1": 200.0,
+        "x2": 300.0,
+        "y2": 350.0
       },
       "violation": {
-        "id": "V001",             // 고유 ID — 승인/거절 시 이 값으로 매칭
-        "severity": "Critical",   // Critical | Major | Minor
-        "rule": "KEC 142.6",      // 근거 법규 조항
+        "id": "V001", // 고유 ID — 승인/거절 시 이 값으로 매칭
+        "severity": "Critical", // Critical | Major | Minor
+        "rule": "KEC 142.6", // 근거 법규 조항
         "description": "접지선 단면적 부족 (2.5SQ → 최소 4.0SQ)",
         "suggestion": "CABLE_SQ 속성을 4.0으로 변경",
-        "auto_fix": {             // null 이면 자동 수정 불가 (수동 처리)
-          "type": "ATTRIBUTE",    // ATTRIBUTE | LAYER | TEXT
+        "auto_fix": {
+          // null 이면 자동 수정 불가 (수동 처리)
+          "type": "ATTRIBUTE", // ATTRIBUTE | LAYER | TEXT
           "attribute_tag": "CABLE_SQ",
           "new_value": "4.0"
         }
@@ -76,11 +80,11 @@ Python `ChatResponse` 에 추가된 `annotated_entities` 필드.
 
 ### auto_fix.type 종류
 
-| type | 설명 | 필요 필드 |
-|------|------|-----------|
-| `ATTRIBUTE` | 블록 속성값 변경 | `attribute_tag`, `new_value` |
-| `LAYER` | entity 레이어 변경 | `new_value` (레이어명) |
-| `TEXT` | MText / DBText 내용 변경 | `new_value` |
+| type        | 설명                     | 필요 필드                    |
+| ----------- | ------------------------ | ---------------------------- |
+| `ATTRIBUTE` | 블록 속성값 변경         | `attribute_tag`, `new_value` |
+| `LAYER`     | entity 레이어 변경       | `new_value` (레이어명)       |
+| `TEXT`      | MText / DBText 내용 변경 | `new_value`                  |
 
 ---
 
@@ -90,16 +94,16 @@ Python `ChatResponse` 에 추가된 `annotated_entities` 필드.
 
 ### React → C# (신규 추가)
 
-| action | payload | 시점 |
-|--------|---------|------|
-| `REVIEW_RESULT` | `ReviewResult` 객체 전체 | HTTP 응답 수신 후 즉시 |
-| `APPROVE_FIX` | `{ "violation_id": "V001" }` 또는 `{ "violation_id": "ALL" }` | 승인 버튼 클릭 시 |
-| `REJECT_FIX` | `{ "violation_id": "V001" }` | 거절 버튼 클릭 시 |
+| action          | payload                                                       | 시점                   |
+| --------------- | ------------------------------------------------------------- | ---------------------- |
+| `REVIEW_RESULT` | `ReviewResult` 객체 전체                                      | HTTP 응답 수신 후 즉시 |
+| `APPROVE_FIX`   | `{ "violation_id": "V001" }` 또는 `{ "violation_id": "ALL" }` | 승인 버튼 클릭 시      |
+| `REJECT_FIX`    | `{ "violation_id": "V001" }`                                  | 거절 버튼 클릭 시      |
 
 ### C# → React (신규 추가)
 
-| action | payload | 시점 |
-|--------|---------|------|
+| action        | payload                                   | 시점                            |
+| ------------- | ----------------------------------------- | ------------------------------- |
 | `FIX_APPLIED` | `{ "violation_id": "V001" }` 또는 `"ALL"` | 도면 수정/RevCloud 제거 완료 후 |
 
 > **React 담당 (김민정)**: `listenFromCad`로 `FIX_APPLIED` 수신 시 해당 위반 항목의 승인/거절 버튼 UI 제거
@@ -125,6 +129,7 @@ ReviewResult
 ### `RevCloudDrawer.cs` — RevCloud 생성/제거 (RES-03, RES-04)
 
 **핵심 동작:**
+
 - `DrawAll(entities)` — 위반 entity 전체를 한 번의 트랜잭션으로 처리
 - `RemoveCloud(violationId)` — XData에 저장된 violation_id로 정확히 해당 객체만 삭제
 
@@ -134,16 +139,17 @@ AutoCAD .NET API에는 별도의 RevCloud 객체가 없음.
 → 직사각형 bbox의 각 변을 `arcStep` 간격으로 잘게 나눠 여러 호를 이어 붙임.
 
 **레이어 규칙:**
+
 - 모든 RevCloud + MText는 `AI_REVIEW` 전용 레이어에만 저장
 - 원본 도면 레이어에는 영향 없음
 
 **심각도별 색상 (ACI):**
 
 | Severity | 색상 | ACI 코드 |
-|----------|------|---------|
-| Critical | 빨강 | 1 |
-| Major | 주황 | 30 |
-| Minor | 노랑 | 50 |
+| -------- | ---- | -------- |
+| Critical | 빨강 | 1        |
+| Major    | 주황 | 30       |
+| Minor    | 노랑 | 50       |
 
 **XData (숨은 메타데이터):**  
 각 RevCloud + MText에 `CADSLLM` 앱 이름으로 `violation_id` 를 XData에 저장.  
@@ -152,6 +158,7 @@ AutoCAD .NET API에는 별도의 RevCloud 객체가 없음.
 ### `DrawingPatcher.cs` — 도면 직접 수정 (Q3)
 
 **핵심 동작:**
+
 - `ApplyFix(entity)` — `auto_fix.type` 에 따라 도면 entity 직접 수정
 - 수정 성공 시 자동으로 `RevCloudDrawer.RemoveCloud()` 호출 (위반 해소 표시)
 - `Handle` → `ObjectId` 변환으로 도면에서 정확한 객체를 찾음
@@ -178,6 +185,7 @@ REJECT_FIX     → RevCloudDrawer.RemoveCloud() → FIX_APPLIED 전송
 ## 5. 데모 테스트 방법 (백엔드 없이 확인)
 
 ### 사전 준비
+
 1. AutoCAD 닫기
 2. 빌드: `cd CadSllmAgent && dotnet build`
 3. AutoCAD 열기
@@ -191,11 +199,11 @@ DEMOREVIEW   ← 3개 위반 RevCloud 생성 + 화면 자동 맞춤
 
 화면에 아래 3개가 나타나야 함:
 
-| 위치 (도면 좌표) | 색상 | 내용 |
-|----------------|------|------|
-| (0,0) ~ (120,60) | 빨강 | KEC 142.6 접지선 단면적 부족 |
-| (160,0) ~ (320,90) | 주황 | ASME B31.3 배관 두께 미달 |
-| (0,130) ~ (200,220) | 노랑 | 건축법 복도 폭 미달 |
+| 위치 (도면 좌표)    | 색상 | 내용                         |
+| ------------------- | ---- | ---------------------------- |
+| (0,0) ~ (120,60)    | 빨강 | KEC 142.6 접지선 단면적 부족 |
+| (160,0) ~ (320,90)  | 주황 | ASME B31.3 배관 두께 미달    |
+| (0,130) ~ (200,220) | 노랑 | 건축법 복도 폭 미달          |
 
 ### 승인 테스트
 
