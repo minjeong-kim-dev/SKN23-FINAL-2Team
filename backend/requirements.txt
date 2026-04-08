@@ -25,7 +25,7 @@ langfuse==2.36.0
 
 # LangGraph 오케스트레이션 (양창일 / AI-01)
 langgraph==0.2.0
-langchain-core==0.2.0
+langchain-core>=0.2.27
 
 # Vector store - 세션 단위 In-Memory (송주엽 / DOC-02)
 faiss-cpu==1.8.0
@@ -40,3 +40,12 @@ pynvml==11.5.0
 python-multipart==0.0.9           # 파일 업로드
 python-jose[cryptography]==3.3.0  # JWT
 httpx==0.27.0                     # LLM health check, 외부 HTTP
+
+# 서버 상태 확인 및 DB 연결 (김민정 / API-05)
+sshtunnel==0.4.0                  # SSH 터널링 (원격 DB 접속용)
+paramiko<3.0.0                    # sshtunnel 호환용 (DSSKey 이슈 대응)
+psycopg2-binary==2.9.9            # PostgreSQL 연결 드라이버
+
+# 감리 리포트 생성 (김민정 / REP-01, REP-02)
+reportlab==4.2.2                  # PDF 리포트 생성
+opencv-python==4.10.0.84          # 도면 이미지 처리 및 캡처
