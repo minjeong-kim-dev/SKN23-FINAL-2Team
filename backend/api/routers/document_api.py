@@ -23,6 +23,18 @@ router = APIRouter()
 
 
 def upload_file_to_s3(file_obj: UploadFile, bucket: str, key: str) -> str:
+    if not (
+        settings.AWS_ACCESS_KEY_ID
+        and settings.AWS_SECRET_ACCESS_KEY
+        and settings.AWS_S3_BUCKET_NAME
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "S3 is not configured. Set AWS_ACCESS_KEY_ID, "
+                "AWS_SECRET_ACCESS_KEY, and AWS_S3_BUCKET_NAME."
+            ),
+        )
     try:
         import boto3
     except ModuleNotFoundError as exc:
