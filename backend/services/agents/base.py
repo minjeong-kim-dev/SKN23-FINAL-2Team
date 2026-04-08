@@ -1,24 +1,22 @@
 """
-File    : backend/agents/base.py
-Author  : 김지우
+File    : backend/services/agents/base.py
+Author  : 양창일
 Create  : 2026-04-07
-Description : 모든 에이전트 클래스의 기반이 되는 베이스 클래스 정의
+Description : 각 도메인 agent가 공통으로 상속받는 기본 클래스
 
 Modification History :
-    - 2026-04-07 (김지우) : 초기 인터페이스 설계
+    - 2026-04-07 (김지윤) : 초기 구조 생성
+    - 2026-04-08 (양창일) : 도메인 공통 stub 실행 로직 정리
 """
 
-import openai
+from typing import Any
+
 
 class BaseAgent:
-    def __init__(self, api_key: str, base_url: str):
-        self.client = openai.OpenAI(api_key=api_key, base_url=base_url)
-        self.model = "qwen3.5-27b-qlora"
+    domain: str = "unknown"
 
-    def generate_response(self, messages, tools=None):
-        return self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto" if tools else None
-        )
+    async def run(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "domain": self.domain,
+            "received_payload": payload,
+        }
