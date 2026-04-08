@@ -1,20 +1,16 @@
 """
-File    : services/agents/fire/fire_agent.py
-Author  : 김지우
+File    : backend/services/agents/fire/fire_agent.py
+Author  : 양창일
 Create  : 2026-04-07
-Description : BaseAgent를 상속받아 구현된 소방 도메인 메인 에이전트
+Description : 소방 도메인 agent
 
 Modification History :
-    - 2026-04-07 (김지우) : 소방 에이전트 틀
+    - 2026-04-07 (김지윤) : 초기 구조 생성
+    - 2026-04-08 (양창일) : 클래스명 및 공통 실행 인터페이스 정리
 """
-from services.agents.base import BaseAgent 
+
+from backend.services.agents.base import BaseAgent
 
 
-class PipingAgent(BaseAgent):
-    def __init__(self, api_key: str, base_url: str, db_conn):
-        # 부모 클래스의 초기화 메서드 호출 (OpenAI 클라이언트 및 모델 설정)
-        super().__init__(api_key, base_url)
-        
-        self.system_prompt = (
-            "더미더미더미더미더미"
-        )
+class FireAgent(BaseAgent):
+    domain = "fire"

@@ -1,20 +1,28 @@
 """
 File    : backend/app.py
-Author  : 김지우
+Author  : 김지윤
 Create  : 2026-04-06
-Description :
+Description : FastAPI 앱 생성 및 API 라우터 등록
 
 Modification History :
-    - 2026-04-06 (김지우) : 초기 구조 생성
+    - 2026-04-06 (김지윤) : 초기 구조 생성
+    - 2026-04-08 (양창일) : 라우터 등록 구조 및 주석 정리
 """
+
 from fastapi import FastAPI
-from backend.api.routers import document_api
-from mcp_server.server import mcp
+from fastapi.middleware.cors import CORSMiddleware
+
+from backend.api.routers import agent_api, document_api
 
 app = FastAPI()
 
-# 1. 일반 클라이언트(오토캐드 C#)용 REST API 라우터 등록
-app.include_router(document_api.router, prefix="/api/v1/docs", tags=["documents"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-# 2. LLM 에이전트 통신용 MCP 서버 엔드포인트 등록 (주로 SSE 방식 사용)
-# app.mount("/mcp", mcp.asgi_app) 형태이거나 별도 SSE 라우터 추가
+app.include_router(document_api.router, prefix="/api/v1/documents", tags=["documents"])
+app.include_router(agent_api.router, prefix="/api/v1", tags=["agents"])
