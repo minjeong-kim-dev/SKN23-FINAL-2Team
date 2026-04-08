@@ -2,101 +2,223 @@
 
 ## 1. 개요
 
-| 항목           | 내용                  |
-| :------------- | :-------------------- |
-| **DBMS**       | PostgreSQL            |
-| **Extensions** | `vector`, `uuid-ossp` |
+| 항목 | 내용 |
+| :--- | :--- |
+| **DBMS** | PostgreSQL 15+ |
+| **Extensions** | `uuid-ossp` (식별자 생성), `vector` (pgvector 임베딩 검색) |
 
-### 주요 특징
-
-- S3 클라우드 스토리지 연동 아키텍처
-- JSONB 속성을 활용한 카테고리(서랍장) 및 출처 필터링
-- 대량 데이터 초기 적재(Bulk Insert) 최적화: 벡터 인덱스(HNSW)는 데이터 적재 **후** 생성 예정
-- **보안 및 수명 주기 관리: 임시 시방서의 S3 및 DB 데이터 자동 파기(Auto-Expiration) 지원**
+### 주요 특징 (Architecture Highlights)
+* **B2B 멀티 테넌시 격리 구조:** 모든 기업 데이터와 매핑 규칙, 임시 시방서는 `org_id`를 기준으로 철저히 분리되어 타사 데이터 유출을 방지합니다.
+* **하이브리드 RAG 이중화:** 전역 표준 문서(`documents_s3`)와 기업 커스텀 문서(`temp_documents`) 저장소를 분리하고, BGE-M3 모델에 맞춘 Dense/Sparse 벡터를 모두 지원합니다.
+* **단일 진실 공급원(SSOT) 매핑 체계:** 현장의 비표준 은어/약어를 AI가 이해하는 단일 법적/표준 명칭(`standard_terms`)으로 강제 치환하는 무결성 맵핑을 구현했습니다.
+* **과금 및 라이센스 추적:** C# 플러그인에서 접속하는 물리적 단말기(`devices`)와 토큰 사용량(`api_usage_logs`)을 일일 단위로 로깅하여 정확한 과금 근거를 확보합니다.
 
 ---
 
-## 2. 테이블 목록
+## 2. 테이블 목록 (Table Inventory)
 
-| 테이블명          | 논리명              | 설명                                                                      |
-| :---------------- | :------------------ | :------------------------------------------------------------------------ |
-| `documents`       | 정규 문서 마스터    | 회사 차원의 공식 승인 문서 관리 (영구 보관)                               |
-| `temp_documents`  | 임시 문서 마스터    | 사용자가 특정 기간만 참조하기 위해 업로드한 문서 관리 (기간 만료 시 파기) |
-| `document_chunks` | 텍스트 청크 및 벡터 | 문서를 분할한 텍스트 조각 및 임베딩 벡터 통합 보관소                      |
+테이블은 역할에 따라 4개의 논리적 그룹으로 분류됩니다.
+
+| 그룹 | 테이블명 | 논리명 | 설명 |
+| :--- | :--- | :--- | :--- |
+| **Admin & B2B** | `system_admins` | 시스템 관리자 | 플랫폼 총괄 운영자 계정 |
+| | `organizations` | 고객사 (기업) | B2B 서비스 가입 기업 기본 정보 |
+| **Billing & Auth**| `licenses` | API 라이센스 | 기업별 C# 플러그인 접속용 인증 키 |
+| | `payments` | 결제 이력 | 구독 플랜 결제 및 갱신 내역 |
+| | `api_usage_logs`| API 사용 로그 | 일자/라이센스별 토큰 소비량 및 호출 횟수 |
+| **Interaction** | `devices` | 등록 단말기 | 라이센스가 적용된 실제 PC(HW) 정보 |
+| | `chat_sessions` | 채팅 세션 | 도메인별 대화방 (Context 유지) |
+| | `chat_messages` | 개별 대화 메시지 | 사용자 발화 및 AI 도구 호출 로그 |
+| **Hybrid RAG** | `documents_s3` | 전역 문서 | 법규, 규격 등 모든 조직이 공유하는 문서 메타데이터 |
+| | `document_chunks` | 전역 문서 청크 | 전역 문서의 하이브리드 RAG용 벡터/텍스트 데이터 |
+| | `temp_documents`| 임시 문서 (기업용)| 특정 기업이 업로드한 보안 문서 (기간 만료 시 파기) |
+| | `temp_document_chunks`| 임시 문서 청크 | 임시 문서의 하이브리드 RAG용 벡터/텍스트 데이터 |
+| **Semantic** | `standard_terms` | 표준 용어 마스터 | AI가 인지하는 단일 공식 명칭 및 법적 근거 (SSOT) |
+| | `mapping_rules` | 사용자 매핑 규칙 | 기업별 현장 은어를 표준 용어에 1:N으로 연결 |
 
 ---
 
 ## 3. 테이블 상세 명세
 
-### 3.1. `documents` (정규 문서 마스터)
+### 1) Admin & B2B (시스템 관리 및 고객사)
 
-S3 버킷에 업로드된 공식 매뉴얼, 시방서 등 원본 파일의 정보를 저장합니다.
+#### 3.1. `system_admins` (시스템 관리자)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 관리자 고유 식별자 |
+| `email` | `VARCHAR(255)` | - | N | - | 로그인 이메일 (UNIQUE) |
+| `password_hash` | `TEXT` | - | N | - | 비밀번호 해시 |
+| `role` | `VARCHAR(50)` | - | Y | `'super_admin'` | 권한 등급 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 계정 생성 일시 |
 
-#### Columns
-
-| 컬럼명       | 데이터 타입    | PK/FK | Null | Default              | 설명 (Comment)                |
-| :----------- | :------------- | :---: | :--: | :------------------- | :---------------------------- |
-| `id`         | `UUID`         |  PK   |  N   | `uuid_generate_v4()` | 문서 고유 식별자              |
-| `file_name`  | `VARCHAR(255)` |   -   |  N   | -                    | 원본 파일명 (확장자 포함)     |
-| `s3_url`     | `TEXT`         |   -   |  N   | -                    | S3 저장소 내 파일 경로        |
-| `file_type`  | `VARCHAR(50)`  |   -   |  Y   | -                    | 파일 확장자 (`pdf`, `txt` 등) |
-| `created_at` | `TIMESTAMPTZ`  |   -   |  Y   | `CURRENT_TIMESTAMP`  | 문서 DB 등록 일시             |
-
-#### Indexes
-
-| 인덱스명         | 유형        | 비고 |
-| :--------------- | :---------- | :--- |
-| `documents_pkey` | Primary Key | `id` |
-
----
-
-### 3.2. `temp_documents` (임시 문서 마스터)
-
-오토캐드 플러그인 등을 통해 사용자가 개별적으로 업로드한 임시 문서를 관리합니다. 설정된 `expires_at`이 지나면 백그라운드 스케줄러에 의해 삭제됩니다.
-
-#### Columns
-
-| 컬럼명         | 데이터 타입    | PK/FK | Null | Default              | 설명 (Comment)                                    |
-| :------------- | :------------- | :---: | :--: | :------------------- | :------------------------------------------------ |
-| `id`           | `UUID`         |  PK   |  N   | `uuid_generate_v4()` | 임시 문서 고유 식별자                             |
-| `user_id`      | `UUID`         |   -   |  N   | -                    | 등록자(유료 회원) 고유 식별자                     |
-| `project_id`   | `VARCHAR(50)`  |   -   |  N   | -                    | 프로젝트 식별 코드                                |
-| `session_id`   | `VARCHAR(50)`  |   -   |  N   | -                    | 사용자 세션 식별자                                |
-| `file_name`    | `VARCHAR(255)` |   -   |  N   | -                    | 원본 파일명                                       |
-| `storage_type` | `VARCHAR(20)`  |   -   |  N   | -                    | 저장소 환경 (s3 등)                               |
-| `storage_url`  | `TEXT`         |   -   |  N   | -                    | 스토리지 내 물리적 경로                           |
-| `comment`      | `TEXT`         |   -   |  Y   | -                    | 사용자 추가 메모                                  |
-| `status`       | `VARCHAR(20)`  |   -   |  Y   | `'pending'`          | 데이터 처리 상태 (pending, processing, completed) |
-| `expires_at`   | `TIMESTAMPTZ`  |   -   |  N   | -                    | 자동 파기 예정 일시 (UTC 기준 저장)               |
-| `created_at`   | `TIMESTAMPTZ`  |   -   |  Y   | `CURRENT_TIMESTAMP`  | 데이터 생성 일시                                  |
-
-#### Indexes
-
-| 인덱스명              | 유형        | 비고 |
-| :-------------------- | :---------- | :--- |
-| `temp_documents_pkey` | Primary Key | `id` |
+#### 3.2. `organizations` (고객사/기업)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 기업 고유 식별자 |
+| `company_name` | `VARCHAR(200)` | - | N | - | 기업명 |
+| `admin_email` | `VARCHAR(255)` | - | N | - | 기업 최고 관리자 계정 (UNIQUE) |
+| `password_hash` | `TEXT` | - | N | - | 관리자 비밀번호 해시 |
+| `plan` | `VARCHAR(20)` | - | N | `'basic'` | 구독 플랜 (basic, enterprise) |
+| `max_seats` | `INT` | - | Y | - | 허용 최대 PC 대수 |
+| `daily_request_limit`| `INT` | - | Y | `10000` | 일일 최대 API 호출 제한량 |
+| `business_reg_number`| `VARCHAR(50)` | - | Y | - | 사업자등록번호 |
+| `business_reg_s3_url`| `TEXT` | - | Y | - | 사업자등록증 사본 URL |
+| `verification_status`| `VARCHAR(20)` | - | N | `'pending'` | 인증 상태 |
+| `verified_by` | `UUID` | FK | Y | - | 인증 처리한 system_admins(id) |
+| `verified_at` | `TIMESTAMPTZ` | - | Y | - | 인증 일시 |
+| `is_active` | `BOOLEAN` | - | N | `true` | 기업 계정 활성화 여부 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 가입 일시 |
 
 ---
 
-### 3.3. `document_chunks` (텍스트 청크 및 벡터)
+### 2) Billing & Auth (결제, 인증 및 과금 로깅)
 
-원본 문서를 일정 단위로 나눈 텍스트 조각과 벡터를 저장합니다. `documents`와 `temp_documents` 양쪽의 데이터를 모두 수용하기 위해 물리적인 외래키(FK) 제약조건을 해제했습니다.
+#### 3.3. `licenses` (API 라이센스)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 라이센스 식별자 |
+| `org_id` | `UUID` | FK | N | - | 소속 기업 (organizations.id) |
+| `api_key` | `VARCHAR(64)` | - | N | - | C# 인증용 발급 키 (UNIQUE) |
+| `status` | `VARCHAR(20)` | - | N | `'active'` | 상태 (active, revoked, expired) |
+| `starts_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 사용 시작일 |
+| `expires_at` | `TIMESTAMPTZ` | - | Y | - | 만료 예정일 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 키 발급 일시 |
 
-#### Columns
+#### 3.4. `payments` (결제 이력)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 결제 고유 식별자 |
+| `org_id` | `UUID` | FK | N | - | 결제 기업 (organizations.id) |
+| `plan_name` | `VARCHAR(20)` | - | N | - | 결제 플랜명 |
+| `seats` | `INT` | - | Y | - | 구매 라이센스 수량 |
+| `amount` | `DECIMAL(12,2)`| - | N | - | 결제 금액 |
+| `pg_transaction_id`| `VARCHAR(100)` | - | Y | - | PG사 거래 번호 |
+| `status` | `VARCHAR(20)` | - | N | `'pending'` | 결제 상태 |
+| `generated_license_id`| `UUID`| FK | Y | - | 발급된 라이센스 (licenses.id) |
+| `billing_period_start`| `TIMESTAMPTZ`| - | Y | - | 구독 보장 시작일 |
+| `billing_period_end` | `TIMESTAMPTZ`| - | Y | - | 구독 보장 종료일 |
+| `completed_at` | `TIMESTAMPTZ` | - | Y | - | 실제 결제 완료 일시 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 결제 생성 일시 |
 
-| 컬럼명        | 데이터 타입    |   PK/FK   | Null | Default              | 설명 (Comment)                                               |
-| :------------ | :------------- | :-------: | :--: | :------------------- | :----------------------------------------------------------- |
-| `id`          | `UUID`         |    PK     |  N   | `uuid_generate_v4()` | 청크 고유 식별자                                             |
-| `document_id` | `UUID`         | 논리적 FK |  N   | -                    | 원본 문서 ID (`documents.id` 또는 `temp_documents.id` 매핑)  |
-| `chunk_index` | `INTEGER`      |     -     |  Y   | -                    | 원본 문서 내 텍스트 조각의 순서                              |
-| `content`     | `TEXT`         |     -     |  N   | -                    | 추출된 실제 텍스트 내용                                      |
-| `metadata`    | `JSONB`        |     -     |  Y   | -                    | 필터링용 메타데이터 (출처 테이블, project_id, session_id 등) |
-| `embedding`   | `VECTOR(1024)` |     -     |  Y   | -                    | 텍스트 임베딩 벡터                                           |
+#### 3.5. `api_usage_logs` (API 사용 로그)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 로그 고유 식별자 |
+| `org_id` | `UUID` | FK | N | - | organizations.id |
+| `license_id` | `UUID` | FK | N | - | licenses.id |
+| `date_dt` | `DATE` | - | N | `CURRENT_DATE` | 집계 기준 일자 |
+| `total_requests` | `INT` | - | Y | `0` | 해당 일자 API 총 호출 횟수 |
+| `total_tokens_used`| `INT` | - | Y | `0` | 해당 일자 소모 토큰 총합 |
+| `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 최근 업데이트 일시 |
 
-#### Indexes
+> **인덱스 제약 조건:** `UNIQUE(license_id, date_dt)` 로 일자별 단일 로우 보장.
 
-| 인덱스명                        | 유형        | 대상                          | 목적                                                 |
-| :------------------------------ | :---------- | :---------------------------- | :--------------------------------------------------- |
-| `document_chunks_pkey`          | Primary Key | `id`                          | 기본키                                               |
-| `idx_document_chunks_metadata`  | GIN         | `metadata`                    | JSONB 내부 필터링 속도 향상                          |
-| `idx_document_chunks_embedding` | HNSW        | `embedding vector_cosine_ops` | 벡터 코사인 유사도 검색 최적화 (데이터 적재 후 생성) |
+---
+
+### 3) Interaction (클라이언트 연동 및 채팅)
+
+#### 3.6. `devices` (등록 단말기)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 단말기 내부 식별자 |
+| `license_id` | `UUID` | FK | N | - | 사용 중인 라이센스 (licenses.id) |
+| `machine_id` | `VARCHAR(128)` | - | N | - | PC 고유 식별값 (HW 정보 등) |
+| `hostname` | `VARCHAR(100)` | - | Y | - | PC 네트워크 이름 |
+| `os_user` | `VARCHAR(100)` | - | Y | - | OS 로그인 유저명 |
+| `is_active` | `BOOLEAN` | - | N | `true` | 활성/차단 상태 |
+
+#### 3.7. `chat_sessions` (채팅 세션)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 세션 고유 식별자 |
+| `device_id` | `UUID` | FK | N | - | 단말기 ID (devices.id) |
+| `domain_type` | `VARCHAR(20)` | - | N | - | 대화 도메인 (electric 등) |
+| `session_title` | `VARCHAR(200)` | - | Y | - | UI 노출용 자동 생성 제목 |
+| `context_state` | `JSONB` | - | Y | - | 도면 전역 상태 캐싱 데이터 |
+
+#### 3.8. `chat_messages` (개별 대화 메시지)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 메시지 고유 식별자 |
+| `session_id` | `UUID` | FK | N | - | 소속 세션 (chat_sessions.id) |
+| `role` | `VARCHAR(20)` | - | N | - | 작성자 (user, assistant, tool) |
+| `content` | `TEXT` | - | N | - | 텍스트 내용 |
+| `tool_calls` | `JSONB` | - | Y | - | 에이전트 도구 호출 내역 |
+| `active_object_ids`| `JSONB` | - | Y | - | CAD 내 선택된 객체 ID 목록 |
+| `token_count` | `INT` | - | Y | `0` | 해당 턴 소모 토큰 |
+
+---
+
+### 4) Hybrid RAG (임베딩 및 문서 지식 베이스)
+
+#### 3.9. `documents_s3` (전역 문서 메타데이터)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 전역 문서 식별자 |
+| `file_name` | `VARCHAR(255)` | - | N | - | S3에 업로드된 원본 파일명 |
+| `s3_url` | `TEXT` | - | N | - | 원본 파일 경로 |
+| `file_type` | `VARCHAR(50)` | - | Y | - | 확장자 (pdf, docx) |
+
+#### 3.10. `document_chunks` (전역 문서 청크)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 청크 식별자 |
+| `document_id` | `UUID` | FK | N | - | 원본 문서 (ON DELETE CASCADE) |
+| `chunk_index` | `INT` | - | Y | - | 순서 인덱스 |
+| `content` | `TEXT` | - | N | - | 추출된 텍스트 원문 |
+| `metadata` | `JSONB` | - | Y | - | 메타데이터 (페이지, 조항 등) |
+| `dense_embedding`| `VECTOR(1024)` | - | Y | - | BGE-M3 Dense 벡터 |
+| `sparse_embedding`| `JSONB` | - | Y | - | BGE-M3 Sparse 가중치 벡터 |
+
+#### 3.11. `temp_documents` (기업 전용 커스텀 시방서)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 임시 문서 식별자 |
+| `org_id` | `UUID` | FK | N | - | 소유 기업 (organizations.id) |
+| `device_id` | `UUID` | FK | Y | - | 업로드한 PC 단말기 (devices.id) |
+| `file_name` | `VARCHAR(255)` | - | N | - | 파일명 |
+| `storage_url` | `TEXT` | - | N | - | 저장소 URL |
+| `status` | `VARCHAR(20)` | - | Y | `'pending'` | 벡터화 처리 상태 |
+| `expires_at` | `TIMESTAMPTZ` | - | Y | - | 데이터 파기 기한 |
+
+#### 3.12. `temp_document_chunks` (기업 전용 청크)
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | - |
+| `temp_document_id`| `UUID`| FK | N | - | 원본 임시 문서 (ON DELETE CASCADE) |
+| `content` | `TEXT` | - | N | - | - |
+| `dense_embedding`| `VECTOR(1024)` | - | Y | - | - |
+| `sparse_embedding`| `JSONB` | - | Y | - | - |
+
+---
+
+### 5) Semantic Standardization (용어 표준화 및 매핑)
+
+#### 3.13. `standard_terms` (표준 용어 마스터)
+AI 에이전트가 기준으로 삼는 단일 진실 공급원(SSOT)입니다.
+
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 표준 용어 식별자 |
+| `domain_type` | `VARCHAR(50)` | - | N | - | 적용 분야 (piping, electric 등) |
+| `category` | `VARCHAR(100)` | - | N | - | 부품/설비 카테고리 |
+| `standard_name` | `VARCHAR(255)` | - | N | - | 시스템 내 공식 명칭 (예: 게이트밸브) |
+| `aliases` | `JSONB` | - | Y | - | 보편적 동의어 리스트 |
+| `unit_type` | `VARCHAR(50)` | - | Y | - | 기본 스펙 단위 (kW, mm 등) |
+| `legal_reference`| `VARCHAR(255)` | - | Y | - | 법적 근거 또는 규격 조항 |
+| `is_active` | `BOOLEAN` | - | Y | `TRUE` | 사용 여부 |
+
+> **인덱스:** `domain_type`, `standard_name` 트리 인덱스 및 `aliases` GIN 인덱스 지원.
+
+#### 3.14. `mapping_rules` (기업 맞춤 사용자 매핑 규칙)
+현장의 비표준 은어를 `standard_terms`로 치환하는 라우팅 테이블입니다.
+
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 매핑 규칙 고유 식별자 |
+| `org_id` | `UUID` | FK | N | - | 룰을 보유한 기업 (ON DELETE CASCADE) |
+| `domain_type` | `VARCHAR(50)` | - | N | - | 해당 도메인 |
+| `source_key` | `VARCHAR(255)` | - | N | - | 현장 입력 용어 (예: 사라게이트) |
+| `standard_term_id`| `UUID` | FK | N | - | **연결될 표준 용어 (ON DELETE RESTRICT)** |
+| `style_config` | `JSONB` | - | Y | - | C# 클라이언트 렌더링 스타일 메타데이터 |
+| `is_active` | `BOOLEAN` | - | Y | `TRUE` | - |
