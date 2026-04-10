@@ -13,7 +13,7 @@ from backend.services.health_service import HealthService
 
 router = APIRouter()
 
-@router.get("/health", tags=["system"])
+@router.get("/health", tags=["health"])
 async def get_server_health():
     """서버 상태 확인 (DB, vLLM 모델 포함)"""
     db_health = await HealthService.check_db_health()

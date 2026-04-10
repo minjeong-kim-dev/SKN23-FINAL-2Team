@@ -18,6 +18,7 @@ from backend.core.config import settings
 tunnel = None
 db_url = settings.DATABASE_URL
 
+# USE_SSH_TUNNEL=True
 if settings.USE_SSH_TUNNEL:
     from sshtunnel import SSHTunnelForwarder
     

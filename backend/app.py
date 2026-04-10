@@ -27,4 +27,4 @@ app.add_middleware(
 
 app.include_router(document_api.router, prefix="/api/v1/documents", tags=["documents"])
 app.include_router(agent_api.router, prefix="/api/v1", tags=["agents"])
-app.include_router(health_api.router, prefix="/api/v1", tags=["system"])
+app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
