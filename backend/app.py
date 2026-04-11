@@ -7,12 +7,13 @@ Description : FastAPI 앱 생성 및 API 라우터 등록
 Modification History :
     - 2026-04-06 (김지우) : 초기 구조 생성
     - 2026-04-08 (양창일) : 라우터 등록 구조 및 주석 정리
+    - 2026-04-08 (김민정) : health_api 추가
 """
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api.routers import agent_api, document_api
+from backend.api.routers import agent_api, document_api, health_api
 
 from api.routers import cad_interop  # 추가한 라우터 임포트
 from core.socket_manager import manager # 소켓 매니저
@@ -29,6 +30,7 @@ app.add_middleware(
 
 app.include_router(document_api.router, prefix="/api/v1/documents", tags=["documents"])
 app.include_router(agent_api.router, prefix="/api/v1", tags=["agents"])
+<<<<<<< HEAD
 
 # 1. REST API 라우터 등록
 app.include_router(cad_interop.router, prefix="/api/v1/cad", tags=["cad"])
@@ -48,3 +50,6 @@ async def websocket_endpoint(websocket: FastAPI.WebSocket, client_type: str):
             
     except Exception:
         manager.disconnect(websocket, client_type)
+=======
+app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
+>>>>>>> cb818660b8242d16d70c79ea6ca88db239cd7372
