@@ -2,46 +2,55 @@
 File    : backend/core/config.py
 Author  : 김지우
 Create  : 2026-04-07
-Description : 시스템 전반의 환경변수 및 고정 설정 관리
+Description : 환경변수 설정
 Modification History :
     - 2026-04-07 (김지우) : .env의 개별 DB 설정값을 조합하여 접속 URL 생성
-    - 2026-04-08 (김지우) : S3 경로 규칙, 파일 제한 상수 및 AI 설정 추가
+    - 2026-04-08 : DATABASE_URL 단일 변수 우선(Compose 등), S3 키는 업로드 시에만 필수
+    - 2026-04-08 (김민정) : vLLM 서버 설정 추가, SSH 터널링(로컬 개발용) 설정 추가
 """
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import computed_field, SecretStr
-from typing import Set
+
 
 class Settings(BaseSettings):
-    
-    DB_HOST: str
-    DB_PORT: int = 5432
-    DB_NAME: str
-    DB_USER: str
-    DB_PASSWORD: SecretStr
+    database_url_override: str | None = Field(
+        default=None,
+        validation_alias="DATABASE_URL",
+    )
 
-    @computed_field
+    DB_HOST: str = "localhost"
+    DB_PORT: int = 5432
+    DB_NAME: str = "postgres"
+    DB_USER: str = "postgres"
+    DB_PASSWORD: str = ""
+
+    AWS_ACCESS_KEY_ID: str | None = None
+    AWS_SECRET_ACCESS_KEY: str | None = None
+    AWS_S3_BUCKET_NAME: str | None = None
+    AWS_REGION: str = "ap-northeast-2"
+
+    # vLLM 설정 (기본값 추가하여 에러 방지)
+    VLLM_SERVER_URL: str = "http://localhost:8000/v1"
+    VLLM_API_KEY: str = "token-unused"
+    VLLM_STATS_ENABLED: bool = True
+
+    # SSH 터널링
+    USE_SSH_TUNNEL: bool = False
+    SSH_HOST: str = ""
+    SSH_PORT: int = 22
+    SSH_USER: str = ""
+    SSH_KEY_PATH: str = ""
+
     @property
     def DATABASE_URL(self) -> str:
-        return f"postgresql://{self.DB_USER}:{self.DB_PASSWORD.get_secret_value()}@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
-
-    AWS_ACCESS_KEY_ID: str
-    AWS_SECRET_ACCESS_KEY: SecretStr
-    AWS_S3_BUCKET_NAME: str
-    AWS_REGION: str = "ap-northeast-2"
-    
-    S3_PREFIX_MASTER: str = "standards"
-    S3_PREFIX_TEMP: str = "temp"
-
-    ALLOWED_EXTENSIONS: Set[str] = {"pdf", "json", "txt", "docx"}
-    MAX_FILE_SIZE: int = 50 * 1024 * 1024
-
-    RUNPOD_API_KEY: SecretStr | None = None
-    RUNPOD_ENDPOINT_ID: str | None = None
-    OPENAI_API_KEY: SecretStr | None = None
-    
-    EMBEDDING_MODEL: str = "BGE-M3"
-    CONTEXTUAL_RETRIEVAL_MODEL: str = "gpt-4o-mini" # 이거 바꿀거임 ㄱㄷ
+        if self.database_url_override:
+            return self.database_url_override
+        return (
+            f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}"
+            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+        )
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
 
 settings = Settings()
