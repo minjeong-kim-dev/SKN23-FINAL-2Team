@@ -21,7 +21,7 @@
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
-namespace CadSllmAgent.Extraction
+namespace CadSllmAgent.Models
 {
     /// <summary>
     /// EXT-01 추출 결과 최상위 객체.

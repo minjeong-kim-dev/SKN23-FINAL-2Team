@@ -4,6 +4,7 @@ using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Interop;
 using Autodesk.AutoCAD.Interop.Common;
 using CadSllmAgent.UI;
+using CadSllmAgent.Services;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent
@@ -11,6 +12,7 @@ namespace CadSllmAgent
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class PluginEntry : IExtensionApplication
     {
+
         public void Initialize()
         {
             AcApp.Idle += Application_Idle;
@@ -25,6 +27,9 @@ namespace CadSllmAgent
 
             // 플러그인 로드 시 자동 에이전트 창 열기
             AgentPalette.Show();
+
+            // 파이썬 서버와 WebSocket 연결 시작 (비동기)
+            _ = SocketClient.ConnectAsync();
         }
 
         private void CreateTopMenuBar()
@@ -55,13 +60,14 @@ namespace CadSllmAgent
                 agentMenu.AddMenuItem(agentMenu.Count, "배관 에이전트", "APIPE ");
                 agentMenu.AddMenuItem(agentMenu.Count, "건축 에이전트", "AARCH ");
                 agentMenu.AddMenuItem(agentMenu.Count, "소방 에이전트", "AFIRE ");
-                agentMenu.AddMenuItem(agentMenu.Count, "자유 질의", "AFREE ");
+                
 
                 // 구분선 삽입
                 agentMenu.AddSeparator(agentMenu.Count);
 
                 // 시방서 모달 항목 추가
                 agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
+                agentMenu.AddMenuItem(agentMenu.Count, "API키 관리...", "AGENT_KEY_MANAGE ");
 
                 // 상단 메뉴바 맨 끝에 삽입
                 agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);

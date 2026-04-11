@@ -1,38 +1,37 @@
 /*
-File : front/src/components/chat/AgentChat.tsx
-Author : 김지우
-Create : 2026-03-31
-Description : 사용자와 AI가 대화하고 도면 제어 명령을 내리는 UI 컴포넌트
-
-Modification History :
-- 2026-03-31 (김지우) : 초기 생성
-- 2026-03-31 (김지우) : 다크 모드(dark:) Tailwind 클래스 및 트랜지션 적용
-*/
+ * File        : frontend/src/components/chat/AgentChat.tsx
+ * Author      : 김지우
+ * Create      : 2026-03-31
+ * Modified    : 2026-04-12 (Python WebSocket 아키텍처 적용)
+ * Description : 사용자와 AI가 대화하고 도면 제어 명령을 내리는 UI 컴포넌트
+ */
 
 import { useState } from "react";
 import { useAgentStore } from "../../store/agentStore";
-import { sendToCad } from "../../api/interop";
+import { useSocket } from "../../hooks/useSocket";
 
 export default function AgentChat() {
   const { messages, addMessage } = useAgentStore();
+  const { sendMessage } = useSocket();
   const [input, setInput] = useState("");
 
   const handleSend = () => {
     if (!input.trim()) return;
 
+    // 1. 유저 메시지 화면에 띄우기
     addMessage({ id: Date.now().toString(), sender: "user", text: input });
 
+    // 2. 파이썬 백엔드로 전송
     if (input.includes("추출") || input.includes("분석")) {
-      sendToCad("EXTRACT_DATA");
+      sendMessage("EXTRACT_DATA", {}); // 파이썬 거쳐서 캐드로 전달
     } else {
-      sendToCad("USER_CHAT", { text: input });
+      sendMessage("USER_CHAT", { text: input }); // AI가 답변할 일반 챗
     }
 
     setInput("");
   };
 
   return (
-    // 배경을 부모에 맞게 투명(transparent)하게 처리하여 자연스럽게 어우러지도록 수정
     <div className="flex flex-col h-full bg-white dark:bg-transparent transition-colors duration-300">
       {/* 채팅 내역 영역 */}
       <div className="flex-1 overflow-y-auto p-4 space-y-4">
@@ -46,8 +45,7 @@ export default function AgentChat() {
                 ${
                   msg.sender === "user"
                     ? "bg-blue-600 text-white"
-                    : // 에이전트 메시지: 라이트 모드에선 밝은 회색, 다크 모드에선 짙은 회색(#333333)으로 분기
-                      "bg-gray-100 text-gray-800 dark:bg-[#333333] dark:text-gray-200"
+                    : "bg-gray-100 text-gray-800 dark:bg-[#333333] dark:text-gray-200"
                 }`}
             >
               {msg.text}
@@ -64,7 +62,6 @@ export default function AgentChat() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleSend()}
-            // 입력창 다크 모드 스타일 적용 (배경색, 테두리, 텍스트, placeholder 색상)
             className="flex-1 p-2 rounded text-sm focus:outline-none transition-colors duration-300
                        bg-white border border-gray-300 text-gray-900 placeholder-gray-400 focus:border-blue-500
                        dark:bg-[#1e1e1e] dark:border-[#555555] dark:text-gray-100 dark:placeholder-gray-500 dark:focus:border-blue-400"

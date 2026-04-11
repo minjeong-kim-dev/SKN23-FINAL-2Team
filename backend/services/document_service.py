@@ -30,7 +30,7 @@ def create_temp_document(
     """
     사용자가 UI에서 입력한 코멘트와 보관 기간을 적용하여 임시 문서를 생성합니다.
     """
-    # SQL의 INTERVAL을 동적으로 설정하여 만료일 계산
+    # SQL의 INTERVAL을 동적으로 설정하여 만료일 계산 : 파일 보관기간 설정에 따른 자동삭제 기능
     query = text("""
         INSERT INTO temp_documents (
             org_id, device_id, file_name, storage_type, storage_url, 

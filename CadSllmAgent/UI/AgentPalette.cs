@@ -6,7 +6,6 @@ using System.Windows.Forms.Integration;
 using Autodesk.AutoCAD.Windows;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
-using CadSllmAgent.Interop;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.UI
@@ -97,8 +96,8 @@ namespace CadSllmAgent.UI
                     {
                         if (!e.IsSuccess) return;
 
-                        var handler = new WebViewMessageHandler();
-                        handler.Initialize(_webView.CoreWebView2);
+                        //var handler = new WebViewMessageHandler();
+                        //handler.Initialize(_webView.CoreWebView2);
 
                         _webView.Source = new Uri("http://localhost:5173/");
 
