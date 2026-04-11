@@ -4,6 +4,7 @@ using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Colors;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.Geometry;
+using CadSllmAgent.Models;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Review

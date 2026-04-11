@@ -1,12 +1,13 @@
 """
 File    : backend/api/routers/document_api.py
-Author  : 김지윤
+Author  : 김지우
 Create  : 2026-04-07
 Description : 임시 문서 업로드 및 저장 API 라우터
+            - 요청을 받아 검증하고 S3에 업로드
 
 Modification History :
-    - 2026-04-06 (김지윤) : 초기 구조 생성
-    - 2026-04-07 (김지윤) : DB 구조에 따른 코드 수정
+    - 2026-04-06 (김지우) : 초기 구조 생성
+    - 2026-04-07 (김지우) : DB 구조에 따른 코드 수정
     - 2026-04-08 (양창일) : boto3 지연 로딩 및 S3 설정 키 참조 정리
 """
 
@@ -21,7 +22,7 @@ from backend.services import document_service
 
 router = APIRouter()
 
-
+# 동적 모듈 로딩 : 실제 업로드 요청이 들어왔을때만 로드
 def upload_file_to_s3(file_obj: UploadFile, bucket: str, key: str) -> str:
     if not (
         settings.AWS_ACCESS_KEY_ID
@@ -63,8 +64,8 @@ async def upload_temp_document(
     db: Session = Depends(get_db),
 ):
     try:
-        unique_filename = f"{uuid.uuid4()}_{file.filename}"
-        s3_key = f"temp/{org_id}/{unique_filename}"
+        unique_filename = f"{uuid.uuid4()}_{file.filename}"   # 고유 파일 생성명 (uuid + 파일명)
+        s3_key = f"temp/{org_id}/{unique_filename}"   # S3 저장 경로 (temp/org_id/unique_filename)
         storage_url = upload_file_to_s3(file, settings.AWS_S3_BUCKET_NAME, s3_key)
 
         doc_id = document_service.create_temp_document(

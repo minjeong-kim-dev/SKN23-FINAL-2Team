@@ -34,7 +34,7 @@
 using System.Collections.Generic;
 using System.Text.Json.Serialization;
 
-namespace CadSllmAgent.Review
+namespace CadSllmAgent.Models
 {
     /// <summary>
     /// Python ChatResponse.annotated_entities 의 각 항목.
