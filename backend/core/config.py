@@ -8,9 +8,9 @@ Modification History :
     - 2026-04-08 : DATABASE_URL 단일 변수 우선(Compose 등), S3 키는 업로드 시에만 필수
     - 2026-04-08 (김민정) : vLLM 서버 설정 추가, SSH 터널링(로컬 개발용) 설정 추가
 """
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
 
 class Settings(BaseSettings):
     database_url_override: str | None = Field(
@@ -29,12 +29,10 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET_NAME: str | None = None
     AWS_REGION: str = "ap-northeast-2"
 
-    # vLLM 설정 (기본값 추가하여 에러 방지)
     VLLM_SERVER_URL: str = "http://localhost:8000/v1"
     VLLM_API_KEY: str = "token-unused"
     VLLM_STATS_ENABLED: bool = True
 
-    # SSH 터널링
     USE_SSH_TUNNEL: bool = False
     SSH_HOST: str = ""
     SSH_PORT: int = 22
@@ -51,6 +49,5 @@ class Settings(BaseSettings):
         )
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
-
 
 settings = Settings()
