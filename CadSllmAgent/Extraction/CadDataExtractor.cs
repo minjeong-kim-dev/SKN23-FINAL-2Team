@@ -167,7 +167,7 @@ namespace CadSllmAgent.Extraction
                 try
                 {
                     if (lr.LinetypeObjectId != ObjectId.Null)
-                    {
+            {
                         var ltRec = tr.GetObject(lr.LinetypeObjectId, OpenMode.ForRead) as LinetypeTableRecord;
                         linetypeName = ltRec?.Name;
                     }

@@ -14,8 +14,6 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api.routers import agent_api, document_api, health_api, cad_interop
-from backend.core.socket_manager import manager
 
 # 스케줄러 임포트
 from backend.workers.scheduler import setup_scheduler
@@ -46,29 +44,9 @@ app.include_router(cad_interop.router, prefix="/api/v1/cad", tags=["cad"])
 app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
 
 @app.websocket("/ws/{client_type}")
-async def websocket_endpoint(websocket: WebSocket, client_type: str):
-    # client_type: "cad" (C# 플러그인) 또는 "ui" (React 외부 테스트용)
     await manager.connect(websocket, client_type)
     try:
         while True:
             data = await websocket.receive_text()
-            try:
-                msg = json.loads(data)
-                action = msg.get("action", "")
-
-                # React(ui) → C#(cad) 릴레이
-                if client_type == "ui" and action in (
-                    "EXTRACT_DATA", "APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"
-                ):
-                    await manager.send_to_group(msg, "cad")
-
-                # C#(cad) → React(ui) 릴레이 (외부 React 테스트용)
-                elif client_type == "cad" and action in (
-                    "CAD_DATA_EXTRACTED", "SET_THEME", "OPEN_AGENT"
-                ):
-                    await manager.send_to_group(msg, "ui")
-
-            except json.JSONDecodeError:
-                pass
     except Exception:
         manager.disconnect(websocket, client_type)

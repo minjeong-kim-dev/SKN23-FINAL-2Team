@@ -1,0 +1,16 @@
+"""
+File    : backend/services/agents/piping/piping_agent.py
+Author  : 양창일
+Create  : 2026-04-07
+Description : 배관 도메인 agent
+
+Modification History :
+    - 2026-04-07 (김지윤) : 초기 구조 생성
+    - 2026-04-08 (양창일) : 클래스명 및 공통 실행 인터페이스 정리
+"""
+
+from backend.services.agents.base import BaseAgent
+
+
+class PipingAgent(BaseAgent):
+    domain = "pipe"

@@ -76,23 +76,28 @@ async def process_cad_analysis(cad_data: Dict[str, Any]):
 
         # TODO: 여기에 실제 에이전트 실행 코드 연결
         # 예: result = await run_architecture_agent(cad_data)
-
+        
         # 임시 mock 결과 (에이전트 연결 전까지)
         mock_result = {
             "annotated_entities": []
         }
 
+        # 5. 분석이 끝나면 C#과 React 양쪽에 결과 발송 (WebSocket)
+        
+        # C#에 쏘기: 빨간색 구름 마크(RevCloud)를 그리라고 지시
         await manager.send_to_group({
             "action": "REVIEW_RESULT",
             "payload": mock_result
         }, "cad")
 
+        # React에 쏘기: 대시보드에 위반 카드 리스트를 띄우라고 지시
         await manager.send_to_group({
             "action": "REVIEW_RESULT_UI",
             "payload": mock_result
         }, "ui")
 
     except Exception as e:
+        # 에러 발생 시 UI에 에러 메시지 쏘기
         await manager.send_to_group({
             "action": "ERROR",
             "message": f"분석 중 오류 발생: {str(e)}"

@@ -1,0 +1,86 @@
+using System;
+using Autodesk.AutoCAD.Runtime;
+using Autodesk.AutoCAD.ApplicationServices;
+using Autodesk.AutoCAD.Interop;
+using Autodesk.AutoCAD.Interop.Common;
+using CadSllmAgent.UI;
+using CadSllmAgent.Services;
+using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
+
+namespace CadSllmAgent
+{
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public class PluginEntry : IExtensionApplication
+    {
+
+        public void Initialize()
+        {
+            AcApp.Idle += Application_Idle;
+        }
+
+        public void Terminate() { }
+
+        private void Application_Idle(object? sender, EventArgs e)
+        {
+            AcApp.Idle -= Application_Idle;
+            CreateTopMenuBar();
+
+            // 플러그인 로드 시 자동 에이전트 창 열기
+            AgentPalette.Show();
+
+            // 파이썬 서버와 WebSocket 연결 시작 (비동기)
+            _ = SocketClient.ConnectAsync();
+        }
+
+        private void CreateTopMenuBar()
+        {
+            try
+            {
+                // 오토캐드 상단 메뉴바 강제 활성화
+                AcApp.SetSystemVariable("MENUBAR", 1);
+
+                // CS0104 해결: 명시적 캐스팅 및 var 키워드 사용으로 모호성 제거
+                var acadApp = (Autodesk.AutoCAD.Interop.AcadApplication)AcApp.AcadApplication;
+                var menuGroup = acadApp.MenuGroups.Item(0);
+                var popMenus = menuGroup.Menus;
+
+                // 중복 생성 방지를 위한 기존 메뉴 삭제
+                try
+                {
+                    var existingMenu = popMenus.Item("Agent");
+                    existingMenu.RemoveFromMenuBar();
+                }
+                catch { }
+
+                // 상단 '도움말' 옆에 들어갈 'Agent' 메뉴 탭 생성
+                var agentMenu = popMenus.Add("Agent");
+
+                // 드롭다운 하위 항목 추가
+                agentMenu.AddMenuItem(agentMenu.Count, "전기 에이전트", "AELEC ");
+                agentMenu.AddMenuItem(agentMenu.Count, "배관 에이전트", "APIPE ");
+                agentMenu.AddMenuItem(agentMenu.Count, "건축 에이전트", "AARCH ");
+                agentMenu.AddMenuItem(agentMenu.Count, "소방 에이전트", "AFIRE ");
+                
+
+                // 구분선 삽입
+                agentMenu.AddSeparator(agentMenu.Count);
+
+                // 시방서 모달 항목 추가
+                agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
+                agentMenu.AddMenuItem(agentMenu.Count, "API키 관리...", "AGENT_KEY_MANAGE ");
+
+                // 상단 메뉴바 맨 끝에 삽입
+                agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);
+
+                Log("[CAD-Agent] 상단 메뉴바 로드 완료");
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[CAD-Agent] 메뉴 로드 오류: {ex.Message}");
+            }
+        }
+
+        private static void Log(string msg) =>
+            AcApp.DocumentManager.MdiActiveDocument?.Editor.WriteMessage($"\n{msg}\n");
+    }
+}
