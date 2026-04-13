@@ -24,7 +24,7 @@ if settings.USE_SSH_TUNNEL:
     
     # SSH 키 파일 존재 여부 확인
     if not os.path.exists(settings.SSH_KEY_PATH):
-        print(f"⚠️ SSH 키 파일을 찾을 수 없습니다: {settings.SSH_KEY_PATH}")
+        print(f"SSH 키 파일을 찾을 수 없습니다: {settings.SSH_KEY_PATH}")
     else:
         try:
             tunnel = SSHTunnelForwarder(
@@ -41,9 +41,9 @@ if settings.USE_SSH_TUNNEL:
                 f"postgresql://{settings.DB_USER}:{settings.DB_PASSWORD}@"
                 f"127.0.0.1:{tunnel.local_bind_port}/{settings.DB_NAME}"
             )
-            print(f"✅ SSH 터널 활성화: 127.0.0.1:{tunnel.local_bind_port} -> {settings.DB_HOST}:{settings.DB_PORT}")
+            print(f"SSH 터널 활성화: 127.0.0.1:{tunnel.local_bind_port} -> {settings.DB_HOST}:{settings.DB_PORT}")
         except Exception as e:
-            print(f"❌ SSH 터널 시작 실패: {e}")
+            print(f"SSH 터널 시작 실패: {e}")
 
 # 1. AWS RDS(또는 로컬 SSH 터널)로 가는 엔진(통로) 생성
 engine = create_engine(db_url)

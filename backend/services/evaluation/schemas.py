@@ -45,15 +45,25 @@ class EvalResult:
     coord_error_mm: float = 0.0
     false_positive_rate: float = 0.0
     false_negative_rate: float = 0.0
-    violation_count: int = 0
+    
+    # RAG 관련
     rag_retrieval_relevance: float = 0.0
     chunk_hit_rate: float = 0.0
-    embedding_similarity_avg: float = 0.0
+    
+    # 작업 효율 및 안정성
     markup_completeness: float = 0.0
+    markup_position_acceptance_rate: float = 0.0  # 신규: 마킹 위치 수락률
+    e2e_success_rate: float = 0.0           # 신규: 통합 성공률
+    parsing_success_rate: float = 0.0
+    
+    # 판단 보류 관련 (신규)
+    escalation_rate: float = 0.0           # AI의 사람 검토 요청 비율
+    valid_escalation_rate: float = 0.0     # 정당한 검토 요청 비율
+    
+    # 성능 및 비용
     response_time_sec: float = 0.0
     sllm_latency_ms: float = 0.0
     agent_error_rate: float = 0.0
-    parsing_success_rate: float = 0.0
     review_consistency: float = 0.0
-    model_name: str = ""
+    model_name: str = ""                    # 복구: 모델명 (GPT vs sLLM 비교용)
     cost_per_review: float = 0.0

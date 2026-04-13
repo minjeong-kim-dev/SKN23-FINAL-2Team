@@ -24,7 +24,7 @@ def create_dummy_drawing(path):
         cv2.putText(img, "DUMMY DRAWING FOR TEST", (600, 750), 
                     cv2.FONT_HERSHEY_SIMPLEX, 3, (200, 200, 200), 5)
         cv2.imwrite(path, img)
-        print(f"📝 테스트용 샘플 이미지가 생성되었습니다: {path}")
+        print(f"테스트용 샘플 이미지가 생성되었습니다: {path}")
 
 def run_test():
     # [0] 사전 준비: 이미지 경로 확인 및 생성
@@ -91,7 +91,7 @@ def run_test():
     }
 
     print("--------------------------------------------------")
-    print("🚀 요구사항(REP-01/02) 검증 리포트 생성을 시작합니다.")
+    print("요구사항(REP-01/02) 검증 리포트 생성을 시작합니다.")
     print("--------------------------------------------------")
     
     # [2] 리포트 생성기 객체 생성
@@ -105,15 +105,15 @@ def run_test():
         # 만약 report_service.py에 create_excel_report 메서드를 추가했다면 호출합니다.
         if hasattr(generator, 'create_excel_report'):
             generator.create_excel_report(input_payload, "AI_Audit_Final_Report.xlsx")
-            print("📊 Excel 리포트 생성 완료 (REP-02)")
+            print("Excel 리포트 생성 완료 (REP-02)")
 
-        print("\n✨ [성공] 모든 리포트가 성공적으로 생성되었습니다!")
-        print(f"📂 PDF: AI_Audit_Final_Report.pdf")
+        print("\n모든 리포트가 성공적으로 생성되었습니다!")
+        print(f"PDF: AI_Audit_Final_Report.pdf")
         if hasattr(generator, 'create_excel_report'):
-            print(f"📂 Excel: AI_Audit_Final_Report.xlsx")
+            print(f"Excel: AI_Audit_Final_Report.xlsx")
             
     except Exception as e:
-        print(f"\n❌ [오류] 리포트 생성 중 문제가 발생했습니다.")
+        print(f"\n[오류] 리포트 생성 중 문제가 발생했습니다.")
         print(f"상세 에러 내용: {str(e)}")
 
 if __name__ == "__main__":

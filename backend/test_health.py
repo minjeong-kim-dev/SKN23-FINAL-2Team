@@ -18,7 +18,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from backend.services.health_service import HealthService
 
 async def run_functional_check():
-    print("🚀 Starting functional HealthService check...")
+    print("Starting functional HealthService check...")
     
     print("\n--- [1] Database Health Check ---")
     db_status = await HealthService.check_db_health()
@@ -28,7 +28,7 @@ async def run_functional_check():
     vllm_status = await HealthService.check_vllm_health()
     print(f"Result: {vllm_status}")
     
-    print("\n✅ Check finished.")
+    print("\nCheck finished.")
 
 if __name__ == "__main__":
     asyncio.run(run_functional_check())
