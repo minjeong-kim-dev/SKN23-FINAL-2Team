@@ -8,16 +8,21 @@
  *   AutoCAD Model Space에서 entity를 읽어 CadDrawingData(JSON)로 변환한다.
  *
  *   [EXT-01] 추출 항목:
- *     공통 — handle, type, layer, bbox, color, linetype, lineweight
- *     LINE       — start, end, length, angle
- *     CIRCLE     — center, radius, diameter
- *     ARC        — center, radius, start_angle, end_angle, arc_length
- *     POLYLINE   — vertices[], is_closed, perimeter, area
- *     SPLINE     — fit_points[], is_closed
- *     ELLIPSE    — center, major_axis, minor_ratio, start_angle, end_angle
- *     BLOCK      — block_name, attributes, insert_point, rotation, scale_x, scale_y
- *     MTEXT/TEXT — text, insert_point, text_height, (text_width: MTEXT)
- *     DIMENSION  — measurement, dim_type, dim_text, dim_style
+ *     공통     — handle, type, layer, bbox, color, linetype, lineweight
+ *     LINE     — start, end, length, angle
+ *     CIRCLE   — center, radius, diameter
+ *     ARC      — center, radius, start_angle, end_angle, arc_length
+ *     POLYLINE — vertices[], is_closed, perimeter, area, constant_width
+ *     SPLINE   — fit_points[], is_closed
+ *     ELLIPSE  — center, major_axis, minor_ratio, start_angle, end_angle
+ *     BLOCK    — block_name, attributes, insert_point, rotation, scale_x, scale_y, scale_z
+ *     MTEXT    — text, insert_point, text_height, text_width, rotation, attachment_point
+ *     TEXT     — text, insert_point, text_height, rotation
+ *     DIMENSION— measurement, dim_type, dim_text, dim_style,
+ *                xline1_point, xline2_point, dim_line_point, text_position
+ *     HATCH    — pattern_name, pattern_scale, pattern_angle, hatch_area, boundary_count
+ *     SOLID    — corner1~4
+ *     MLEADER  — text, text_height, start(화살표끝), end(텍스트연결점)
  *
  *   [EXE-02] 검토 범위 — OFF/FREEZE 레이어 제외:
  *     레이어명 표준이 없어 이름 기반 분류 불가.
@@ -65,7 +70,7 @@ namespace CadSllmAgent.Extraction
         {
             "LINE", "ARC", "CIRCLE", "POLYLINE", "LWPOLYLINE",
             "INSERT", "MTEXT", "TEXT", "DIMENSION",
-            "SPLINE", "ELLIPSE", "SOLID", "HATCH"
+            "SPLINE", "ELLIPSE", "SOLID", "HATCH", "MLEADER"
         };
 
         // ──────────────────────────────────────────────────────────────────
@@ -238,6 +243,21 @@ namespace CadSllmAgent.Extraction
                     cadEnt.Type = "DIMENSION";
                     FillDimension(cadEnt, dim);
                     break;
+
+                case Hatch hatch:
+                    cadEnt.Type = "HATCH";
+                    FillHatch(cadEnt, hatch);
+                    break;
+
+                case Solid solid:
+                    cadEnt.Type = "SOLID";
+                    FillSolid(cadEnt, solid);
+                    break;
+
+                case MLeader mleader:
+                    cadEnt.Type = "MLEADER";
+                    FillMLeader(cadEnt, mleader);
+                    break;
             }
 
             return cadEnt;
@@ -276,7 +296,7 @@ namespace CadSllmAgent.Extraction
             c.ArcLength = Math.Round(a.Radius * centralAngle, 4);
         }
 
-        /// <summary>[POLYLINE] 꼭짓점 목록, 닫힘 여부, 둘레, 면적 추출.</summary>
+        /// <summary>[POLYLINE] 꼭짓점 목록, 닫힘 여부, 둘레, 면적, 균일 두께 추출.</summary>
         private static void FillPolyline(CadEntity c, Polyline pl)
         {
             var verts = new List<CadVertex>();
@@ -294,6 +314,9 @@ namespace CadSllmAgent.Extraction
             c.IsClosed  = pl.Closed;
             try { c.Perimeter = Math.Round(pl.Length, 4); } catch { }
             try { if (pl.Closed) c.Area = Math.Round(pl.Area, 4); } catch { }
+            // 벽체를 두꺼운 폴리라인으로 표현할 때 두께 정보 추출
+            if (pl.ConstantWidth > 0)
+                c.ConstantWidth = Math.Round(pl.ConstantWidth, 4);
         }
 
         /// <summary>[SPLINE] 피팅점 목록, 닫힘 여부 추출.</summary>
@@ -323,7 +346,7 @@ namespace CadSllmAgent.Extraction
             c.EndAngle    = Math.Round(el.EndAngle   * 180.0 / Math.PI, 4);
         }
 
-        /// <summary>[BLOCK] 블록명, 속성, 삽입점, 회전, 스케일 추출.</summary>
+        /// <summary>[BLOCK] 블록명, 속성, 삽입점, 회전, 스케일(XYZ) 추출.</summary>
         private static void FillBlock(Transaction tr, CadEntity c, BlockReference bref)
         {
             c.BlockName  = bref.Name;
@@ -335,10 +358,11 @@ namespace CadSllmAgent.Extraction
             c.Rotation = Math.Round(bref.Rotation * 180.0 / Math.PI, 4);
             c.ScaleX   = Math.Round(bref.ScaleFactors.X, 6);
             c.ScaleY   = Math.Round(bref.ScaleFactors.Y, 6);
+            c.ScaleZ   = Math.Round(bref.ScaleFactors.Z, 6);
             c.Attributes = ExtractAttributes(tr, bref);
         }
 
-        /// <summary>[MTEXT] 텍스트 내용, 삽입점, 글자 높이, 너비, 회전 추출.</summary>
+        /// <summary>[MTEXT] 텍스트 내용, 삽입점, 글자 높이, 너비, 회전, 정렬 기준점 추출.</summary>
         private static void FillMText(CadEntity c, MText mt)
         {
             c.Text       = mt.Contents;
@@ -347,9 +371,10 @@ namespace CadSllmAgent.Extraction
                 X = Math.Round(mt.Location.X, 4),
                 Y = Math.Round(mt.Location.Y, 4)
             };
-            c.TextHeight = Math.Round(mt.TextHeight, 4);
-            c.TextWidth  = Math.Round(mt.Width, 4);
-            c.Rotation   = Math.Round(mt.Rotation * 180.0 / Math.PI, 4);
+            c.TextHeight      = Math.Round(mt.TextHeight, 4);
+            c.TextWidth       = Math.Round(mt.Width, 4);
+            c.Rotation        = Math.Round(mt.Rotation * 180.0 / Math.PI, 4);
+            c.AttachmentPoint = mt.Attachment.ToString(); // TOP_LEFT / MIDDLE_CENTER 등
         }
 
         /// <summary>[TEXT] 텍스트 내용, 삽입점, 글자 높이, 회전 추출.</summary>
@@ -365,22 +390,107 @@ namespace CadSllmAgent.Extraction
             c.Rotation   = Math.Round(dt.Rotation * 180.0 / Math.PI, 4);
         }
 
-        /// <summary>[DIMENSION] 치수값, 치수 타입, 표시 텍스트, 스타일 추출.</summary>
+        /// <summary>[DIMENSION] 치수값, 타입, 텍스트, 스타일, 보조선 기준점 추출.
+        /// xline1_point / xline2_point 는 '어느 두 점 사이를 재는지'를 알려줘
+        /// 위반 엔티티 특정에 필수적인 필드다.</summary>
         private static void FillDimension(CadEntity c, Dimension dim)
         {
             c.Measurement = Math.Round(dim.Measurement, 4);
             c.DimText     = string.IsNullOrEmpty(dim.DimensionText) ? null : dim.DimensionText;
             c.DimStyle    = dim.DimensionStyleName;
-            c.DimType     = dim switch
+
+            // 치수 텍스트 위치
+            try { c.TextPosition = Pt(dim.TextPosition); } catch { }
+
+            switch (dim)
             {
-                RotatedDimension       => "LINEAR",
-                AlignedDimension       => "ALIGNED",
-                RadialDimension        => "RADIAL",
-                RadialDimensionLarge   => "RADIAL_LARGE",
-                LineAngularDimension2  => "ANGULAR",
-                OrdinateDimension      => "ORDINATE",
-                _                      => "UNKNOWN"
-            };
+                case RotatedDimension rd:
+                    c.DimType      = "LINEAR";
+                    c.Xline1Point  = Pt(rd.XLine1Point);
+                    c.Xline2Point  = Pt(rd.XLine2Point);
+                    c.DimLinePoint = Pt(rd.DimLinePoint);
+                    break;
+
+                case AlignedDimension ad:
+                    c.DimType      = "ALIGNED";
+                    c.Xline1Point  = Pt(ad.XLine1Point);
+                    c.Xline2Point  = Pt(ad.XLine2Point);
+                    c.DimLinePoint = Pt(ad.DimLinePoint);
+                    break;
+
+                case RadialDimension rad:
+                    c.DimType      = "RADIAL";
+                    c.Xline1Point  = Pt(rad.Center);       // 원 중심
+                    c.Xline2Point  = Pt(rad.ChordPoint);   // 원주 위의 점
+                    break;
+
+                case RadialDimensionLarge radl:
+                    c.DimType      = "RADIAL_LARGE";
+                    c.Xline1Point  = Pt(radl.Center);
+                    c.Xline2Point  = Pt(radl.ChordPoint);
+                    break;
+
+                case LineAngularDimension2 ang:
+                    c.DimType      = "ANGULAR";
+                    c.Xline1Point  = Pt(ang.XLine1Start);
+                    c.Xline2Point  = Pt(ang.XLine2Start);
+                    break;
+
+                case OrdinateDimension ord:
+                    c.DimType      = "ORDINATE";
+                    c.Xline1Point  = Pt(ord.Origin);
+                    c.Xline2Point  = Pt(ord.DefiningPoint);
+                    break;
+
+                default:
+                    c.DimType = "UNKNOWN";
+                    break;
+            }
+        }
+
+        /// <summary>[HATCH] 패턴명, 스케일, 각도, 면적, 경계 루프 수 추출.
+        /// SOLID 패턴이면 채워진 영역(실내 면적, 방화구획 등) 식별에 사용.</summary>
+        private static void FillHatch(CadEntity c, Hatch h)
+        {
+            c.PatternName   = h.PatternName;
+            c.PatternScale  = Math.Round(h.PatternScale, 4);
+            c.PatternAngle  = Math.Round(h.PatternAngle * 180.0 / Math.PI, 4);
+            c.BoundaryCount = h.NumberOfLoops;
+            try { c.HatchArea = Math.Round(h.Area, 4); } catch { }
+        }
+
+        /// <summary>[SOLID] 2D Solid 네 꼭짓점 추출. 채워진 삼각형/사각형.</summary>
+        private static void FillSolid(CadEntity c, Solid s)
+        {
+            try { c.Corner1 = Pt(s.GetPointAt(0)); } catch { }
+            try { c.Corner2 = Pt(s.GetPointAt(1)); } catch { }
+            try { c.Corner3 = Pt(s.GetPointAt(2)); } catch { }
+            try { c.Corner4 = Pt(s.GetPointAt(3)); } catch { }
+        }
+
+        /// <summary>[MLEADER] 화살표 위치, 텍스트 내용 추출.
+        /// 도면 주석(방 이름, 마감재, 면적 표기 등)에 자주 사용됨.</summary>
+        private static void FillMLeader(CadEntity c, MLeader ml)
+        {
+            // 텍스트 내용
+            if (ml.ContentType == ContentType.MTextContent && ml.MText != null)
+            {
+                c.Text       = ml.MText.Contents;
+                c.TextHeight = Math.Round(ml.MText.TextHeight, 4);
+            }
+            // 첫 번째 리더의 화살표 시작점 (주석이 가리키는 위치)
+            try
+            {
+                if (ml.LeaderCount > 0)
+                {
+                    var pts = ml.GetLeaderLineVertices(0);
+                    if (pts != null && pts.Length > 0)
+                        c.Start = Pt(pts[0]); // 화살표 끝점(대상 위치)
+                    if (pts != null && pts.Length > 1)
+                        c.End   = Pt(pts[pts.Length - 1]); // 텍스트 연결점
+                }
+            }
+            catch { }
         }
 
         // ── 공통 헬퍼 ────────────────────────────────────────────────────
