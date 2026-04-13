@@ -43,24 +43,34 @@ namespace CadSllmAgent.Services
 
         private static async Task ReceiveLoopAsync(Autodesk.AutoCAD.EditorInput.Editor? ed)
         {
-            var buffer = new byte[1024 * 8]; // 대용량 메시지 대비 버퍼
+            var frameBuffer = new byte[1024 * 64]; // 64KB 프레임 버퍼
+            var messageBuffer = new System.IO.MemoryStream();
 
             while (_webSocket.State == WebSocketState.Open)
             {
                 try
                 {
-                    var result = await _webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
+                    // 멀티 프레임 메시지를 EndOfMessage까지 누적
+                    messageBuffer.SetLength(0);
+                    WebSocketReceiveResult result;
+                    do
+                    {
+                        result = await _webSocket.ReceiveAsync(
+                            new ArraySegment<byte>(frameBuffer), CancellationToken.None);
+                        if (result.MessageType != WebSocketMessageType.Close)
+                            messageBuffer.Write(frameBuffer, 0, result.Count);
+                    }
+                    while (!result.EndOfMessage);
 
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
-                        await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
+                        await _webSocket.CloseAsync(
+                            WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None);
                         ed?.WriteMessage("\n[CAD-Agent] 서버와 연결이 종료되었습니다.\n");
                         break;
                     }
 
-                    string message = Encoding.UTF8.GetString(buffer, 0, result.Count);
-
-                    // 수신된 메시지를 핸들러로 전달하여 캐드 명령 실행
+                    string message = Encoding.UTF8.GetString(messageBuffer.ToArray());
                     SocketMessageHandler.HandleMessage(message);
                 }
                 catch

@@ -114,7 +114,27 @@ namespace CadSllmAgent.Services
 
         private static void HandleZoomToEntity(JsonElement root, Editor? ed)
         {
-            // 기존 WebViewMessageHandler의 Zoom 로직과 동일 (생략)
+            if (ed == null) return;
+            try
+            {
+                var bbox = root.GetProperty("payload").GetProperty("bbox");
+                double x1 = bbox.GetProperty("x1").GetDouble();
+                double y1 = bbox.GetProperty("y1").GetDouble();
+                double x2 = bbox.GetProperty("x2").GetDouble();
+                double y2 = bbox.GetProperty("y2").GetDouble();
+
+                const double pad = 500.0;
+                var view = ed.GetCurrentView();
+                view.CenterPoint = new Autodesk.AutoCAD.Geometry.Point2d(
+                    (x1 + x2) / 2.0, (y1 + y2) / 2.0);
+                view.Height = (y2 - y1) + pad * 2;
+                view.Width  = (x2 - x1) + pad * 2;
+                ed.SetCurrentView(view);
+            }
+            catch (Exception ex)
+            {
+                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message}");
+            }
         }
 
         private static void HandleRejectFix(JsonElement root, Editor? ed)

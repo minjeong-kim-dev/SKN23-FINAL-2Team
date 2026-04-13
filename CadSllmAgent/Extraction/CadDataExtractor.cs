@@ -167,7 +167,7 @@ namespace CadSllmAgent.Extraction
                 try
                 {
                     if (lr.LinetypeObjectId != ObjectId.Null)
-            {
+                    {
                         var ltRec = tr.GetObject(lr.LinetypeObjectId, OpenMode.ForRead) as LinetypeTableRecord;
                         linetypeName = ltRec?.Name;
                     }
@@ -510,7 +510,7 @@ namespace CadSllmAgent.Extraction
             // 텍스트 내용
             if (ml.ContentType == ContentType.MTextContent && ml.MText != null)
             {
-                c.Text       = ml.MText.Contents;
+                c.Text = ml.MText.Contents;
                 c.TextHeight = Math.Round(ml.MText.TextHeight, 4);
             }
             // 첫 번째 리더의 화살표 시작점 (주석이 가리키는 위치)
@@ -518,14 +518,22 @@ namespace CadSllmAgent.Extraction
             {
                 if (ml.LeaderCount > 0)
                 {
-                    var pts = ml.GetLeaderLineVertices(0);
-                    if (pts != null && pts.Length > 0)
-                        c.Start = Pt(pts[0]); // 화살표 끝점(대상 위치)
-                    if (pts != null && pts.Length > 1)
-                        c.End   = Pt(pts[pts.Length - 1]); // 텍스트 연결점
+                    // 리더 인덱스 가져오기 시도 (가장 호환성이 높은 방법)
+                    int leaderIndex = 0; // 보통 첫 번째 리더를 타겟으로 함
+
+                    // 해당 리더의 첫 번째 정점 (화살표 끝부분)
+                    Point3d startPoint = ml.GetFirstVertex(leaderIndex);
+                    c.Start = Pt(startPoint);
+
+                    // 해당 리더의 마지막 정점 (텍스트 쪽 연결 부분)
+                    Point3d endPoint = ml.GetLastVertex(leaderIndex);
+                    c.End = Pt(endPoint);
                 }
             }
-            catch { }
+            catch
+            {
+                // 예외 발생 시 무시 (도면 파싱이 중단되지 않도록)
+            }
         }
 
         // ── 공통 헬퍼 ────────────────────────────────────────────────────
