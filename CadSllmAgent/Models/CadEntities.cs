@@ -93,15 +93,50 @@ namespace CadSllmAgent.Models
         [JsonPropertyName("attributes")]  public Dictionary<string, string>? Attributes  { get; set; }
 
         // ── MTEXT / TEXT ─────────────────────────────────────────────
-        [JsonPropertyName("text")]        public string?                     Text        { get; set; }
-        [JsonPropertyName("text_height")] public double?                     TextHeight  { get; set; }
-        [JsonPropertyName("text_width")]  public double?                     TextWidth   { get; set; }
+        [JsonPropertyName("text")]             public string?   Text            { get; set; }
+        [JsonPropertyName("text_height")]      public double?   TextHeight      { get; set; }
+        [JsonPropertyName("text_width")]       public double?   TextWidth       { get; set; }
+        /// <summary>MTEXT 정렬 기준점 (TOP_LEFT / MIDDLE_CENTER 등)</summary>
+        [JsonPropertyName("attachment_point")] public string?   AttachmentPoint { get; set; }
 
         // ── DIMENSION ────────────────────────────────────────────────
-        [JsonPropertyName("measurement")] public double?                     Measurement { get; set; }
-        [JsonPropertyName("dim_text")]    public string?                     DimText     { get; set; }
-        [JsonPropertyName("dim_style")]   public string?                     DimStyle    { get; set; }
-        [JsonPropertyName("dim_type")]    public string?                     DimType     { get; set; }
+        [JsonPropertyName("measurement")]      public double?   Measurement     { get; set; }
+        [JsonPropertyName("dim_text")]         public string?   DimText         { get; set; }
+        [JsonPropertyName("dim_style")]        public string?   DimStyle        { get; set; }
+        [JsonPropertyName("dim_type")]         public string?   DimType         { get; set; }
+        /// <summary>치수 첫 번째 보조선 기준점 — 어느 엔티티를 재는지 특정에 필수</summary>
+        [JsonPropertyName("xline1_point")]     public CadPoint? Xline1Point     { get; set; }
+        /// <summary>치수 두 번째 보조선 기준점</summary>
+        [JsonPropertyName("xline2_point")]     public CadPoint? Xline2Point     { get; set; }
+        /// <summary>치수선(dim line)이 지나는 기준점</summary>
+        [JsonPropertyName("dim_line_point")]   public CadPoint? DimLinePoint    { get; set; }
+        /// <summary>치수 텍스트 위치</summary>
+        [JsonPropertyName("text_position")]    public CadPoint? TextPosition    { get; set; }
+
+        // ── POLYLINE (추가) ──────────────────────────────────────────
+        /// <summary>폴리라인 균일 두께 — 벽체를 두꺼운 폴리라인으로 표현할 때 벽 두께 정보</summary>
+        [JsonPropertyName("constant_width")]   public double?   ConstantWidth   { get; set; }
+
+        // ── HATCH (신규) ─────────────────────────────────────────────
+        /// <summary>해칭 패턴명 (SOLID / ANSI31 / AR-BRTIL 등). 재료·구획 구분에 사용.</summary>
+        [JsonPropertyName("pattern_name")]     public string?   PatternName     { get; set; }
+        [JsonPropertyName("pattern_scale")]    public double?   PatternScale    { get; set; }
+        [JsonPropertyName("pattern_angle")]    public double?   PatternAngle    { get; set; }
+        /// <summary>해칭 영역 면적 — 실내 면적·방화구획 면적 산정에 사용</summary>
+        [JsonPropertyName("hatch_area")]       public double?   HatchArea       { get; set; }
+        /// <summary>해칭 경계 루프 수 (1=단순 폐합, 2+=도넛형)</summary>
+        [JsonPropertyName("boundary_count")]   public int?      BoundaryCount   { get; set; }
+
+        // ── SOLID (신규) ─────────────────────────────────────────────
+        /// <summary>2D Solid 네 꼭짓점. 채워진 삼각형/사각형 표현에 사용.</summary>
+        [JsonPropertyName("corner1")]          public CadPoint? Corner1         { get; set; }
+        [JsonPropertyName("corner2")]          public CadPoint? Corner2         { get; set; }
+        [JsonPropertyName("corner3")]          public CadPoint? Corner3         { get; set; }
+        [JsonPropertyName("corner4")]          public CadPoint? Corner4         { get; set; }
+
+        // ── BLOCK (추가) ─────────────────────────────────────────────
+        /// <summary>Z 방향 스케일 — 높이 정보 포함 블록에 사용</summary>
+        [JsonPropertyName("scale_z")]          public double?   ScaleZ          { get; set; }
     }
 
     public class CadBBox
