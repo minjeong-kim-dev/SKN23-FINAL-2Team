@@ -40,7 +40,7 @@ namespace CadSllmAgent.UI
                 await _webView.EnsureCoreWebView2Async(env);
 
                 // ★ Source 속성 대신 확실한 Navigate 메서드 사용
-                _webView.CoreWebView2.Navigate("http://localhost:5173/?view=spec");
+                _webView.CoreWebView2.Navigate("http://localhost:/?view=spec");
 
                 // 리액트에서 "CLOSE_MODAL" 신호를 보내면 C# 창 닫기
                 _webView.CoreWebView2.WebMessageReceived += (s, args) =>

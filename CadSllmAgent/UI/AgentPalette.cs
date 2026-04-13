@@ -96,14 +96,24 @@ namespace CadSllmAgent.UI
                     {
                         if (!e.IsSuccess) return;
 
-                        //var handler = new WebViewMessageHandler();
-                        //handler.Initialize(_webView.CoreWebView2);
+                        // React → C# 메시지 수신 (REACT_READY 등)
+                        _webView.CoreWebView2.WebMessageReceived += (sender, args) =>
+                        {
+                            try
+                            {
+                                using var doc = System.Text.Json.JsonDocument.Parse(
+                                    args.TryGetWebMessageAsString());
+                                string action = doc.RootElement
+                                    .GetProperty("action").GetString() ?? "";
+                                if (action == "REACT_READY")
+                                    OnReactReady();
+                            }
+                            catch { }
+                        };
 
                         _webView.Source = new Uri("http://localhost:5173/");
 
-                        // NavigationCompleted: 테마 동기화만 수행.
-                        // 에이전트 전환(OPEN_AGENT)은 React REACT_READY 신호 수신 후 전송.
-                        // (NavigationCompleted 직후 PostMessage하면 React 리스너 미등록 상태)
+                        // 테마 동기화. 에이전트 전환(OPEN_AGENT)은 REACT_READY 수신 후 전송.
                         _webView.NavigationCompleted += (sender, args) =>
                         {
                             if (args.IsSuccess) SyncTheme();

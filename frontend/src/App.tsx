@@ -118,6 +118,30 @@ function ChatApp() {
     setView("sessions");
   }, []);
 
+  // ── WebView2 IPC: C# → React (OPEN_AGENT, SET_THEME) ────────────
+  // openAgent 정의 이후에 위치해야 의존성 참조 가능
+  useEffect(() => {
+    const handleCSharpMessage = (event: Event) => {
+      try {
+        const msg = JSON.parse((event as any).data);
+        if (msg.action === "OPEN_AGENT") {
+          openAgent(msg.payload.agent, msg.payload.dwg);
+        }
+        // SET_THEME: 현재 다크 테마 고정이므로 별도 처리 생략
+      } catch {}
+    };
+
+    if (window.chrome?.webview) {
+      window.chrome.webview.addEventListener("message", handleCSharpMessage);
+      // React 마운트 완료 신호 → C#이 OPEN_AGENT 전송 타이밍 잡음
+      window.chrome.webview.postMessage(JSON.stringify({ action: "REACT_READY" }));
+    }
+
+    return () => {
+      window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
+    };
+  }, [openAgent]);
+
   const pickSession = useCallback(async (sid: string) => {
     setSessionId(sid);
     clearResults();
