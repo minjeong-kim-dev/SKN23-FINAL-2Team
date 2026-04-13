@@ -1,0 +1,27 @@
+"""
+File    : backend/api/schemas/session.py
+Author  : 양창일
+Create  : 2026-04-13
+Description : chat session 생성 및 조회 요청/응답 스키마
+
+Modification History :
+    - 2026-04-13 (양창일) : 초기 구조 생성
+"""
+
+from pydantic import BaseModel
+
+from backend.api.schemas.agent import AgentDomain
+
+
+class SessionCreateRequest(BaseModel):
+    device_id: str
+    domain_type: AgentDomain
+    session_title: str
+
+
+class SessionResponse(BaseModel):
+    session_id: str
+    device_id: str
+    domain_type: AgentDomain
+    session_title: str
+    context_state: dict

@@ -1,6 +1,6 @@
 """
 File    : backend/app.py
-Author  : 김지우
+Author  : 양창일
 Create  : 2026-04-06
 Description : FastAPI 앱 생성 및 API 라우터 등록
 
@@ -9,16 +9,16 @@ Modification History :
     - 2026-04-08 (양창일) : 라우터 등록 구조 및 주석 정리
     - 2026-04-08 (김민정) : health_api 추가
     - 2026-04-13 (김다빈) : WebSocket 릴레이 구현, import 정리
+    - 2026-04-13 (양창일) : session_api 등록 및 머지 충돌 정리
 """
 import json
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 
-from backend.api.routers import agent_api, document_api, health_api, cad_interop
+from backend.api.routers import agent_api, document_api, health_api, cad_interop, session_api
 from backend.core.socket_manager import manager
 from backend.workers.scheduler import setup_scheduler
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -38,8 +38,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# API 라우터 등록
 app.include_router(document_api.router, prefix="/api/v1/documents", tags=["documents"])
 app.include_router(agent_api.router, prefix="/api/v1", tags=["agents"])
+app.include_router(session_api.router, prefix="/api/v1", tags=["sessions"])  # 세션 API 추가됨
 app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
 app.include_router(cad_interop.router, prefix="/api/v1/cad", tags=["cad"])
 

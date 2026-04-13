@@ -7,25 +7,145 @@ Description : 도메인별 agent 실행 요청을 받는 API 라우터
 Modification History :
     - 2026-04-07 (양창일) : 초기 구조 생성
     - 2026-04-08 (양창일) : 응답 스키마 및 고정 도메인 검증 적용
+    - 2026-04-13 (양창일) : 세션 상태 로드/저장 및 최근 문맥 반영 추가
+    - 2026-04-13 (양창일) : assistant 응답 저장 및 턴 요약 누적 추가
+    - 2026-04-13 (양창일) : agent 구조화 결과를 state에 반영하도록 수정
+    - 2026-04-13 (양창일) : payload 정규화 후 state와 agent에 전달하도록 수정
+    - 2026-04-13 (양창일) : 화면 표시용 review 결과를 응답에 포함하도록 수정
+    - 2026-04-13 (양창일) : 세션의 drawing_data를 payload 기본값으로 재사용하도록 수정
+    - 2026-04-13 (양창일) : retrieved_laws 세션 저장 엔드포인트 추가
 """
 
 from fastapi import APIRouter, HTTPException
+from sqlalchemy.orm import Session
 
-from backend.api.schemas.agent import AgentExecuteRequest, AgentExecuteResponse
+from backend.api.schemas.agent import (
+    AgentExecuteRequest,
+    AgentExecuteResponse,
+    AgentLawContextRequest,
+    AgentLawContextResponse,
+)
+from backend.core.database import get_db
 from backend.services.agent_service import AgentService
+from backend.services.payload_service import normalize_agent_payload, normalize_retrieved_laws
+from backend.services.state_service import (
+    apply_agent_execution_result,
+    apply_retrieved_laws,
+    append_chat_message,
+    append_turn_summary,
+    apply_user_request,
+    load_agent_state,
+    merge_agent_payload_with_state,
+    push_recent_chat_history,
+    save_agent_state,
+)
+from fastapi import Depends
 
 router = APIRouter()
 agent_service = AgentService()
 
 
-@router.post("/agent/execute", response_model=AgentExecuteResponse)
-async def execute_agent(body: AgentExecuteRequest):
+@router.post("/agent/context/laws", response_model=AgentLawContextResponse)
+async def update_agent_law_context(
+    body: AgentLawContextRequest,
+    db: Session = Depends(get_db),
+):
     try:
-        result = await agent_service.run(body.domain, body.payload)
+        state = load_agent_state(db, body.session_id)
+        normalized_laws = normalize_retrieved_laws({"retrieved_laws": body.retrieved_laws})
+        state = apply_retrieved_laws(state, normalized_laws)
+        save_agent_state(db, body.session_id, state)
+
+        return AgentLawContextResponse(
+            status="success",
+            message="Retrieved laws stored in session state.",
+            session_id=body.session_id,
+            current_step=state["current_step"],
+            referenced_laws=[law["legal_reference"] for law in state["retrieved_laws"]],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/agent/execute", response_model=AgentExecuteResponse)
+async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)):
+    try:
+        state = load_agent_state(db, body.session_id)
+        normalized_payload = normalize_agent_payload(body.payload)
+        normalized_payload = merge_agent_payload_with_state(state, normalized_payload)
+
+        user_request = str(
+            normalized_payload.get("message")
+            or normalized_payload.get("user_request")
+            or ""
+        )
+        active_object_ids = list(normalized_payload.get("active_object_ids") or [])
+
+        state = apply_user_request(state, user_request, active_object_ids)
+        state["drawing_data"] = normalized_payload.get("drawing_data") or {}
+        state["retrieved_laws"] = normalized_payload.get("retrieved_laws") or []
+
+        message_id = append_chat_message(
+            db=db,
+            session_id=body.session_id,
+            role="user",
+            content=user_request,
+            active_object_ids=active_object_ids,
+        )
+        state = push_recent_chat_history(
+            state=state,
+            message_id=message_id,
+            role="user",
+            content=user_request,
+            active_object_ids=active_object_ids,
+        )
+
+        result = await agent_service.run(body.domain, normalized_payload)
+        state = apply_agent_execution_result(state, result)
+        assistant_message = str(
+            normalized_payload.get("assistant_message")
+            or state["review_result"]["final_message"]
+            or f"{body.domain} agent execution completed."
+        )
+
+        assistant_message_id = append_chat_message(
+            db=db,
+            session_id=body.session_id,
+            role="assistant",
+            content=assistant_message,
+            active_object_ids=active_object_ids,
+        )
+        state = push_recent_chat_history(
+            state=state,
+            message_id=assistant_message_id,
+            role="assistant",
+            content=assistant_message,
+            active_object_ids=active_object_ids,
+        )
+
+        state["review_result"]["final_message"] = assistant_message
+        state = append_turn_summary(
+            state=state,
+            user_intent=user_request,
+            reviewed_object_ids=state["active_object_ids"],
+            retrieved_law_refs=[law["legal_reference"] for law in state["retrieved_laws"]],
+            violations_found=[item["reason"] for item in state["review_result"]["violations"]],
+            suggested_actions=state["review_result"]["suggestions"],
+        )
+        save_agent_state(db, body.session_id, state)
+
         return AgentExecuteResponse(
             status="success",
             message=f"{body.domain} agent route ready",
-            data=result,
+            data={
+                "session_id": body.session_id,
+                "domain": result["domain"],
+                "current_step": state["current_step"],
+                "active_object_ids": state["active_object_ids"],
+                "referenced_laws": state["review_result"]["referenced_laws"],
+                "review_result": state["review_result"],
+                "received_payload": result["received_payload"],
+            },
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
