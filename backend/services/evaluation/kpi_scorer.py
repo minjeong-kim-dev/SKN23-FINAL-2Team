@@ -113,9 +113,6 @@ class CADAgentScorer:
         _, _, unmatched_gts = self._match_violations(predictions, ground_truths)
         return len(unmatched_gts) / len(ground_truths) if ground_truths else 0.0
 
-    def calc_violation_count(self, predictions: list[Violation]) -> int:
-        return len(predictions)
-
     def calc_rag_relevance(
         self, retrieved_chunks: list[RetrievedChunk], used_chunk_ids: list[str],
     ) -> float:
@@ -138,12 +135,25 @@ class CADAgentScorer:
         )
         return hits / len(ground_truth_citations)
 
-    def calc_embedding_similarity_avg(
-        self, retrieved_chunks: list[RetrievedChunk],
-    ) -> float:
-        if not retrieved_chunks:
+    def calc_e2e_success_rate(self, is_parsing_ok: bool, is_marking_ok: bool) -> float:
+        """파싱부터 마킹까지 전 과정이 모두 성공했는지 확인"""
+        return 1.0 if is_parsing_ok and is_marking_ok else 0.0
+
+    def calc_escalation_rate(self, escalation_triggered: bool) -> float:
+        """AI의 판단 보류(사람 검토 요청) 발생 여부"""
+        return 1.0 if escalation_triggered else 0.0
+
+    def calc_valid_escalation_rate(self, escalation_triggered: bool, is_valid_escalation: bool) -> float | None:
+        """판단 보류가 정당했는지 확인 (보류 발생 시에만 계산)"""
+        if not escalation_triggered:
+            return None
+        return 1.0 if is_valid_escalation else 0.0
+
+    def calc_markup_position_acceptance_rate(self, accepted_count: int, total_markings: int) -> float:
+        """AI가 도면에 그린 마킹 위치를 엔지니어가 그대로 수락한 비율"""
+        if total_markings == 0:
             return 0.0
-        return sum(c.similarity for c in retrieved_chunks) / len(retrieved_chunks)
+        return accepted_count / total_markings
 
     def calc_markup_completeness(
         self, markup_results: list[MarkupResult],
@@ -206,8 +216,15 @@ class CADAgentScorer:
         total_steps: int,
         total_cad_objects: int = 0,
         parsed_cad_objects: int = 0,
-        model_name: str = "",
         cost: float = 0.0,
+        # 신규 지표용 인자
+        is_parsing_ok: bool = True,
+        is_marking_ok: bool = True,
+        escalation_triggered: bool = False,
+        is_valid_escalation: bool = False,
+        accepted_count: int = 0,
+        total_markings: int = 0,
+        model_name: str = "",
     ) -> EvalResult:
 
         # 계산
@@ -216,16 +233,20 @@ class CADAgentScorer:
         coord_err = self.calc_coord_error(predictions, ground_truths)
         fpr = self.calc_false_positive_rate(predictions, ground_truths)
         fnr = self.calc_false_negative_rate(predictions, ground_truths)
-        v_count = self.calc_violation_count(predictions)
         rag_rel = self.calc_rag_relevance(retrieved_chunks, used_chunk_ids)
         gt_citations = [gt.citation for gt in ground_truths]
         hit_rate = self.calc_chunk_hit_rate(retrieved_chunks, gt_citations)
-        sim_avg = self.calc_embedding_similarity_avg(retrieved_chunks)
         markup_comp = self.calc_markup_completeness(markup_results)
         resp_time = self.calc_response_time(start_time, end_time)
         sllm_lat = self.calc_sllm_latency(sllm_durations_ms)
         err_rate = self.calc_agent_error_rate(errors, total_steps)
         parse_rate = self.calc_parsing_success_rate(total_cad_objects, parsed_cad_objects)
+        
+        # 신규 지표 계산
+        e2e_success = self.calc_e2e_success_rate(is_parsing_ok, is_marking_ok)
+        esc_rate = self.calc_escalation_rate(escalation_triggered)
+        v_esc_rate = self.calc_valid_escalation_rate(escalation_triggered, is_valid_escalation)
+        pos_acc_rate = self.calc_markup_position_acceptance_rate(accepted_count, total_markings)
 
         # Langfuse 기록
         trace = self.langfuse.trace(id=trace_id)
@@ -236,16 +257,21 @@ class CADAgentScorer:
             "coord_error_mm": round(coord_err, 2),
             "false_positive_rate": round(fpr, 4),
             "false_negative_rate": round(fnr, 4),
-            "violation_count": v_count,
             "rag_retrieval_relevance": round(rag_rel, 4),
             "chunk_hit_rate": round(hit_rate, 4),
-            "embedding_similarity_avg": round(sim_avg, 4),
             "markup_completeness": round(markup_comp, 4),
+            "markup_position_acceptance_rate": round(pos_acc_rate, 4),
+            "e2e_success_rate": e2e_success,
+            "escalation_rate": esc_rate,
             "response_time_sec": round(resp_time, 2),
             "sllm_latency_ms": round(sllm_lat, 2),
             "agent_error_rate": round(err_rate, 4),
             "parsing_success_rate": round(parse_rate, 4),
         }
+
+        # 정당한 에스컬레이션 비율은 발생 시에만 기록
+        if v_esc_rate is not None:
+            scores["valid_escalation_rate"] = v_esc_rate
 
         for name, value in scores.items():
             trace.score(name=name, value=value)
@@ -261,10 +287,12 @@ class CADAgentScorer:
             f1_score=f1, precision=precision, recall=recall,
             citation_accuracy=citation_acc, coord_error_mm=coord_err,
             false_positive_rate=fpr, false_negative_rate=fnr,
-            violation_count=v_count, rag_retrieval_relevance=rag_rel,
-            chunk_hit_rate=hit_rate, embedding_similarity_avg=sim_avg,
-            markup_completeness=markup_comp, response_time_sec=resp_time,
-            sllm_latency_ms=sllm_lat, agent_error_rate=err_rate,
-            parsing_success_rate=parse_rate, model_name=model_name,
-            cost_per_review=cost,
+            rag_retrieval_relevance=rag_rel, chunk_hit_rate=hit_rate,
+            markup_completeness=markup_comp, 
+            markup_position_acceptance_rate=pos_acc_rate,
+            e2e_success_rate=e2e_success,
+            escalation_rate=esc_rate, valid_escalation_rate=v_esc_rate or 0.0,
+            response_time_sec=resp_time, sllm_latency_ms=sllm_lat,
+            agent_error_rate=err_rate, parsing_success_rate=parse_rate,
+            model_name=model_name, cost_per_review=cost,
         )

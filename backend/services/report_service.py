@@ -194,7 +194,7 @@ class FormalReportGenerator:
 
             # [5] 리포트 빌드
             doc.build(elements)
-            print(f"✅ 리포트 통합 생성 완료: {self.output_path}")
+            print(f"리포트 통합 생성 완료: {self.output_path}")
             self._cleanup_temp_images()
 
     def _cleanup_temp_images(self):
@@ -202,9 +202,9 @@ class FormalReportGenerator:
             if os.path.exists(self.temp_image_dir):
                 shutil.rmtree(self.temp_image_dir)
                 os.makedirs(self.temp_image_dir, exist_ok=True)
-                print(f"🧹 임시 이미지 정리 완료")
+                print(f"임시 이미지 정리 완료")
         except Exception as e:
-            print(f"⚠️ 오류 발생: {e}")
+            print(f"오류 발생: {e}")
 
     def create_excel_report(self, data, excel_path):
             """요구사항 REP-02 대응: Excel 리포트 고도화"""
@@ -329,4 +329,4 @@ class FormalReportGenerator:
                     ws.column_dimensions[column].width = min(adjusted_width, 50) # 최대 50자 제한
 
             wb.save(excel_path)
-            print(f"✅ REP-02: Excel 생성 완료 ({excel_path})")
+            print(f"REP-02: Excel 생성 완료 ({excel_path})")
