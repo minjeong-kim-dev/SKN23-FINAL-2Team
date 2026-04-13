@@ -1,0 +1,74 @@
+"""
+File    : backend/services/payload_service.py
+Author  : 양창일
+Create  : 2026-04-13
+Description : agent 요청 payload를 state 저장용 표준 구조로 정규화하는 서비스
+
+Modification History :
+    - 2026-04-13 (양창일) : drawing_data 및 retrieved_laws 정규화 함수 추가
+"""
+
+from typing import Any
+
+
+def normalize_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    normalized_payload = dict(payload)
+    normalized_payload["drawing_data"] = normalize_drawing_data(payload)
+    normalized_payload["retrieved_laws"] = normalize_retrieved_laws(payload)
+    normalized_payload["active_object_ids"] = normalize_active_object_ids(payload)
+    return normalized_payload
+
+
+def normalize_drawing_data(payload: dict[str, Any]) -> dict[str, Any]:
+    drawing_data = payload.get("drawing_data")
+    if isinstance(drawing_data, dict):
+        return drawing_data
+
+    cad_data = payload.get("cad_data")
+    if isinstance(cad_data, dict):
+        entities = cad_data.get("entities", [])
+        layers = cad_data.get("layers", [])
+        metadata = cad_data.get("metadata", {})
+        return {
+            "project_name": metadata.get("project_name", ""),
+            "floor": metadata.get("floor", ""),
+            "space_name": metadata.get("space_name", ""),
+            "usage": metadata.get("usage", ""),
+            "entity_count": len(entities),
+            "layer_count": len(layers),
+            "layers": layers,
+            "objects": entities[:50],
+        }
+
+    return {}
+
+
+def normalize_retrieved_laws(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    retrieved_laws = payload.get("retrieved_laws")
+    if not isinstance(retrieved_laws, list):
+        return []
+
+    normalized_laws: list[dict[str, Any]] = []
+    for index, law in enumerate(retrieved_laws):
+        if not isinstance(law, dict):
+            continue
+
+        normalized_laws.append(
+            {
+                "chunk_id": str(law.get("chunk_id", f"temp_chunk_{index}")),
+                "document_id": str(law.get("document_id", law.get("doc_id", ""))),
+                "legal_reference": str(law.get("legal_reference", law.get("reference", ""))),
+                "snippet": str(law.get("snippet", law.get("content", ""))),
+                "score": float(law.get("score", 0.0) or 0.0),
+                "source_type": str(law.get("source_type", "master")),
+            }
+        )
+
+    return normalized_laws
+
+
+def normalize_active_object_ids(payload: dict[str, Any]) -> list[str]:
+    active_object_ids = payload.get("active_object_ids")
+    if not isinstance(active_object_ids, list):
+        return []
+    return [str(object_id) for object_id in active_object_ids]
