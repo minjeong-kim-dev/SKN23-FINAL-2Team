@@ -277,7 +277,8 @@ class CADAgentScorer:
             trace.score(name=name, value=value)
 
         if model_name:
-            trace.score(name="model_name", value=model_name)
+            # Langfuse score는 float만 허용 → 모델명은 trace metadata에 기록
+            trace.update(metadata={"model_name": model_name})
         if cost > 0:
             trace.score(name="cost_per_review", value=round(cost, 4))
 

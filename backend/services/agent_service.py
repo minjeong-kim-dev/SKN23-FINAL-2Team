@@ -28,9 +28,9 @@ class AgentService:
             "pipe": PipingAgent(),
         }
 
-    async def run(self, domain: AgentDomain, payload: dict[str, Any]) -> dict[str, Any]:
+    async def run(self, domain: AgentDomain, payload: dict[str, Any], db=None) -> dict[str, Any]:
         agent = self.agents.get(domain)
         if agent is None:
             raise ValueError("Invalid domain")
 
-        return await agent.run(payload)
+        return await agent.run(payload, db=db)

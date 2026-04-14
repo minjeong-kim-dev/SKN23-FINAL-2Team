@@ -22,6 +22,7 @@ class PipingViolationType(str, Enum):
     DISTANCE_ERROR            = "distance_error"             # 설비 간 이격거리 위반
     MATERIAL_MISMATCH         = "material_mismatch"          # 유체/압력 등급 대비 재질 부적합
     SEISMIC_SUPPORT_ERROR     = "seismic_support_error"      # 내진 지지 누락
+    EXPANSION_JOINT_MISSING   = "expansion_joint_missing"    # 신축이음 누락
 
 
 class RevisionAction(str, Enum):
@@ -39,26 +40,6 @@ class RevisionAction(str, Enum):
 
 
 PIPING_SUB_AGENT_TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "call_mapping_agent",
-            "description": (
-                "도면 레이어·블록 이름을 배관 전문 용어로 변환합니다 (예: GV-50 → 게이트밸브 50A). "
-                "도면 최초 로드 시 1회 실행합니다."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "layer_block_data": {
-                        "type": "string",
-                        "description": "JSON 형태의 도면 레이어·블록 목록",
-                    }
-                },
-                "required": ["layer_block_data"],
-            },
-        },
-    },
     {
         "type": "function",
         "function": {
@@ -115,10 +96,10 @@ PIPING_SUB_AGENT_TOOLS = [
                 "properties": {
                     "modifications": {
                         "type": "string",
-                        "description": "RevisionAgent 결과 리스트 JSON (equipment_id + proposed_fix 포함)",
+                        "description": "적용할 수정 항목 JSON (없으면 세션의 pending_fixes 전체 사용)",
                     }
                 },
-                "required": ["modifications"],
+                "required": [],
             },
         },
     },

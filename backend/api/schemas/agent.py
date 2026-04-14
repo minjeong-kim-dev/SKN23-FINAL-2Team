@@ -26,6 +26,14 @@ class AgentExecuteRequest(BaseModel):
     payload: dict[str, Any]
 
 
+class PendingFixResponse(BaseModel):
+    fix_id: str
+    equipment_id: str
+    violation_type: str
+    action: str
+    description: str
+
+
 class AgentViolationResponse(BaseModel):
     object_id: str
     violation_type: str
@@ -51,6 +59,7 @@ class AgentExecuteData(BaseModel):
     active_object_ids: list[str]
     referenced_laws: list[str]
     review_result: AgentReviewResultResponse
+    pending_fixes: list[PendingFixResponse]
     received_payload: dict[str, Any]
 
 
@@ -58,6 +67,18 @@ class AgentExecuteResponse(BaseModel):
     status: str
     message: str
     data: AgentExecuteData
+
+
+class AgentFixesConfirmRequest(BaseModel):
+    session_id: str
+    selected_fix_ids: list[str]
+
+
+class AgentFixesConfirmResponse(BaseModel):
+    status: str
+    session_id: str
+    selected_count: int
+    pending_fixes: list[PendingFixResponse]
 
 
 class AgentLawContextRequest(BaseModel):

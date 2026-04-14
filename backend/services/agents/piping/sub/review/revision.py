@@ -24,6 +24,7 @@ _VIOLATION_ACTION_MAP: dict[str, str] = {
     PipingViolationType.FIRE_PENETRATION_ERROR:     RevisionAction.ADD_FIRE_SEAL,
     PipingViolationType.MATERIAL_MISMATCH:          RevisionAction.REPLACE_MATERIAL,
     PipingViolationType.SEISMIC_SUPPORT_ERROR:      RevisionAction.ADD_SEISMIC_HANGER,
+    PipingViolationType.EXPANSION_JOINT_MISSING:    RevisionAction.ADD_EXPANSION_JOINT,
 }
 
 
@@ -55,6 +56,7 @@ class RevisionAgent:
             RevisionAction.ADD_FIRE_SEAL:       self._add_fire_seal,
             RevisionAction.REPLACE_MATERIAL:    self._replace_material,
             RevisionAction.ADD_SEISMIC_HANGER:  self._add_seismic_hanger,
+            RevisionAction.ADD_EXPANSION_JOINT: self._add_expansion_joint,
         }
         handler = handlers.get(action)
         if handler:
@@ -63,20 +65,14 @@ class RevisionAgent:
 
     @staticmethod
     def _move_entity(violation: dict, current: dict) -> dict:
-        try:
-            req = float(str(violation.get("required_value", "0")).replace("mm", "").strip())
-            cur = float(str(violation.get("current_value", "0")).replace("mm", "").strip())
-            diff = req - cur
-            return {
-                "action": RevisionAction.MOVE_ENTITY,
-                "new_coordinates": {
-                    "x": current.get("x", 0) + diff,
-                    "y": current.get("y", 0),
-                    "z": current.get("z", 0),
-                },
-            }
-        except Exception:
-            return {"action": RevisionAction.MANUAL_REVIEW, "reason": "좌표 수치 파싱 실패"}
+        # 이격거리 위반은 이동 방향을 도면 컨텍스트 없이 판단할 수 없으므로 수동 검토로 위임
+        return {
+            "action": RevisionAction.MANUAL_REVIEW,
+            "reason": (
+                f"이격거리 위반 (현재: {violation.get('current_value')}, "
+                f"요구: {violation.get('required_value')}) — 이동 방향 판단 불가, 수동 검토 필요"
+            ),
+        }
 
     @staticmethod
     def _adjust_slope(violation: dict, current: dict) -> dict:
@@ -153,4 +149,12 @@ class RevisionAgent:
             "action": RevisionAction.ADD_SEISMIC_HANGER,
             "reason": violation.get("reason", "내진 지지 누락"),
             "anchor_position": current,
+        }
+
+    @staticmethod
+    def _add_expansion_joint(violation: dict, current: dict) -> dict:
+        return {
+            "action": RevisionAction.ADD_EXPANSION_JOINT,
+            "reason": violation.get("reason", "신축이음 누락"),
+            "equipment_position": current,
         }

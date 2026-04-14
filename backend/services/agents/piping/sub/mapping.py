@@ -3,13 +3,16 @@ File    : backend/services/agents/piping/sub/mapping.py
 Author  : 송주엽
 Create  : 2026-04-09
 Description : 도면 레이어·블록 이름을 배관 전문 용어로 변환합니다 (도면 로드 시 1회 실행).
-              ParserAgent가 객체를 추출하기 전에 용어 사전을 구성합니다.
+              DB의 mapping_rules + standard_terms 테이블에서 조직별 매핑을 우선 로드하고,
+              없으면 내장 기본 사전을 사용합니다.
 
 Modification History :
     - 2026-04-09 (송주엽) : 도면 전문 용어 매핑(Mapping) 처리 로직 작성
+    - 2026-04-14 (송주엽) : org_id 파라미터 추가, mapping_rules + standard_terms DB 연동
 """
 
 import json
+import logging
 import re
 
 
@@ -40,11 +43,56 @@ _DEFAULT_TERM_MAP: dict[str, str] = {
 class MappingAgent:
     """
     도면의 레이어명·블록명을 파싱해 배관 전문 용어 사전을 구성합니다.
-    ParserAgent와 ComplianceAgent가 이 사전을 참조해 객체를 식별합니다.
+    - org_id가 주어지면 DB의 mapping_rules + standard_terms 테이블에서 조직별 커스텀 룰을 로드
+    - 기본 사전 → DB 룰 → custom_term_map 순으로 병합 (오른쪽이 우선)
     """
 
-    def __init__(self, custom_term_map: dict[str, str] | None = None):
-        self.term_map: dict[str, str] = {**_DEFAULT_TERM_MAP, **(custom_term_map or {})}
+    def __init__(
+        self,
+        org_id: str | None = None,
+        custom_term_map: dict[str, str] | None = None,
+        db=None,
+    ):
+        db_term_map = self._load_from_db(org_id, db=db) if org_id else {}
+        self.term_map: dict[str, str] = {
+            **_DEFAULT_TERM_MAP,
+            **db_term_map,
+            **(custom_term_map or {}),
+        }
+
+    @staticmethod
+    def _load_from_db(org_id: str, db=None) -> dict[str, str]:
+        """
+        mapping_rules 테이블에서 piping 도메인 룰을 로드하여
+        {source_key: standard_name} 딕셔너리로 반환합니다.
+        db가 주어지면 해당 세션을 재사용하고, 없으면 새 SessionLocal을 생성합니다.
+        """
+        from backend.models.schema import MappingRule, StandardTerm
+        from sqlalchemy import select
+
+        own_db = db is None
+        if own_db:
+            from backend.core.database import SessionLocal
+            db = SessionLocal()
+        try:
+            stmt = (
+                select(MappingRule.source_key, StandardTerm.standard_name)
+                .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
+                .where(MappingRule.domain_type == "piping")
+                .where(MappingRule.is_active == True)
+                .where(MappingRule.org_id == org_id)
+            )
+            rows = db.execute(stmt).all()
+            result = {row.source_key: row.standard_name for row in rows}
+            if result:
+                logging.info(f"[MappingAgent] DB에서 {len(result)}개 매핑 룰 로드 (org_id={org_id})")
+            return result
+        except Exception as e:
+            logging.warning(f"[MappingAgent] DB 매핑 로드 실패, 기본값 사용: {e}")
+            return {}
+        finally:
+            if own_db:
+                db.close()
 
     def execute(self, layer_block_data: str | dict) -> dict:
         """
