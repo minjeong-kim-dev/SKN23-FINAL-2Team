@@ -8,36 +8,68 @@ import httpx
 import json
 from backend.core.config import settings
 
-async def generate_answer(messages: list, temperature: float = 0.1) -> str:
+
+async def generate_answer(
+    messages: list,
+    temperature: float = 0.1,
+    tools: list | None = None,
+    tool_choice: str | dict | None = None,
+    response_format: dict | None = None,
+) -> str | dict | list:
     """
     각 에이전트가 조립한 messages를 Qwen 추론 서버로 전송합니다.
+
+    - tools/tool_choice 제공 시: 첫 번째 tool call의 파싱된 arguments(dict)를 반환합니다.
+    - response_format 제공 시: JSON 파싱된 dict를 반환합니다.
+    - 그 외: 응답 content 문자열을 반환합니다.
     """
-    # sLLM 서버 주소 (ex: http://your-runpod-ip:8000/v1/chat/completions)
     url = f"{settings.LLM_ENDPOINT_URL}/v1/chat/completions"
-    
+
     headers = {
         "Authorization": f"Bearer {settings.LLM_API_KEY}",
-        "Content-Type": "application/json"
+        "Content-Type": "application/json",
     }
 
-    payload = {
-        "model": settings.LLM_MODEL_NAME, 
+    payload: dict = {
+        "model": settings.LLM_MODEL_NAME,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": 2048, 
-        "top_p": 0.9,      
+        "max_tokens": 2048,
+        "top_p": 0.9,
     }
+
+    if tools:
+        payload["tools"] = tools
+    if tool_choice:
+        payload["tool_choice"] = tool_choice
+    if response_format:
+        payload["response_format"] = response_format
 
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             response = await client.post(url, headers=headers, json=payload)
-            
+
             if response.status_code != 200:
                 print(f"sLLM Error Response: {response.text}")
                 return "sLLM 서버 응답 오류가 발생했습니다."
 
             result = response.json()
-            return result["choices"][0]["message"]["content"]
+            message = result["choices"][0]["message"]
+
+            # Tool calling 응답 처리
+            if tools and message.get("tool_calls"):
+                return message["tool_calls"]
+
+            content = message.get("content", "")
+
+            # JSON 응답 파싱 (response_format 지정 시)
+            if response_format and response_format.get("type") == "json_object":
+                try:
+                    return json.loads(content)
+                except json.JSONDecodeError:
+                    return content
+
+            return content
 
     except Exception as e:
         print(f"Connection Error to sLLM: {str(e)}")

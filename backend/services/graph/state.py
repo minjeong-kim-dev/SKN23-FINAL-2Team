@@ -19,6 +19,11 @@ CurrentStep = Literal[
     "laws_retrieved",     # 관련 법규/시방서 검색 완료
     "cross_checked",      # 도면 데이터와 법규를 교차 검증 완료
     "review_completed",   # 최종 검토 결과 생성 완료
+    "query_completed",    # 시방서 조회 완료
+    "pending_fix_review", # 사용자 수정 승인 대기 중 (HITL)
+    "action_ready",       # 수정 명령 생성 완료
+    "agent_completed",    # 에이전트 실행 완료
+    "error",              # 오류 발생
 ]
 
 
@@ -159,6 +164,26 @@ class TurnSummary(TypedDict):
     step_after_turn: CurrentStep
 
 
+class PendingFix(TypedDict):
+    # 사용자 선택/취소를 위한 고유 식별자 (UUID)
+    fix_id: str
+
+    # 수정 대상 설비 ID
+    equipment_id: str
+
+    # 위반 유형 코드
+    violation_type: str
+
+    # 수정 액션 코드 (예: move_entity, add_hanger)
+    action: str
+
+    # 사용자에게 보여줄 수정 설명
+    description: str
+
+    # ActionAgent에 전달할 원본 fix 데이터
+    proposed_fix: dict
+
+
 class AgentState(TypedDict):
     # 세션 메타 정보입니다.
     # chat_sessions의 고정 컬럼과 LangGraph 상태를 연결하는 식별 정보입니다.
@@ -220,3 +245,7 @@ class AgentState(TypedDict):
     # 선택 필드: 에이전트 내부 디버깅 또는 실행 메타데이터입니다.
     # 예: {"retriever_latency_ms": 82, "llm_model": "qwen3.5-27b-qlora"}
     runtime_meta: NotRequired[dict]
+
+    # HITL: 검토 완료 후 사용자 승인을 기다리는 수정 항목 목록
+    # 사용자가 일부만 선택하거나 취소할 수 있으며, /agent/fixes/confirm 으로 갱신합니다.
+    pending_fixes: NotRequired[list[PendingFix]]

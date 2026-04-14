@@ -22,8 +22,11 @@ from sqlalchemy.orm import Session
 from backend.api.schemas.agent import (
     AgentExecuteRequest,
     AgentExecuteResponse,
+    AgentFixesConfirmRequest,
+    AgentFixesConfirmResponse,
     AgentLawContextRequest,
     AgentLawContextResponse,
+    PendingFixResponse,
 )
 from backend.core.database import get_db
 from backend.services.agent_service import AgentService
@@ -67,6 +70,38 @@ async def update_agent_law_context(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/agent/fixes/confirm", response_model=AgentFixesConfirmResponse)
+async def confirm_fixes(
+    body: AgentFixesConfirmRequest,
+    db: Session = Depends(get_db),
+):
+    """사용자가 선택한 수정 항목만 pending_fixes로 갱신합니다 (HITL)."""
+    try:
+        state = load_agent_state(db, body.session_id)
+        all_fixes = state.get("pending_fixes") or []
+        selected_ids = set(body.selected_fix_ids)
+        state["pending_fixes"] = [f for f in all_fixes if f["fix_id"] in selected_ids]
+        save_agent_state(db, body.session_id, state)
+
+        return AgentFixesConfirmResponse(
+            status="success",
+            session_id=body.session_id,
+            selected_count=len(state["pending_fixes"]),
+            pending_fixes=[
+                PendingFixResponse(
+                    fix_id=f["fix_id"],
+                    equipment_id=f["equipment_id"],
+                    violation_type=f["violation_type"],
+                    action=f["action"],
+                    description=f["description"],
+                )
+                for f in state["pending_fixes"]
+            ],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/agent/execute", response_model=AgentExecuteResponse)
 async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)):
     try:
@@ -100,7 +135,7 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
             active_object_ids=active_object_ids,
         )
 
-        result = await agent_service.run(body.domain, normalized_payload)
+        result = await agent_service.run(body.domain, normalized_payload, db=db)
         state = apply_agent_execution_result(state, result)
         assistant_message = str(
             normalized_payload.get("assistant_message")
@@ -144,6 +179,7 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
                 "active_object_ids": state["active_object_ids"],
                 "referenced_laws": state["review_result"]["referenced_laws"],
                 "review_result": state["review_result"],
+                "pending_fixes": state.get("pending_fixes", []),
                 "received_payload": result["received_payload"],
             },
         )

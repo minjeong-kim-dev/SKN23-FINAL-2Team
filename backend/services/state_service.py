@@ -49,6 +49,7 @@ def build_initial_state(
         "turn_summaries": [],
         "active_object_ids": [],
         "recent_message_ids": [],
+        "pending_fixes": [],
     }
 
 
@@ -199,6 +200,8 @@ def apply_agent_execution_result(
     state["review_result"] = result.get("review_result") or state["review_result"]
     state["current_step"] = result.get("current_step") or state["current_step"]
     state["active_object_ids"] = result.get("active_object_ids") or state["active_object_ids"]
+    if result.get("pending_fixes") is not None:
+        state["pending_fixes"] = result.get("pending_fixes", [])
     return state
 
 
@@ -235,5 +238,8 @@ def merge_agent_payload_with_state(
 
     if not merged_payload.get("active_object_ids"):
         merged_payload["active_object_ids"] = state.get("active_object_ids", [])
+
+    if not merged_payload.get("pending_fixes"):
+        merged_payload["pending_fixes"] = state.get("pending_fixes", [])
 
     return merged_payload

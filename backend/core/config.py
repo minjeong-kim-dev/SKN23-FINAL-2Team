@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     VLLM_API_KEY: str = "token-unused"
     VLLM_STATS_ENABLED: bool = True
 
+    # LLM 서비스 설정 (llm_service.py 공통 인터페이스)
+    LLM_ENDPOINT_URL: str = "http://localhost:8000"
+    LLM_API_KEY: str = "token-unused"
+    LLM_MODEL_NAME: str = "qwen3.5-27b-qlora"
+
     USE_SSH_TUNNEL: bool = False
     SSH_HOST: str = ""
     SSH_PORT: int = 22
