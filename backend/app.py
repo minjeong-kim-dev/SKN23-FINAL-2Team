@@ -1,6 +1,6 @@
 """
 File    : backend/app.py
-Author  : 양창일
+Author  : 김지우
 Create  : 2026-04-06
 Description : FastAPI 앱 생성 및 API 라우터 등록
 
