@@ -1,11 +1,11 @@
 """
 File    : backend/api/routers/cad_interop.py
-Author  : 양창일
+Author  : 김지우
 Create  : 2026-04-11
 Description : C# AutoCAD 플러그인과 직접 통신하는 REST API 라우터
 
 Modification History :
-    - 2026-04-06 (김지윤) : C# 연동 초기 구조 생성
+    - 2026-04-06 (김지우) C# 연동 초기 구조 생성
     - 2026-04-13 (양창일) : session 기반 CAD 데이터 상태 반영 로직 추가 및 FT-01 저장 로직 통합
 """
 
