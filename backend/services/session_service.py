@@ -6,6 +6,7 @@ Description : chat_sessions 생성 및 조회를 처리하는 서비스
 
 Modification History :
     - 2026-04-13 (양창일) : 세션 생성 및 조회 함수 추가
+    - 2026-04-14 (양창일) : devices 존재 여부를 선검증하도록 수정
 """
 
 import json
@@ -20,6 +21,17 @@ def create_chat_session(
     domain_type: str,
     session_title: str,
 ) -> dict:
+    device_query = text(
+        """
+        SELECT id
+        FROM devices
+        WHERE id = :device_id
+        """
+    )
+    device_row = db.execute(device_query, {"device_id": device_id}).first()
+    if device_row is None:
+        raise ValueError("Device not found. Create or use an existing devices.id first.")
+
     query = text(
         """
         INSERT INTO chat_sessions (device_id, domain_type, session_title, context_state)

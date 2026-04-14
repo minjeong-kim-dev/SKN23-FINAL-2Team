@@ -14,6 +14,7 @@ alembic==1.13.1
 
 # LLM
 openai==1.35.0
+langchain-openai==0.1.17
 boto3==1.35.24
 
 # Document parsing (송주엽/김지우)
