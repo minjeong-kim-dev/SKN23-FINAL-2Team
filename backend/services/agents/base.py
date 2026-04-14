@@ -5,7 +5,7 @@ Create  : 2026-04-07
 Description : 각 도메인 agent가 공통으로 상속받는 기본 클래스
 
 Modification History :
-    - 2026-04-07 (김지윤) : 초기 구조 생성
+    - 2026-04-07 (김지우) : 초기 구조 생성
     - 2026-04-08 (양창일) : 도메인 공통 stub 실행 로직 정리
     - 2026-04-13 (양창일) : 상태 반영용 구조화 실행 결과 반환 추가
     - 2026-04-13 (양창일) : 도메인별 review_result 생성 서비스 연동
@@ -20,7 +20,7 @@ class BaseAgent:
     domain: str = "unknown"
     review_label: str = "review"
 
-    async def run(self, payload: dict[str, Any]) -> dict[str, Any]:
+    async def run(self, payload: dict[str, Any], db=None) -> dict[str, Any]:
         drawing_data = payload.get("drawing_data") or {}
         retrieved_laws = payload.get("retrieved_laws") or []
         active_object_ids = list(payload.get("active_object_ids") or [])

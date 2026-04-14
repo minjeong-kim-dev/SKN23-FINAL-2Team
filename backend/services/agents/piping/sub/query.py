@@ -1,54 +1,79 @@
 """
 File    : backend/services/agents/piping/sub/query.py
 Author  : 송주엽
-Create  : 2026-04-09
-Description : OS 및 하드웨어 환경에 최적화된 디바이스 자동 선택 및 배관 시방서 하이브리드 RAG 검색
+Date    : 2026-04-14
+Description : 배관 시방서 하이브리드 RAG 검색 (Dense + Sparse RRF)
+              vector_service의 하이브리드 검색을 통해 임시/영구 시방서를 검색합니다.
 
 Modification History :
-    - 2026-04-09 (송주엽) : 하이브리드 RAG 검색(Query) 질의 로직 작성
+    - 2026-04-09 (송주엽) : 초기 작성 (BGEM3FlagModel 직접 사용, raw psycopg2)
+    - 2026-04-14 (송주엽) : vector_service 기반으로 리팩터링 (SQLAlchemy Session, RRF Hybrid RAG)
 """
 
-import torch
-from FlagEmbedding import BGEM3FlagModel
+from sqlalchemy.orm import Session
+from backend.services import vector_service
 
 
 class QueryAgent:
-    def __init__(self, db_conn):
-        self.db = db_conn
-        self.device = self._get_optimal_device()
-        self.model = BGEM3FlagModel(
-            "BAAI/bge-m3",
-            use_fp16=(self.device != "cpu"),
-            device=self.device,
-        )
+    def __init__(self, db: Session):
+        self.db = db
 
-    def _get_optimal_device(self) -> str:
-        if torch.cuda.is_available():
-            return "cuda"
-        elif torch.backends.mps.is_available():
-            return "mps"
-        return "cpu"
-
-    def execute(self, query: str) -> list:
-        embeddings = self.model.encode(
-            [query],
-            return_dense=True,
-            return_sparse=True,
-            return_colbert_vecs=False,
-        )
-        dense_vec = embeddings["dense"][0].tolist()
-        sparse_vec = embeddings["lexical_weights"][0]
-        return self._hybrid_search_db(dense_vec, sparse_vec)
-
-    def _hybrid_search_db(self, dense_vec: list, sparse_vec) -> list:
-        sql = """
-            SELECT content,
-                   (1 - (embedding <=> %s)) AS dense_score
-            FROM piping_specs
-            ORDER BY dense_score DESC
-            LIMIT 3;
+    async def execute(
+        self,
+        query: str,
+        spec_guid: str | None = None,
+        org_id: str | None = None,
+        domain: str = "piping",
+        limit: int = 5,
+    ) -> list[dict]:
         """
-        with self.db.cursor() as cur:
-            cur.execute(sql, (dense_vec,))
-            results = cur.fetchall()
+        배관 시방서를 하이브리드 RAG(Dense + Sparse RRF)로 검색합니다.
+
+        - 항상 영구 시방서(국가 표준/관리자 업로드)를 먼저 검색
+        - spec_guid + org_id 제공 시: 임시 시방서(사용자 업로드)를 추가 검색하여 뒤에 병합
+        - 각 소스 내부는 RRF 정렬되나, 두 소스 간 교차 재정렬은 하지 않음 (영구 → 임시 순서)
+        """
+        results: list[dict] = []
+
+        # 1. 영구 시방서 검색 (domain 기반 전체 또는 특정 문서)
+        perm_chunks = await vector_service.hybrid_search_permanent_chunks(
+            self.db,
+            query,
+            document_id=spec_guid,
+            domain=domain,
+            limit=limit,
+        )
+        for chunk in perm_chunks:
+            results.append({
+                "source": "permanent",
+                "document_id": chunk.document_id,
+                "chunk_index": chunk.chunk_index,
+                "content": chunk.content,
+                "domain": chunk.domain,
+                "category": chunk.category,
+                "doc_name": chunk.doc_name,
+                "section_id": chunk.section_id,
+            })
+
+        # 2. 임시 시방서 검색 (사용자 업로드 시방서가 있을 경우)
+        if spec_guid and org_id:
+            temp_chunks = await vector_service.hybrid_search_temp_chunks(
+                self.db,
+                query,
+                spec_guid=spec_guid,
+                org_id=org_id,
+                limit=limit,
+            )
+            for chunk in temp_chunks:
+                results.append({
+                    "source": "temp",
+                    "document_id": chunk.temp_document_id,
+                    "chunk_index": chunk.chunk_index,
+                    "content": chunk.content,
+                    "domain": chunk.domain,
+                    "category": chunk.category,
+                    "doc_name": chunk.doc_name,
+                    "section_id": chunk.section_id,
+                })
+
         return results

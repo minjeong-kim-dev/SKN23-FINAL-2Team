@@ -15,26 +15,32 @@ from typing import Any
 class ParserAgent:
     REQUIRED_FIELDS = {"id", "type", "position", "diameter"}
 
-    def parse(self, layout_data: str | dict) -> dict:
+    def parse(self, layout_data: str | dict, mapping_table: dict | None = None) -> dict:
         """
         원시 도면 데이터를 받아 유효 요소만 추출합니다.
         - 필수 필드 누락 요소 필터링
         - 관경(diameter) 수치 정규화 (문자열 → float mm)
         - 기울기(slope) 단위 통일 (% → float)
+        - mapping_table이 주어지면 요소 type을 전문 용어로 치환 (예: "GV-50" → "게이트밸브 50A")
         """
         try:
             data = json.loads(layout_data) if isinstance(layout_data, str) else layout_data
         except (json.JSONDecodeError, TypeError):
             return {"elements": [], "error": "layout_data 파싱 실패"}
 
+        term_map: dict[str, str] = (mapping_table or {}).get("term_map", {})
+
         parsed = []
         for item in data.get("elements", []):
             if not self.REQUIRED_FIELDS.issubset(item.keys()):
                 continue
 
+            raw_type = item["type"]
+            resolved_type = term_map.get(raw_type, raw_type)  # 매핑 적용
+
             parsed.append({
                 "id": item["id"],
-                "type": item["type"],
+                "type": resolved_type,
                 "position": item["position"],
                 "diameter_mm": self._to_float(item["diameter"]),
                 "pressure_mpa": self._to_float(item.get("pressure", 0)),
