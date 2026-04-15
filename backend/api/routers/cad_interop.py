@@ -12,6 +12,7 @@ Modification History :
     - 2026-04-15 (김다빈) : CAD_DATA_READY WebSocket 추가 (React가 drawing_data를 즉시 저장할 수 있도록)
                            process_cad_analysis — mock 제거, 도메인 에이전트 실제 호출로 교체
                            session_id 없을 때 FT-01 저장만 수행 (에러 대신 graceful 처리)
+    - 2026-04-15 (김지우) : JSON 추출 테스트를 위해 모든 DB 연결(get_db, SessionLocal) 및 에이전트 호출 완전 주석 처리
 """
 
 import json
@@ -23,10 +24,11 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from backend.core.database import SessionLocal, get_db
+# 🚨 DB 관련 임포트 주석 처리
+# from backend.core.database import SessionLocal, get_db
 from backend.core.socket_manager import manager
 from backend.services.payload_service import normalize_drawing_data
-from backend.services.state_service import load_agent_state
+# from backend.services.state_service import load_agent_state
 
 FT01_SAVE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "ft01_dataset")
 
@@ -54,18 +56,12 @@ def _get_domain_agent(domain: str):
 async def receive_cad_data(
     request_data: dict[str, Any],
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db), 
+    # 🚨 DB 의존성 주입 주석 처리 (FastAPI가 DB를 찾지 않게 만듦)
+    # db: Session = Depends(get_db), 
 ):
     """
     C#이 CadDataExtractor.Extract() 결과를 전송하는 엔드포인트.
-
-    수신 후 즉시 두 가지 처리:
-    1. CAD_DATA_READY → WebSocket /ws/ui → React가 drawing_data를 Zustand에 저장
-       (이후 사용자가 채팅으로 요청할 때 /agent/execute payload에 포함 가능)
-    2. BackgroundTask: session_id+domain이 있으면 도메인 에이전트 자동 실행
-       → REVIEW_RESULT WebSocket으로 전송
-
-    session_id가 없어도 400 에러 대신 FT-01 JSON 저장만 수행.
+    현재는 DB 없이 JSON 추출만 테스트하기 위해 DB 관련 로직은 모두 막혀 있습니다.
     """
     action  = request_data.get("action")
     payload = request_data.get("payload")
@@ -78,26 +74,26 @@ async def receive_cad_data(
     if action != "CAD_DATA_EXTRACTED" or not payload:
         raise HTTPException(status_code=400, detail="Invalid CAD payload.")
 
-    # 지우가 추가한 디버그용 터미널 출력
+    # 디버그용 터미널 출력
     print("\n" + "*"*50)
-    print(" [DEBUG] 캐드 데이터 수신 성공")
-    print(f" 세션 ID: {session_id}")
+    print("🚀 [DEBUG] 캐드 데이터 수신 성공 (JSON 테스트 모드)")
+    print(f"📂 세션 ID: {session_id}")
     entities = payload.get("entities", [])
-    print(f" 객체 개수: {len(entities)}개")
+    print(f"📊 객체 개수: {len(entities)}개")
     if entities:
         sample = entities[0]
-        print(f" 샘플 객체 핸들: {sample.get('handle', 'N/A')}, 타입: {sample.get('type', 'N/A')}, 레이어: {sample.get('layer', 'N/A')}")
+        print(f"📝 샘플 객체 핸들: {sample.get('handle', 'N/A')}, 타입: {sample.get('type', 'N/A')}, 레이어: {sample.get('layer', 'N/A')}")
     print("*"*50 + "\n")
 
-    # 세션 존재 확인 (session_id가 있을 경우만)
+    # 🚨 세션 존재 확인 (DB 접속) 로직 주석 처리
     domain_type = ""
-    if session_id:
-        try:
-            state = load_agent_state(db, session_id)
-            domain_type = state["session_meta"].get("domain_type", "")
-        except ValueError:
-            logging.warning("[cad_interop] session_id=%s not found, FT-01 only mode", session_id)
-            session_id = ""
+    # if session_id:
+    #     try:
+    #         state = load_agent_state(db, session_id)
+    #         domain_type = state["session_meta"].get("domain_type", "")
+    #     except ValueError:
+    #         logging.warning("[cad_interop] session_id=%s not found, FT-01 only mode", session_id)
+    #         session_id = ""
 
     drawing_data = normalize_drawing_data({"cad_data": payload})
     entity_count = drawing_data.get("entity_count", 0)
@@ -118,7 +114,7 @@ async def receive_cad_data(
         {
             "action":     "ANALYSIS_STARTED",
             "session_id": session_id,
-            "message":    f"CAD 도면 수신 완료 ({entity_count}개 엔티티). 분석을 시작합니다.",
+            "message":    f"CAD 도면 수신 완료 ({entity_count}개 엔티티). JSON 저장을 진행합니다.",
         },
         "ui",
     )
@@ -136,7 +132,7 @@ async def receive_cad_data(
         "status":       "success",
         "session_id":   session_id,
         "entity_count": entity_count,
-        "message":      "CAD data received. Debug info printed and drawing_data sent to React.",
+        "message":      "CAD data received. DB is bypassed for JSON test.",
         "drawing_data": drawing_data,
     }
 
@@ -149,10 +145,8 @@ async def process_cad_analysis(
 ):
     """
     백그라운드 분석 로직.
-
     1. FT-01: CAD JSON을 파일로 저장 (항상 실행)
-    2. 도메인 에이전트 실행 (session_id + domain_type이 있을 때만)
-       → 결과를 REVIEW_RESULT(C#) + REVIEW_RESULT_UI(React) WebSocket으로 전송
+    2. 도메인 에이전트 실행 (🚨 현재 JSON 테스트를 위해 주석 처리됨)
     """
     # ── FT-01: JSON 저장 ────────────────────────────────────────────────────
     try:
@@ -166,16 +160,22 @@ async def process_cad_analysis(
             json.dump(cad_payload, file, ensure_ascii=False)
             
         logging.info("[FT-01] CAD JSON 저장: %s", filename)
-        print(f" [DEBUG] JSON 파일 저장 완료: {save_path}")
+        print(f"💾 [DEBUG] JSON 파일 저장 완료: {save_path}")
     except Exception as exc:
         logging.warning("[FT-01] JSON 저장 실패: %s", exc)
 
-    # session_id 또는 domain이 없으면 분석 불가 — 종료
+    # 🚨 아래 에이전트 및 DB 실행 로직은 JSON 추출 테스트 완료 후 활성화해야 합니다.
+    # 테스트 종료를 위해 여기서 함수를 반환합니다.
+    return
+
+    # =========================================================================
+    # 아래는 주석 처리된 원본 로직 (나중에 복구할 때 참고하세요)
+    # =========================================================================
+    """
     if not session_id or not domain_type:
         logging.info("[cad_interop] session_id 또는 domain 없음 — 에이전트 분석 건너뜀")
         return
 
-    # ── 도메인 에이전트 실행 ──────────────────────────────────────────────────
     agent = _get_domain_agent(domain_type)
     if agent is None:
         logging.warning("[cad_interop] 알 수 없는 domain: %s", domain_type)
@@ -200,51 +200,22 @@ async def process_cad_analysis(
         annotated_entities = _build_annotated_entities(pending_fixes, drawing_data)
 
         # ── REVIEW_RESULT → C# (RevCloud 생성) ─────────────────────────────
-        await manager.send_to_group(
-            {
-                "action":     "REVIEW_RESULT",
-                "session_id": session_id,
-                "payload": {
-                    "session_id":         session_id,
-                    "reply":              review_result.get("final_message", ""),
-                    "annotated_entities": annotated_entities,
-                },
-            },
-            "cad",
-        )
+        await manager.send_to_group(...)
 
         # ── REVIEW_RESULT_UI → React (위반 카드 렌더링) ─────────────────────
-        await manager.send_to_group(
-            {
-                "action":     "REVIEW_RESULT_UI",
-                "session_id": session_id,
-                "payload": {
-                    "review_result": review_result,
-                    "pending_fixes": pending_fixes,
-                },
-            },
-            "ui",
-        )
+        await manager.send_to_group(...)
 
         viol_count = len(review_result.get("violations") or [])
-        logging.info(
-            "[cad_interop] %s 에이전트 분석 완료 — 위반 %d건", domain_type, viol_count
-        )
+        logging.info(...)
 
     except Exception as exc:
         logging.exception("[cad_interop] 에이전트 실행 오류: %s", exc)
         print(f" [DEBUG] Background 처리 중 에러: {exc}")
-        await manager.send_to_group(
-            {
-                "action":     "ERROR",
-                "session_id": session_id,
-                "message":    f"도면 분석 중 오류 발생: {exc}",
-            },
-            "ui",
-        )
+        await manager.send_to_group(...)
     finally:
         if db is not None:
             db.close()
+    """
 
 
 def _build_annotated_entities(
@@ -313,3 +284,4 @@ def _build_auto_fix(fix: dict) -> dict | None:
     elif action == "TEXT_HEIGHT":
         return {"type": "TEXT_HEIGHT", "new_height": proposed.get("new_height")}
     return None
+

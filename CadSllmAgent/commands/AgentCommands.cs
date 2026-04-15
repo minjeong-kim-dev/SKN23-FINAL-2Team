@@ -22,7 +22,7 @@ using CadSllmAgent.Review;
 
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
-[assembly: CommandClass(typeof(CadSllmAgent.commands.AgentCommands))]
+//[assembly: CommandClass(typeof(CadSllmAgent.commands.AgentCommands))]
 
 namespace CadSllmAgent.commands
 {
