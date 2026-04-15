@@ -7,19 +7,16 @@ Create  : 2026-04-15
 Description :
     건축 도메인 에이전트 — 건축법 시행령 기준 CAD 도면 검토.
 
-    PipingAgent를 참조 구현체로 하여 동일 패턴 적용:
         1. LLM이 ARCH_SUB_AGENT_TOOLS 중 하나를 선택
         2. ArchWorkflowHandler가 선택된 툴 실행
         3. Review Pipeline: Parser → Compliance → Revision → Report
         4. pending_fixes 목록 반환 → HITL → ActionAgent → C# DrawingPatcher
 
-    MappingAgent 없음: 임베딩 검색이 용어 매핑을 자동 처리.
-
 Modification History :
     - 2026-04-07 (김지우)  : 초기 구조 생성
     - 2026-04-08 (양창일) : 클래스명 및 공통 실행 인터페이스 정리
     - 2026-04-13 (양창일) : 도메인별 기본 검토 라벨 추가
-    - 2026-04-15 (김다빈) : 전면 재작성 — PipingAgent 패턴 기반 워크플로우 구현
+    - 2026-04-15 (김다빈) : 전면 재작성
 """
 
 import json
