@@ -36,6 +36,9 @@
  *
  *   handle: DWG 내 고유 16진수 ID. Python이 돌려주면 C#이 객체를 찾아 수정.
  *   bbox  : 도면 좌표 기준 최소/최대 x,y. RevCloud 위치 계산에 사용.
+ *
+ * Modification History :
+ *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추출 추가 (SFT 거리 판단용)
  */
 
 using System;
@@ -83,7 +86,10 @@ namespace CadSllmAgent.Extraction
             var db  = doc.Database;
             var ed  = doc.Editor;
 
-            var result = new CadDrawingData();
+            var result = new CadDrawingData
+            {
+                DrawingUnit = GetDrawingUnit(db)
+            };
 
             using var tr = db.TransactionManager.StartTransaction();
 
@@ -190,13 +196,12 @@ namespace CadSllmAgent.Extraction
             tr.Commit();
             sw.Stop();
 
-            result.ElapsedMs   = sw.ElapsedMilliseconds;
             result.EntityCount = result.Entities.Count;
             result.LayerCount  = result.Layers.Count;
 
             ed.WriteMessage(
                 $"\n[EXT-01] 추출 완료: {result.EntityCount}개 entity, " +
-                $"{result.LayerCount}개 레이어, {result.ElapsedMs}ms\n" +
+                $"{result.LayerCount}개 레이어, {result.DrawingUnit}, {sw.ElapsedMilliseconds}ms\n" +
                 $"  제거: 레이어OFF={skippedLayer}, 면적미달={skippedArea}, 수량캡={skippedCap}\n");
 
             return result;
@@ -537,6 +542,23 @@ namespace CadSllmAgent.Extraction
         }
 
         // ── 공통 헬퍼 ────────────────────────────────────────────────────
+
+        /// <summary>
+        /// AutoCAD db.Insunits → "mm"|"cm"|"m"|"inch"|"feet"|"unknown" 문자열 변환.
+        /// LLM·SFT가 치수를 건축법 기준(m 단위)과 비교할 때 단위 변환의 기준이 된다.
+        /// </summary>
+        private static string GetDrawingUnit(Database db)
+        {
+            return db.Insunits switch
+            {
+                UnitsValue.Millimeters => "mm",
+                UnitsValue.Centimeters => "cm",
+                UnitsValue.Meters      => "m",
+                UnitsValue.Inches      => "inch",
+                UnitsValue.Feet        => "feet",
+                _                      => "unknown"
+            };
+        }
 
         private static CadBBox? GetBBox(Entity ent)
         {
