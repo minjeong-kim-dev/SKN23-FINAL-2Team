@@ -30,14 +30,16 @@ def normalize_drawing_data(payload: dict[str, Any]) -> dict[str, Any]:
         layers = cad_data.get("layers", [])
         metadata = cad_data.get("metadata", {})
         return {
-            "project_name": metadata.get("project_name", ""),
-            "floor": metadata.get("floor", ""),
-            "space_name": metadata.get("space_name", ""),
-            "usage": metadata.get("usage", ""),
-            "entity_count": len(entities),
-            "layer_count": len(layers),
-            "layers": layers,
-            "objects": entities[:50],
+            "project_name":  metadata.get("project_name", ""),
+            "floor":         metadata.get("floor", ""),
+            "space_name":    metadata.get("space_name", ""),
+            "usage":         metadata.get("usage", ""),
+            "drawing_unit":  cad_data.get("drawing_unit", "unknown"),
+            "entity_count":  len(entities),
+            "layer_count":   len(layers),
+            "layers":        layers,
+            "entities":      entities,          # 전체 엔티티 목록 (ArchParserAgent 등 사용)
+            "objects":       entities[:50],     # 프론트엔드 미리보기용 (하위 호환)
         }
 
     return {}

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     AWS_SECRET_ACCESS_KEY: str | None = None
     AWS_S3_BUCKET_NAME: str | None = None
     AWS_REGION: str = "ap-northeast-2"
+    S3_PREFIX_TEMP: str = "temp/"      # 임시 시방서 S3 경로 접두사
 
     VLLM_SERVER_URL: str = "http://localhost:8000/v1"
     VLLM_API_KEY: str = "token-unused"
