@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
+from backend.services.graph.piping_review_graph import piping_review_graph
 from backend.services.graph.review_graph import review_graph
 from backend.services.graph.state import AgentState
 
@@ -52,9 +53,14 @@ class AgentService:
             "pending_fixes": list(
                 payload.get("pending_fixes") or state.get("pending_fixes") or []
             ),
+            "runtime_meta": {
+                "org_id":   payload.get("org_id")   or (state.get("session_extra") or {}).get("org_id"),
+                "spec_guid":payload.get("spec_guid") or (state.get("session_extra") or {}).get("spec_guid"),
+            },
         }
 
-        result_state = await review_graph.ainvoke(graph_state)
+        graph = piping_review_graph if domain == "pipe" else review_graph
+        result_state = await graph.ainvoke(graph_state)
 
         return {
             "domain": domain,

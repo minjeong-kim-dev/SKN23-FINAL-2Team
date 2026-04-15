@@ -12,6 +12,7 @@ Modification History :
     - 2026-04-13 (양창일) : 세션 state 기반 payload 병합 함수 추가
     - 2026-04-13 (양창일) : retrieved_laws 반영 함수 추가
     - 2026-04-15 (양창일) : JSONB context_state 제거 후 TEXT 메모리 저장 방식으로 리팩토링
+    - 2026-04-15 (송주엽) : chat_messages JSONB → TEXT, pending_fixes DB 저장/로드 추가
 """
 
 import json
@@ -63,18 +64,18 @@ def build_initial_state(
 
 
 def load_agent_state(db: Session, session_id: str) -> AgentState:
-    query = text(
+    session_query = text(
         """
         SELECT id, domain_type, session_title, summary_text, recent_chat
         FROM chat_sessions
         WHERE id = :session_id
         """
     )
-    row = db.execute(query, {"session_id": session_id}).mappings().first()
+    row = db.execute(session_query, {"session_id": session_id}).mappings().first()
     if row is None:
         raise ValueError("Session not found")
 
-    return build_initial_state(
+    state = build_initial_state(
         session_id=str(row["id"]),
         domain_type=str(row["domain_type"]),
         session_title=str(row["session_title"] or ""),
@@ -83,10 +84,166 @@ def load_agent_state(db: Session, session_id: str) -> AgentState:
         recent_chat=str(row["recent_chat"] or ""),
     )
 
+    # PENDING 상태 pending_fixes 복원
+    state["pending_fixes"] = load_pending_fixes(db, session_id)
+    return state
+
 
 def save_agent_state(db: Session, session_id: str, state: AgentState) -> None:
     update_summary_text(db, session_id, state.get("summary_text") or "")
     update_recent_chat(db, session_id, state.get("recent_chat") or "")
+    # pending_fixes 동기화 (기존 PENDING 삭제 후 재삽입)
+    pending = state.get("pending_fixes") or []
+    if pending is not None:
+        sync_pending_fixes(db, session_id, pending)
+
+
+# ── pending_fixes DB 저장/로드 ────────────────────────────────────────────────
+
+def load_pending_fixes(db: Session, session_id: str) -> list:
+    """review_results 테이블에서 PENDING 상태 수정 항목을 불러옵니다."""
+    query = text(
+        """
+        SELECT id        AS fix_id,
+               target_handle AS equipment_id,
+               violation_type,
+               violation_level,
+               action,
+               description,
+               proposed_fix
+        FROM review_results
+        WHERE session_id = :session_id
+          AND status = 'PENDING'
+        ORDER BY created_at ASC
+        """
+    )
+    rows = db.execute(query, {"session_id": session_id}).mappings().all()
+    result = []
+    for r in rows:
+        proposed = {}
+        try:
+            raw = r["proposed_fix"]
+            if raw:
+                proposed = json.loads(raw)
+        except Exception:
+            pass
+        result.append({
+            "fix_id":         str(r["fix_id"]),
+            "equipment_id":   str(r["equipment_id"] or ""),
+            "violation_type": str(r["violation_type"] or ""),
+            "action":         str(r["action"] or ""),
+            "description":    str(r["description"] or ""),
+            "proposed_fix":   proposed,
+        })
+    return result
+
+
+def sync_pending_fixes(db: Session, session_id: str, pending_fixes: list) -> None:
+    """
+    pending_fixes 목록을 review_results 테이블과 동기화합니다.
+    - 기존 PENDING 행 삭제 후 현재 목록으로 재삽입 (간단한 replace 전략)
+    """
+    delete_query = text(
+        "DELETE FROM review_results WHERE session_id = :session_id AND status = 'PENDING'"
+    )
+    db.execute(delete_query, {"session_id": session_id})
+
+    if not pending_fixes:
+        db.commit()
+        return
+
+    insert_query = text(
+        """
+        INSERT INTO review_results
+            (id, session_id, target_handle, violation_type, action,
+             description, proposed_fix, status)
+        VALUES
+            (:fix_id, :session_id, :equipment_id, :violation_type, :action,
+             :description, :proposed_fix, 'PENDING')
+        """
+    )
+    for fix in pending_fixes:
+        db.execute(insert_query, {
+            "fix_id":         str(fix.get("fix_id", "")),
+            "session_id":     session_id,
+            "equipment_id":   str(fix.get("equipment_id", "")),
+            "violation_type": str(fix.get("violation_type", "")),
+            "action":         str(fix.get("action", "")),
+            "description":    str(fix.get("description", "")),
+            "proposed_fix":   json.dumps(fix.get("proposed_fix") or {}, ensure_ascii=False),
+        })
+    db.commit()
+
+
+def confirm_pending_fixes(
+    db: Session,
+    session_id: str,
+    selected_fix_ids: list[str],
+) -> list:
+    """
+    선택된 fix_id만 CONFIRMED 상태로 변경하고, 나머지 PENDING은 REJECTED 처리합니다.
+    반환: CONFIRMED 상태 fix 목록
+    """
+    if selected_fix_ids:
+        confirm_query = text(
+            """
+            UPDATE review_results
+            SET status = 'CONFIRMED', updated_at = NOW()
+            WHERE session_id = :session_id
+              AND status = 'PENDING'
+              AND id = ANY(:ids)
+            """
+        )
+        db.execute(confirm_query, {
+            "session_id": session_id,
+            "ids": selected_fix_ids,
+        })
+
+    reject_query = text(
+        """
+        UPDATE review_results
+        SET status = 'REJECTED', updated_at = NOW()
+        WHERE session_id = :session_id
+          AND status = 'PENDING'
+        """
+    )
+    db.execute(reject_query, {"session_id": session_id})
+    db.commit()
+
+    return load_confirmed_fixes(db, session_id)
+
+
+def load_confirmed_fixes(db: Session, session_id: str) -> list:
+    """CONFIRMED 상태 수정 항목을 불러옵니다 (ActionAgent 실행용)."""
+    query = text(
+        """
+        SELECT id AS fix_id, target_handle AS equipment_id,
+               violation_type, action, description, proposed_fix
+        FROM review_results
+        WHERE session_id = :session_id
+          AND status = 'CONFIRMED'
+        ORDER BY created_at ASC
+        """
+    )
+    rows = db.execute(query, {"session_id": session_id}).mappings().all()
+    result = []
+    for r in rows:
+        proposed = {}
+        try:
+            raw = r["proposed_fix"]
+            if raw:
+                proposed = json.loads(raw)
+        except Exception:
+            pass
+        result.append({
+            "fix_id":         str(r["fix_id"]),
+            "equipment_id":   str(r["equipment_id"] or ""),
+            "violation_type": str(r["violation_type"] or ""),
+            "action":         str(r["action"] or ""),
+            "description":    str(r["description"] or ""),
+            "proposed_fix":   proposed,
+        })
+    return result
 
 
 def append_chat_message(
@@ -97,26 +254,21 @@ def append_chat_message(
     tool_calls: list[str] | None = None,
     active_object_ids: list[str] | None = None,
 ) -> str:
+    # tool_calls, active_object_ids 는 TEXT 컬럼 — JSON 직렬화 문자열로 저장
     query = text(
         """
         INSERT INTO chat_messages (session_id, role, content, tool_calls, active_object_ids)
-        VALUES (
-            :session_id,
-            :role,
-            :content,
-            CAST(:tool_calls AS JSONB),
-            CAST(:active_object_ids AS JSONB)
-        )
+        VALUES (:session_id, :role, :content, :tool_calls, :active_object_ids)
         RETURNING id
         """
     )
     result = db.execute(
         query,
         {
-            "session_id": session_id,
-            "role": role,
-            "content": content,
-            "tool_calls": json.dumps(tool_calls or [], ensure_ascii=False),
+            "session_id":        session_id,
+            "role":              role,
+            "content":           content,
+            "tool_calls":        json.dumps(tool_calls or [], ensure_ascii=False),
             "active_object_ids": json.dumps(active_object_ids or [], ensure_ascii=False),
         },
     )
