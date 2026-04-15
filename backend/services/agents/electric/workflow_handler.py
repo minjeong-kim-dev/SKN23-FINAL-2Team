@@ -10,7 +10,7 @@ Modification History :
 """
 
 import json
-from backend.services.agents.electric.sub.mapping import MappingAgent
+# from backend.services.agents.electric.sub.mapping import MappingAgent
 from backend.services.agents.electric.sub.search import SearchAgent
 from backend.services.agents.electric.sub.law import LawAgent
 from backend.services.agents.electric.sub.modification import ModificationAgent

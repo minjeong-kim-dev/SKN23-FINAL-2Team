@@ -17,13 +17,11 @@
 
 ## 2. 테이블 목록 (Table Inventory)
 
-테이블은 역할에 따라 4개의 논리적 그룹으로 분류됩니다.
-
 | 그룹 | 테이블명 | 논리명 | 설명 |
 | :--- | :--- | :--- | :--- |
 | **Admin & B2B** | `system_admins` | 시스템 관리자 | 플랫폼 총괄 운영자 계정 |
 | | `organizations` | 고객사 (기업) | B2B 서비스 가입 기업 기본 정보 |
-| **Billing & Auth**| `licenses` | API 라이센스 | 기업별 C# 플러그인 접속용 인증 키 |
+| **Billing & Auth**| `licenses` | API 라이선스 | 기업별 C# 플러그인 접속용 인증 키 |
 | | `payments` | 결제 이력 | 구독 플랜 결제 및 갱신 내역 |
 | | `api_usage_logs`| API 사용 로그 | 일자/라이센스별 토큰 소비량 및 호출 횟수 |
 | **Interaction** | `devices` | 등록 단말기 | 라이센스가 적용된 실제 PC(HW) 정보 |
@@ -35,8 +33,11 @@
 | | `temp_document_chunks`| 임시 문서 청크 | 임시 문서의 하이브리드 RAG용 벡터/텍스트 데이터 |
 | **Semantic** | `standard_terms` | 표준 용어 마스터 | AI가 인지하는 단일 공식 명칭 및 법적 근거 (SSOT) |
 | | `mapping_rules` | 사용자 매핑 규칙 | 기업별 현장 은어를 표준 용어에 1:N으로 연결 |
+| **CAD Review** | `cad_entities` | 도면 객체 스냅샷 | 검토 시점의 도면 객체 기하 정보 및 벡터 |
+| | `review_results` | AI 검토 결과 | 탐지된 위반 사항, 심각도 및 자동 수정 데이터 |
 
 ---
+
 
 ## 3. 테이블 상세 명세
 
@@ -135,17 +136,25 @@
 | `domain_type` | `VARCHAR(20)` | - | N | - | 대화 도메인 (electric 등) |
 | `session_title` | `VARCHAR(200)` | - | Y | - | UI 노출용 자동 생성 제목 |
 | `context_state` | `JSONB` | - | Y | - | 도면 전역 상태 캐싱 데이터 |
+| `langgraph_thread_id`| `VARCHAR(100)` | - | Y | - | 에이전트 워크플로우 상태 추적 스레드 ID |
+| `expires_at` | `TIMESTAMPTZ` | - | Y | - | 세션 만료 시간 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 세션 생성 시간 |
+| `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 마지막 대화/업데이트 시간 |
 
 #### 3.8. `chat_messages` (개별 대화 메시지)
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
 | `id` | `UUID` | PK | N | `uuid_generate_v4()` | 메시지 고유 식별자 |
 | `session_id` | `UUID` | FK | N | - | 소속 세션 (chat_sessions.id) |
-| `role` | `VARCHAR(20)` | - | N | - | 작성자 (user, assistant, tool) |
+| `role` | `VARCHAR(20)` | - | N | - | 작성자 (user, assistant, tool, system) |
 | `content` | `TEXT` | - | N | - | 텍스트 내용 |
+| `agent_name` | `VARCHAR(50)` | - | Y | - | 응답을 생성한 특정 에이전트 이름 |
 | `tool_calls` | `JSONB` | - | Y | - | 에이전트 도구 호출 내역 |
+| `tool_call_id` | `VARCHAR(100)` | - | Y | - | LLM 도구 호출 시 매핑되는 고유 ID |
+| `approval_status` | `VARCHAR(20)` | - | Y | - | 도구 실행 사용자 승인 상태 |
 | `active_object_ids`| `JSONB` | - | Y | - | CAD 내 선택된 객체 ID 목록 |
 | `token_count` | `INT` | - | Y | `0` | 해당 턴 소모 토큰 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 메시지 생성 시간 |
 
 ---
 
@@ -158,6 +167,7 @@
 | `file_name` | `VARCHAR(255)` | - | N | - | S3에 업로드된 원본 파일명 |
 | `s3_url` | `TEXT` | - | N | - | 원본 파일 경로 |
 | `file_type` | `VARCHAR(50)` | - | Y | - | 확장자 (pdf, docx) |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 생성 시간 |
 
 #### 3.10. `document_chunks` (전역 문서 청크)
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
@@ -166,7 +176,12 @@
 | `document_id` | `UUID` | FK | N | - | 원본 문서 (ON DELETE CASCADE) |
 | `chunk_index` | `INT` | - | Y | - | 순서 인덱스 |
 | `content` | `TEXT` | - | N | - | 추출된 텍스트 원문 |
-| `metadata` | `JSONB` | - | Y | - | 메타데이터 (페이지, 조항 등) |
+| `domain` | `VARCHAR(50)` | - | Y | - | 소속 도메인 (필터링 용도) |
+| `doc_name` | `VARCHAR(200)` | - | Y | - | 추출된 원본 문서명 |
+| `category` | `VARCHAR(50)` | - | Y | - | 카테고리 (대분류/중분류 등) |
+| `section_id` | `VARCHAR(50)` | - | Y | - | 조항 번호 (예: KDS 31-10) |
+| `effective_date` | `DATE` | - | Y | - | 해당 규격/문서의 유효 일자 |
+| `chunk_type` | `VARCHAR(50)` | - | Y | - | 청크 종류 (text, table, image 등) |
 | `dense_embedding`| `VECTOR(1024)` | - | Y | - | BGE-M3 Dense 벡터 |
 | `sparse_embedding`| `JSONB` | - | Y | - | BGE-M3 Sparse 가중치 벡터 |
 
@@ -177,18 +192,27 @@
 | `org_id` | `UUID` | FK | N | - | 소유 기업 (organizations.id) |
 | `device_id` | `UUID` | FK | Y | - | 업로드한 PC 단말기 (devices.id) |
 | `file_name` | `VARCHAR(255)` | - | N | - | 파일명 |
-| `storage_url` | `TEXT` | - | N | - | 저장소 URL |
+| `temp_s3_url` | `TEXT` | - | N | - | 임시 저장소 URL |
+| `comment` | `TEXT` | - | Y | - | 업로드 시 입력한 비고/메모 |
 | `status` | `VARCHAR(20)` | - | Y | `'pending'` | 벡터화 처리 상태 |
 | `expires_at` | `TIMESTAMPTZ` | - | Y | - | 데이터 파기 기한 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 생성 시간 |
 
 #### 3.12. `temp_document_chunks` (기업 전용 청크)
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
-| `id` | `UUID` | PK | N | `uuid_generate_v4()` | - |
+| `id` | `UUID` | PK | N | `uuid_generate_v4()` | 청크 식별자 |
 | `temp_document_id`| `UUID`| FK | N | - | 원본 임시 문서 (ON DELETE CASCADE) |
-| `content` | `TEXT` | - | N | - | - |
-| `dense_embedding`| `VECTOR(1024)` | - | Y | - | - |
-| `sparse_embedding`| `JSONB` | - | Y | - | - |
+| `chunk_index` | `INT` | - | Y | - | 순서 인덱스 |
+| `content` | `TEXT` | - | N | - | 추출된 텍스트 원문 |
+| `domain` | `VARCHAR(50)` | - | Y | - | 도메인 |
+| `doc_name` | `VARCHAR(200)` | - | Y | - | 문서명 |
+| `category` | `VARCHAR(50)` | - | Y | - | 카테고리 |
+| `section_id` | `VARCHAR(50)` | - | Y | - | 조항 번호 |
+| `effective_date` | `DATE` | - | Y | - | 유효 일자 |
+| `chunk_type` | `VARCHAR(50)` | - | Y | - | 청크 타입 |
+| `dense_embedding`| `VECTOR(1024)` | - | Y | - | BGE-M3 Dense 벡터 |
+| `sparse_embedding`| `JSONB` | - | Y | - | BGE-M3 Sparse 가중치 벡터 |
 
 ---
 
@@ -222,3 +246,48 @@ AI 에이전트가 기준으로 삼는 단일 진실 공급원(SSOT)입니다.
 | `standard_term_id`| `UUID` | FK | N | - | **연결될 표준 용어 (ON DELETE RESTRICT)** |
 | `style_config` | `JSONB` | - | Y | - | C# 클라이언트 렌더링 스타일 메타데이터 |
 | `is_active` | `BOOLEAN` | - | Y | `TRUE` | - |
+
+#### 6) CAD Review (도면 검토 및 자동 수정)
+업데이트된 **데이터베이스 설계 명세서**입니다. 기술적 검토에서 논의된 `bbox` 타입 변경(BOX), 공간 인덱스(GiST), 그리고 `review_results`의 심각도와 근거 문서 연결 컬럼을 모두 반영하여 수정했습니다.
+
+---
+
+## 3. 테이블 상세 명세 (신규 및 수정 섹션 중심)
+
+### 6) CAD Review (도면 검토 및 자동 수정)
+
+#### 6.1. `cad_entities` (도면 객체 스냅샷 및 벡터)
+사용자가 검토를 요청한 도면의 기하학적 요소와 벡터 공간 데이터를 저장합니다.
+
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `gen_random_uuid()` | 객체 고유 식별자 |
+| `session_id` | `UUID` | FK | N | - | 추출된 채팅 세션 (ON DELETE CASCADE) |
+| `handle` | `TEXT` | - | N | - | 오토캐드 고유 식별자 (C# 수정 타겟) |
+| `entity_type` | `TEXT` | - | N | - | LINE, CIRCLE, INSERT 등 객체 타입 |
+| `layer_name` | `TEXT` | - | Y | - | 소속 레이어 명칭 |
+| **`bbox`** | **`BOX`** | - | Y | - | **공간 검색용 기하학 타입 (GiST 인덱스 적용)** |
+| `properties` | `JSONB` | - | Y | - | 상세 속성 (좌표, 텍스트 내용 등) |
+| `embedding` | `VECTOR(1024)`| - | Y | - | BGE-M3 모델 기반 객체 특징 벡터 |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 생성 일시 |
+
+> **인덱스:** `idx_cad_entities_bbox` (GiST), `idx_cad_entities_session_handle` (Composite)
+
+#### 6.2. `review_results` (AI 검토 위반 사항 및 조치 결과)
+AI가 탐지한 법규/표준 위반 사항과 자동 수정 C# 파라미터를 관리하는 대기열입니다.
+
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `id` | `UUID` | PK | N | `gen_random_uuid()` | 위반 사항 고유 식별자 |
+| `session_id` | `UUID` | FK | N | - | 소속 세션 (ON DELETE CASCADE) |
+| `target_handle` | `TEXT` | - | N | - | 위반 객체의 핸들 (cad_entities.handle 연계) |
+| `violation_type` | `TEXT` | - | N | - | 위반 종류 (이격거리, 레이어 등) |
+| **`violation_level`**| **`VARCHAR(20)`**| - | N | `'WARNING'` | **심각도 (CRITICAL, WARNING, INFO)** |
+| **`reference_chunk_id`**| **`UUID`** | FK | Y | - | **위반 근거가 된 전역 규정 문서 (document_chunks.id)** |
+| `description` | `TEXT` | - | Y | - | 구체적인 위반 내용 및 근거 조항 설명 |
+| `auto_fix_json` | `JSONB` | - | Y | - | C# 플러그인 실행용 자동 수정 파라미터 |
+| `status` | `TEXT` | - | N | `'PENDING'` | 처리 상태 (PENDING, APPLIED, REJECTED) |
+| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 발견 일시 |
+| `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 상태 변경 등 최근 업데이트 일시 |
+
+> **인덱스:** `idx_review_results_level`, `idx_review_results_session_status`

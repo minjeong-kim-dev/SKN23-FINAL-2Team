@@ -7,15 +7,18 @@
  * Description :
  *   AutoCAD 도면에서 추출한 데이터를 담는 C# 모델 클래스 모음.
  *   이 구조가 Python ChatRequest.cad_data 로 그대로 전달되므로
- *   Python 에이전트가 이 필드명을 그대로 읽는다.
+ *   Python 에이전트(RAG·SFT·LLM)가 이 필드명을 그대로 읽는다.
  *
  *   핵심 필드:
- *     CadDrawingData  — 도면 전체 요약 (레이어 목록 + entity 목록)
+ *     CadDrawingData  — 도면 전체 요약 (단위·레이어 목록·entity 목록)
  *     CadEntity       — 단일 객체 (handle, type, layer, bbox + 타입별 추가정보)
  *     CadBBox         — 객체의 도면 좌표 기반 바운딩 박스 (RevCloud 위치 계산에 사용)
  *
  *   Python annotated_entities 반환 시 handle과 bbox를 그대로 돌려줘야
  *   C# RevCloudDrawer가 정확한 위치에 구름 마크를 그릴 수 있다.
+ *
+ * Modification History :
+ *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추가 (SFT 거리 판단용)
  */
 
 using System.Collections.Generic;
@@ -30,7 +33,11 @@ namespace CadSllmAgent.Models
     /// </summary>
     public class CadDrawingData
     {
-        [JsonPropertyName("elapsed_ms")]    public long             ElapsedMs   { get; set; } // 추출에 걸린 시간
+        /// <summary>
+        /// 도면 좌표 단위. LLM·SFT가 치수(measurement, length 등)를 건축법 기준과 비교할 때 필수.
+        /// AutoCAD db.Insunits 기반: "mm" | "cm" | "m" | "inch" | "feet" | "unknown"
+        /// </summary>
+        [JsonPropertyName("drawing_unit")]  public string           DrawingUnit { get; set; } = "unknown";
         [JsonPropertyName("layer_count")]   public int              LayerCount  { get; set; } // 레이어 개수
         [JsonPropertyName("entity_count")]  public int              EntityCount { get; set; } // 엔티티 개수
         [JsonPropertyName("layers")]        public List<CadLayer>   Layers      { get; set; } = new(); // 레이어 목록
