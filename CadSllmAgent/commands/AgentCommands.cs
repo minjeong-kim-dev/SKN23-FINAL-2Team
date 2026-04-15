@@ -36,8 +36,6 @@ namespace CadSllmAgent.commands
         [CommandMethod("AFIRE")]
         public void OpenFire() => AgentPalette.ShowWithAgent("소방");
 
-        [CommandMethod("AFREE")]
-        public void OpenFree() => AgentPalette.ShowWithAgent("자유질의");
 
         // ── 유틸리티 ─────────────────────────────────────────────────
 
@@ -55,5 +53,33 @@ namespace CadSllmAgent.commands
             SpecReactWindow modalWindow = new SpecReactWindow();
             Autodesk.AutoCAD.ApplicationServices.Application.ShowModalWindow(modalWindow);
         }
+
+
+        // ── 테스트용 커맨드 (개발 중) - 테스트후 삭제 예정 ──────────────────────────────
+        [CommandMethod("TEST_AI_FIX")]
+        public void TestAiFix()
+        {
+            // 1. 테스트용 위반 데이터 생성 (실제 도면에 존재하는 Handle 번호를 써야 함)
+            var testEntity = new AnnotatedEntity
+            {
+                Handle = "29A", // 현재 도면에서 선 하나 찍어서 확인한 핸들 번호
+                Violation = new ViolationInfo
+                {
+                    Id = "TEST-V-01",
+                    AutoFix = new AutoFix
+                    {
+                        Type = "MOVE",
+                        DeltaX = 500.0,
+                        DeltaY = 0.0
+                    }
+                }
+            };
+
+            // 2. 패처 호출
+            bool result = DrawingPatcher.ApplyFix(testEntity);
+            
+            Application.DocumentManager.MdiActiveDocument.Editor.WriteMessage($"\n테스트 결과: {result}");
+        }
+        // ────────────────────────────────────────────────────────────
     }
 }
