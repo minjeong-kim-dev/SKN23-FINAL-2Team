@@ -101,19 +101,25 @@ def save_agent_state(db: Session, session_id: str, state: AgentState) -> None:
 # ── pending_fixes DB 저장/로드 ────────────────────────────────────────────────
 
 def load_pending_fixes(db: Session, session_id: str) -> list:
-    """review_results 테이블에서 PENDING 상태 수정 항목을 불러옵니다."""
+    """
+    review_results 테이블에서 PENDING 또는 CONFIRMED 상태 수정 항목을 불러옵니다.
+    - PENDING   : 검토 후 사용자 확인 대기 중
+    - CONFIRMED : 사용자가 선택 완료, ActionAgent 실행 대기 중
+    두 상태 모두 로드해야 confirm 후 재실행 시 ActionAgent가 수정 목록을 인식할 수 있습니다.
+    """
     query = text(
         """
-        SELECT id        AS fix_id,
-               target_handle AS equipment_id,
+        SELECT id             AS fix_id,
+               target_handle  AS equipment_id,
                violation_type,
                violation_level,
                action,
                description,
-               proposed_fix
+               proposed_fix,
+               status
         FROM review_results
         WHERE session_id = :session_id
-          AND status = 'PENDING'
+          AND status IN ('PENDING', 'CONFIRMED')
         ORDER BY created_at ASC
         """
     )
@@ -134,6 +140,7 @@ def load_pending_fixes(db: Session, session_id: str) -> list:
             "action":         str(r["action"] or ""),
             "description":    str(r["description"] or ""),
             "proposed_fix":   proposed,
+            "status":         str(r.get("status") or "PENDING"),
         })
     return result
 
