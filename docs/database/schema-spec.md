@@ -25,8 +25,8 @@
 | | `payments` | 결제 이력 | 구독 플랜 결제 및 갱신 내역 |
 | | `api_usage_logs`| API 사용 로그 | 일자/라이센스별 토큰 소비량 및 호출 횟수 |
 | **Interaction** | `devices` | 등록 단말기 | 라이센스가 적용된 실제 PC(HW) 정보 |
-| | `chat_sessions` | 채팅 세션 | 도메인별 대화방 (Context 유지) |
-| | `chat_messages` | 개별 대화 메시지 | 사용자 발화 및 AI 도구 호출 로그 |
+| | `chat_sessions` | 채팅 세션 | 도메인별 대화방, Rolling 요약 메모리 (`summary_text` + `recent_chat`) |
+| | `chat_messages` | 개별 대화 메시지 | 사용자 발화 및 AI 도구 호출 로그 (tool_calls, active_object_ids TEXT) |
 | **Hybrid RAG** | `documents_s3` | 전역 문서 | 법규, 규격 등 모든 조직이 공유하는 문서 메타데이터 |
 | | `document_chunks` | 전역 문서 청크 | 전역 문서의 하이브리드 RAG용 벡터/텍스트 데이터 |
 | | `temp_documents`| 임시 문서 (기업용)| 특정 기업이 업로드한 보안 문서 (기간 만료 시 파기) |
@@ -34,7 +34,7 @@
 | **Semantic** | `standard_terms` | 표준 용어 마스터 | AI가 인지하는 단일 공식 명칭 및 법적 근거 (SSOT) |
 | | `mapping_rules` | 사용자 매핑 규칙 | 기업별 현장 은어를 표준 용어에 1:N으로 연결 |
 | **CAD Review** | `cad_entities` | 도면 객체 스냅샷 | 검토 시점의 도면 객체 기하 정보 및 벡터 |
-| | `review_results` | AI 검토 결과 | 탐지된 위반 사항, 심각도 및 자동 수정 데이터 |
+| | `review_results` | AI 검토 결과 / 수정 대기열 | 탐지된 위반 사항, 심각도, 수정 파라미터 및 HITL 상태 관리 |
 
 ---
 
@@ -133,13 +133,16 @@
 | :--- | :--- | :---: | :--: | :--- | :--- |
 | `id` | `UUID` | PK | N | `uuid_generate_v4()` | 세션 고유 식별자 |
 | `device_id` | `UUID` | FK | N | - | 단말기 ID (devices.id) |
-| `domain_type` | `VARCHAR(20)` | - | N | - | 대화 도메인 (electric 등) |
+| `domain_type` | `VARCHAR(20)` | - | N | - | 대화 도메인 (arch, elec, fire, pipe) |
 | `session_title` | `VARCHAR(200)` | - | Y | - | UI 노출용 자동 생성 제목 |
-| `context_state` | `JSONB` | - | Y | - | 도면 전역 상태 캐싱 데이터 |
+| `summary_text` | `TEXT` | - | Y | `''` | 누적 대화 요약 (5턴 초과 시 LLM 압축) |
+| `recent_chat` | `TEXT` | - | Y | `''` | 최근 5턴 원문 대화 (턴 구분자: `\n\n---\n\n`) |
 | `langgraph_thread_id`| `VARCHAR(100)` | - | Y | - | 에이전트 워크플로우 상태 추적 스레드 ID |
 | `expires_at` | `TIMESTAMPTZ` | - | Y | - | 세션 만료 시간 |
 | `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 세션 생성 시간 |
 | `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 마지막 대화/업데이트 시간 |
+
+> **메모리 전략:** `recent_chat`에 최신 5턴 원문을 보관하고, 6번째 턴부터 가장 오래된 1턴을 LLM이 2~3문장으로 요약하여 `summary_text`에 누적합니다. LLM 프롬프트에는 `summary_text`(누적 요약) + `recent_chat`(최근 원문) 순서로 결합하여 주입합니다.
 
 #### 3.8. `chat_messages` (개별 대화 메시지)
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
@@ -149,11 +152,12 @@
 | `role` | `VARCHAR(20)` | - | N | - | 작성자 (user, assistant, tool, system) |
 | `content` | `TEXT` | - | N | - | 텍스트 내용 |
 | `agent_name` | `VARCHAR(50)` | - | Y | - | 응답을 생성한 특정 에이전트 이름 |
-| `tool_calls` | `JSONB` | - | Y | - | 에이전트 도구 호출 내역 |
+| `tool_calls` | `TEXT` | - | Y | - | 에이전트 도구 호출 내역 (JSON 직렬화 문자열) |
 | `tool_call_id` | `VARCHAR(100)` | - | Y | - | LLM 도구 호출 시 매핑되는 고유 ID |
 | `approval_status` | `VARCHAR(20)` | - | Y | - | 도구 실행 사용자 승인 상태 |
-| `active_object_ids`| `JSONB` | - | Y | - | CAD 내 선택된 객체 ID 목록 |
+| `active_object_ids`| `TEXT` | - | Y | - | CAD 내 선택된 객체 ID 목록 (JSON 직렬화 문자열) |
 | `token_count` | `INT` | - | Y | `0` | 해당 턴 소모 토큰 |
+| `metadata` | `TEXT` | - | Y | - | 기타 메타데이터 (JSON 직렬화 문자열) |
 | `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 메시지 생성 시간 |
 
 ---
@@ -273,21 +277,35 @@ AI 에이전트가 기준으로 삼는 단일 진실 공급원(SSOT)입니다.
 
 > **인덱스:** `idx_cad_entities_bbox` (GiST), `idx_cad_entities_session_handle` (Composite)
 
-#### 6.2. `review_results` (AI 검토 위반 사항 및 조치 결과)
-AI가 탐지한 법규/표준 위반 사항과 자동 수정 C# 파라미터를 관리하는 대기열입니다.
+#### 6.2. `review_results` (AI 검토 위반 사항 및 수정 대기열)
+AI가 탐지한 법규/표준 위반 사항과 자동 수정 파라미터를 관리하는 HITL(Human-in-the-Loop) 대기열입니다.
+`PendingFix` 목록이 이 테이블에 영속 저장되며, 사용자가 수정 버튼을 클릭하기 전까지 `PENDING` 상태로 대기합니다.
 
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
-| `id` | `UUID` | PK | N | `gen_random_uuid()` | 위반 사항 고유 식별자 |
+| `id` | `UUID` | PK | N | `gen_random_uuid()` | 위반 사항 고유 식별자 (fix_id) |
 | `session_id` | `UUID` | FK | N | - | 소속 세션 (ON DELETE CASCADE) |
-| `target_handle` | `TEXT` | - | N | - | 위반 객체의 핸들 (cad_entities.handle 연계) |
+| `target_handle` | `TEXT` | - | N | - | 위반 설비 ID (equipment_id, cad_entities.handle 연계) |
 | `violation_type` | `TEXT` | - | N | - | 위반 종류 (이격거리, 레이어 등) |
-| **`violation_level`**| **`VARCHAR(20)`**| - | N | `'WARNING'` | **심각도 (CRITICAL, WARNING, INFO)** |
-| **`reference_chunk_id`**| **`UUID`** | FK | Y | - | **위반 근거가 된 전역 규정 문서 (document_chunks.id)** |
+| `violation_level` | `VARCHAR(20)` | - | N | `'WARNING'` | 심각도 (CRITICAL, WARNING, INFO) |
+| `reference_chunk_id` | `UUID` | FK | Y | - | 위반 근거 전역 규정 문서 (document_chunks.id) |
 | `description` | `TEXT` | - | Y | - | 구체적인 위반 내용 및 근거 조항 설명 |
-| `auto_fix_json` | `JSONB` | - | Y | - | C# 플러그인 실행용 자동 수정 파라미터 |
-| `status` | `TEXT` | - | N | `'PENDING'` | 처리 상태 (PENDING, APPLIED, REJECTED) |
+| `action` | `VARCHAR(100)` | - | Y | `''` | 수정 동작 유형 (slope_adjust, layer_fix 등) |
+| `proposed_fix` | `TEXT` | - | Y | - | C# 플러그인 실행용 수정 파라미터 (JSON 직렬화 문자열) |
+| `status` | `VARCHAR(20)` | - | N | `'PENDING'` | 처리 상태 (아래 상태 흐름 참고) |
 | `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 발견 일시 |
 | `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 상태 변경 등 최근 업데이트 일시 |
+
+**status 상태 흐름:**
+```
+PENDING → CONFIRMED → APPLIED
+        ↘ REJECTED
+```
+| 상태 | 의미 |
+| :--- | :--- |
+| `PENDING` | AI 검토 완료, 사용자 확인 대기 |
+| `CONFIRMED` | 사용자가 선택한 수정 항목, ActionAgent 실행 대기 |
+| `APPLIED` | ActionAgent가 C# 플러그인으로 수정 완료 |
+| `REJECTED` | 사용자가 선택하지 않아 폐기된 항목 |
 
 > **인덱스:** `idx_review_results_level`, `idx_review_results_session_status`

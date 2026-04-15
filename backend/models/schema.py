@@ -7,6 +7,7 @@ Description : Cadence AI Agent 전체 시스템 데이터베이스 모델 (SQLAl
 Modification History :
     - 2026-04-14 (김지우) : DB 스키마 업데이트
     - 2026-04-15 (양창일) : chat_sessions 기억 저장 구조를 TEXT 기반으로 리팩토링
+    - 2026-04-15 (송주엽) : chat_messages/review_results JSONB → TEXT, review_results action 컬럼 추가
 """
 
 from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
@@ -126,12 +127,12 @@ class ChatMessage(Base):
     role = Column(String)
     content = Column(Text)
     agent_name = Column(String, nullable=True)
-    tool_calls = Column(JSONB, nullable=True)
+    tool_calls = Column(Text, nullable=True)           # JSON 직렬화 문자열
     tool_call_id = Column(String, nullable=True)
     approval_status = Column(String, nullable=True)
-    active_object_ids = Column(JSONB, nullable=True)
+    active_object_ids = Column(Text, nullable=True)    # JSON 직렬화 문자열
     token_count = Column(Integer, default=0)
-    metadata_ = Column("metadata", JSONB, nullable=True)
+    metadata_ = Column("metadata", Text, nullable=True) # JSON 직렬화 문자열
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -264,7 +265,8 @@ class ReviewResult(Base):
     violation_level = Column(String, default="WARNING", index=True)
     reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
     description = Column(Text, nullable=True)
-    auto_fix_json = Column(JSONB, nullable=True)
-    status = Column(String, default="PENDING", index=True)
+    action = Column(String, nullable=True, default="")          # PendingFix.action
+    proposed_fix = Column(Text, nullable=True)                  # JSON 직렬화 문자열 (구 auto_fix_json)
+    status = Column(String, default="PENDING", index=True)      # PENDING / CONFIRMED / APPLIED / REJECTED
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
