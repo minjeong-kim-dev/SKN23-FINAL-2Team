@@ -2,15 +2,16 @@
 File    : backend/services/state_service.py
 Author  : 양창일
 Create  : 2026-04-13
-Description : chat_sessions.context_state 및 chat_messages를 관리하는 공통 상태 서비스
+Description : chat_sessions.summary_text recent_chat 및 chat_messages 를 관리하는 공통 상태 서비스
 
 Modification History :
-    - 2026-04-13 (양창일) : AgentState 로드/저장 및 최근 문맥 관리 함수 추가
-    - 2026-04-13 (양창일) : 턴 요약 누적 및 assistant 응답 반영 함수 추가
-    - 2026-04-13 (양창일) : agent 실행 결과를 AgentState에 반영하는 함수 추가
-    - 2026-04-13 (양창일) : CAD payload를 drawing_data로 반영하는 함수 추가
+    - 2026-04-13 (양창일) : AgentState 로드 저장 및 최근 문맥 관리 함수 추가
+    - 2026-04-13 (양창일) : 턴 요약 및 assistant 응답 반영 함수 추가
+    - 2026-04-13 (양창일) : agent 실행 결과 반영 함수 추가
+    - 2026-04-13 (양창일) : CAD payload 반영 함수 추가
     - 2026-04-13 (양창일) : 세션 state 기반 payload 병합 함수 추가
-    - 2026-04-13 (양창일) : retrieved_laws를 세션 state에 반영하는 함수 추가
+    - 2026-04-13 (양창일) : retrieved_laws 반영 함수 추가
+    - 2026-04-15 (양창일) : JSONB context_state 제거 후 TEXT 메모리 저장 방식으로 리팩토링
 """
 
 import json
@@ -19,7 +20,9 @@ from typing import Any, cast
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from backend.services.graph.nodes.memory_summary_node import build_combined_memory
 from backend.services.graph.state import AgentState, ChatMessageRef, TurnSummary
+from backend.services.memory_service import update_recent_chat, update_summary_text
 
 
 def build_initial_state(
@@ -27,6 +30,8 @@ def build_initial_state(
     domain_type: str,
     session_title: str,
     user_request: str,
+    summary_text: str = "",
+    recent_chat: str = "",
 ) -> AgentState:
     return {
         "session_meta": {
@@ -45,6 +50,10 @@ def build_initial_state(
             "final_message": "",
         },
         "current_step": "request_received",
+        "summary_text": summary_text or "",
+        "recent_chat": recent_chat or "",
+        "combined_memory": build_combined_memory(summary_text or "", recent_chat or ""),
+        "assistant_response": "",
         "recent_chat_history": [],
         "turn_summaries": [],
         "active_object_ids": [],
@@ -56,7 +65,7 @@ def build_initial_state(
 def load_agent_state(db: Session, session_id: str) -> AgentState:
     query = text(
         """
-        SELECT id, domain_type, session_title, context_state
+        SELECT id, domain_type, session_title, summary_text, recent_chat
         FROM chat_sessions
         WHERE id = :session_id
         """
@@ -65,37 +74,19 @@ def load_agent_state(db: Session, session_id: str) -> AgentState:
     if row is None:
         raise ValueError("Session not found")
 
-    context_state = row.get("context_state")
-    if context_state:
-        if isinstance(context_state, str):
-            return cast(AgentState, json.loads(context_state))
-        return cast(AgentState, context_state)
-
     return build_initial_state(
         session_id=str(row["id"]),
         domain_type=str(row["domain_type"]),
         session_title=str(row["session_title"] or ""),
         user_request="",
+        summary_text=str(row["summary_text"] or ""),
+        recent_chat=str(row["recent_chat"] or ""),
     )
 
 
 def save_agent_state(db: Session, session_id: str, state: AgentState) -> None:
-    query = text(
-        """
-        UPDATE chat_sessions
-        SET context_state = CAST(:context_state AS JSONB),
-            updated_at = NOW()
-        WHERE id = :session_id
-        """
-    )
-    db.execute(
-        query,
-        {
-            "session_id": session_id,
-            "context_state": json.dumps(state, ensure_ascii=False),
-        },
-    )
-    db.commit()
+    update_summary_text(db, session_id, state.get("summary_text") or "")
+    update_recent_chat(db, session_id, state.get("recent_chat") or "")
 
 
 def append_chat_message(
@@ -149,12 +140,8 @@ def push_recent_chat_history(
         "active_object_ids": active_object_ids or [],
         "tool_calls": tool_calls or [],
     }
-
-    history = [*state["recent_chat_history"], message_ref][-max_items:]
-    recent_message_ids = [*state["recent_message_ids"], message_id][-max_items:]
-
-    state["recent_chat_history"] = history
-    state["recent_message_ids"] = recent_message_ids
+    state["recent_chat_history"] = [*state["recent_chat_history"], message_ref][-max_items:]
+    state["recent_message_ids"] = [*state["recent_message_ids"], message_id][-max_items:]
     return state
 
 
@@ -186,60 +173,57 @@ def append_turn_summary(
         "suggested_actions": suggested_actions or [],
         "step_after_turn": state["current_step"],
     }
-
     state["turn_summaries"] = [*state["turn_summaries"], turn_summary]
     return state
 
 
-def apply_agent_execution_result(
-    state: AgentState,
-    result: dict[str, Any],
-) -> AgentState:
+def apply_agent_execution_result(state: AgentState, result: dict[str, Any]) -> AgentState:
     state["drawing_data"] = result.get("drawing_data") or {}
     state["retrieved_laws"] = result.get("retrieved_laws") or []
     state["review_result"] = result.get("review_result") or state["review_result"]
     state["current_step"] = result.get("current_step") or state["current_step"]
     state["active_object_ids"] = result.get("active_object_ids") or state["active_object_ids"]
+    state["summary_text"] = result.get("summary_text") or state["summary_text"]
+    state["recent_chat"] = result.get("recent_chat") or state["recent_chat"]
+    state["combined_memory"] = result.get("combined_memory") or build_combined_memory(
+        state["summary_text"],
+        state["recent_chat"],
+    )
+    state["assistant_response"] = (
+        result.get("review_result", {}).get("final_message")
+        or result.get("assistant_response")
+        or state.get("assistant_response", "")
+    )
     if result.get("pending_fixes") is not None:
         state["pending_fixes"] = result.get("pending_fixes", [])
     return state
 
 
-def apply_cad_drawing_data(
-    state: AgentState,
-    drawing_data: dict[str, Any],
-) -> AgentState:
+def apply_cad_drawing_data(state: AgentState, drawing_data: dict[str, Any]) -> AgentState:
     state["drawing_data"] = drawing_data
     state["current_step"] = "drawing_parsed"
     return state
 
 
-def apply_retrieved_laws(
-    state: AgentState,
-    retrieved_laws: list[dict[str, Any]],
-) -> AgentState:
+def apply_retrieved_laws(state: AgentState, retrieved_laws: list[dict[str, Any]]) -> AgentState:
     state["retrieved_laws"] = retrieved_laws
     if retrieved_laws:
         state["current_step"] = "laws_retrieved"
     return state
 
 
-def merge_agent_payload_with_state(
-    state: AgentState,
-    payload: dict[str, Any],
-) -> dict[str, Any]:
+def merge_agent_payload_with_state(state: AgentState, payload: dict[str, Any]) -> dict[str, Any]:
     merged_payload = dict(payload)
-
     if not merged_payload.get("drawing_data"):
         merged_payload["drawing_data"] = state.get("drawing_data", {})
-
     if not merged_payload.get("retrieved_laws"):
         merged_payload["retrieved_laws"] = state.get("retrieved_laws", [])
-
     if not merged_payload.get("active_object_ids"):
         merged_payload["active_object_ids"] = state.get("active_object_ids", [])
-
     if not merged_payload.get("pending_fixes"):
         merged_payload["pending_fixes"] = state.get("pending_fixes", [])
-
+    if not merged_payload.get("summary_text"):
+        merged_payload["summary_text"] = state.get("summary_text", "")
+    if not merged_payload.get("recent_chat"):
+        merged_payload["recent_chat"] = state.get("recent_chat", "")
     return merged_payload
