@@ -9,15 +9,102 @@ Description : 도면 레이어·블록 이름을 배관 전문 용어로 변환�
 Modification History :
     - 2026-04-09 (송주엽) : 도면 전문 용어 매핑(Mapping) 처리 로직 작성
     - 2026-04-14 (송주엽) : org_id 파라미터 추가, mapping_rules + standard_terms DB 연동
+    - 2026-04-15 (송주엽) : DB 전체 컬럼 활용 (rule_type, style_config, standard_term_id),
+                            rule_type별 매핑 로직 분기, style_map 반환 추가
+    - 2026-04-15 (송주엽) : org_id 단위 TTL 인메모리 캐시 추가 (DB 반복 조회 방지)
 """
 
 import json
 import logging
 import re
+from dataclasses import dataclass, field
+from functools import lru_cache
 
 
-# 레이어·블록 접두어 → 배관 전문 용어 매핑 기본 사전
-_DEFAULT_TERM_MAP: dict[str, str] = {
+# ─── DB 룰 엔트리 ────────────────────────────────────────────────────────────
+@dataclass
+class _RuleEntry:
+    """mapping_rules 테이블의 단일 행을 표현합니다."""
+    id: str
+    source_key: str
+    standard_name: str
+    rule_type: str          # "PREFIX" | "EXACT" | "LAYER" | "BLOCK" | "ENTITY_TYPE"
+    style_config: dict = field(default_factory=dict)
+    standard_term_id: str = ""
+
+
+# ─── lru_cache 기반 모듈 레벨 캐시 ───────────────────────────────────────────
+# 캐시 키: org_id (str) — UUID이므로 hashable, 조직별로 독립 슬롯 차지
+# maxsize=100 → 최대 100개 조직의 룰을 동시에 메모리에 유지
+# 반환값을 tuple로 고정: list는 캐시된 후 외부에서 변경될 위험이 있으므로 불변 타입 사용
+
+@lru_cache(maxsize=100)
+def _fetch_rules_cached(org_id: str) -> tuple[_RuleEntry, ...]:
+    """
+    org_id 단위로 캐싱된 DB 매핑 룰 조회.
+    - 같은 org_id로 재호출 시 DB 조회 없이 메모리에서 즉시 반환
+    - 캐시 무효화는 invalidate_mapping_cache()로 처리
+    - 이 함수는 자체적으로 DB 세션을 열고 닫습니다 (캐시 키에 db 세션을 포함할 수 없기 때문)
+    """
+    from backend.core.database import SessionLocal
+    from backend.models.schema import MappingRule, StandardTerm
+    from sqlalchemy import select
+
+    db = SessionLocal()
+    try:
+        stmt = (
+            select(
+                MappingRule.id,
+                MappingRule.source_key,
+                MappingRule.rule_type,
+                MappingRule.style_config,
+                MappingRule.standard_term_id,
+                StandardTerm.standard_name,
+            )
+            .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
+            .where(MappingRule.domain_type == "piping")
+            .where(MappingRule.is_active == True)
+            .where(MappingRule.org_id == org_id)
+        )
+        rows = db.execute(stmt).all()
+        rules = tuple(
+            _RuleEntry(
+                id=row.id,
+                source_key=row.source_key,
+                standard_name=row.standard_name,
+                rule_type=row.rule_type or "PREFIX",
+                style_config=row.style_config or {},
+                standard_term_id=row.standard_term_id or "",
+            )
+            for row in rows
+        )
+        logging.info(
+            "[MappingAgent] DB 조회 완료 — %d개 룰 캐싱 (org_id=%s)", len(rules), org_id
+        )
+        return rules
+    except Exception as e:
+        logging.warning("[MappingAgent] DB 매핑 로드 실패, 기본값 사용: %s", e)
+        return ()
+    finally:
+        db.close()
+
+
+def invalidate_mapping_cache(org_id: str | None = None) -> None:
+    """
+    캐시를 강제로 무효화합니다.
+    - org_id 지정 또는 None 모두 전체 캐시 클리어
+      (lru_cache는 per-key 삭제를 지원하지 않으므로 전체 클리어 후 재빌드)
+    - 관리자가 매핑 룰을 수정한 직후 호출하세요.
+    """
+    _fetch_rules_cached.cache_clear()
+    logging.info(
+        "[MappingAgent] 매핑 캐시 전체 무효화 (org_id=%s)",
+        org_id if org_id else "ALL",
+    )
+
+
+# ─── 기본 사전 (PREFIX 룰) ────────────────────────────────────────────────────
+_DEFAULT_PREFIX_MAP: dict[str, str] = {
     "GV":   "게이트밸브",
     "BV":   "볼밸브",
     "CV":   "체크밸브",
@@ -39,12 +126,40 @@ _DEFAULT_TERM_MAP: dict[str, str] = {
     "FSL":  "방화충전",
 }
 
+# CAD 엔티티 타입 기본 한국어 매핑 (ENTITY_TYPE 룰)
+_DEFAULT_ENTITY_TYPE_MAP: dict[str, str] = {
+    "LINE":        "선",
+    "CIRCLE":      "원",
+    "ARC":         "호",
+    "POLYLINE":    "폴리선",
+    "SPLINE":      "스플라인",
+    "ELLIPSE":     "타원",
+    "BLOCK":       "블록",
+    "MTEXT":       "다중행문자",
+    "TEXT":        "문자",
+    "DIMENSION":   "치수",
+    "HATCH":       "해치",
+    "SOLID":       "솔리드",
+    "MLEADER":     "다중지시선",
+}
+
+# 설비류 접두어 (번호 접미사 형식으로 표시)
+_EQUIPMENT_PREFIXES = {"PMP", "HX", "STR"}
+
 
 class MappingAgent:
     """
-    도면의 레이어명·블록명을 파싱해 배관 전문 용어 사전을 구성합니다.
-    - org_id가 주어지면 DB의 mapping_rules + standard_terms 테이블에서 조직별 커스텀 룰을 로드
-    - 기본 사전 → DB 룰 → custom_term_map 순으로 병합 (오른쪽이 우선)
+    도면의 레이어명·블록명·엔티티타입을 파싱해 배관 전문 용어 사전을 구성합니다.
+
+    rule_type별 처리:
+      - PREFIX      : source_key를 접두어로 사용, 뒤에 붙은 숫자로 구경/번호 추가
+      - EXACT       : source_key와 name이 완전 일치할 때 매핑
+      - LAYER       : 레이어명 전용 정확 매핑
+      - BLOCK       : 블록명 전용 정확 매핑
+      - ENTITY_TYPE : CAD 엔티티 타입(LINE, CIRCLE 등) 매핑
+
+    org_id가 주어지면 DB의 mapping_rules + standard_terms 테이블에서 조직별 커스텀 룰을 로드하고,
+    기본 사전 → DB 룰 → custom_term_map 순으로 병합합니다 (오른쪽 우선).
     """
 
     def __init__(
@@ -53,93 +168,145 @@ class MappingAgent:
         custom_term_map: dict[str, str] | None = None,
         db=None,
     ):
-        db_term_map = self._load_from_db(org_id, db=db) if org_id else {}
+        # DB 룰 로드 (캐시 히트 시 DB 조회 생략)
+        self._db_rules: list[_RuleEntry] = (
+            self._get_rules(org_id, db=db) if org_id else []
+        )
+
+        # rule_type별 인덱스 구성
+        self._exact_map: dict[str, _RuleEntry] = {}      # EXACT / LAYER / BLOCK
+        self._prefix_map: dict[str, _RuleEntry] = {}     # PREFIX
+        self._entity_type_map: dict[str, _RuleEntry] = {}  # ENTITY_TYPE
+
+        for rule in self._db_rules:
+            rt = (rule.rule_type or "PREFIX").upper()
+            if rt in {"EXACT", "LAYER", "BLOCK"}:
+                self._exact_map[rule.source_key] = rule
+            elif rt == "ENTITY_TYPE":
+                self._entity_type_map[rule.source_key.upper()] = rule
+            else:  # PREFIX (기본)
+                self._prefix_map[rule.source_key.upper()] = rule
+
+        # 최종 접두어 사전: 기본 → DB PREFIX 룰 → custom 순으로 병합
+        db_prefix_terms = {k: v.standard_name for k, v in self._prefix_map.items()}
         self.term_map: dict[str, str] = {
-            **_DEFAULT_TERM_MAP,
-            **db_term_map,
+            **_DEFAULT_PREFIX_MAP,
+            **db_prefix_terms,
             **(custom_term_map or {}),
         }
 
+        # 엔티티 타입 사전: 기본 → DB ENTITY_TYPE 룰 순으로 병합
+        db_entity_terms = {k: v.standard_name for k, v in self._entity_type_map.items()}
+        self.entity_type_map: dict[str, str] = {
+            **_DEFAULT_ENTITY_TYPE_MAP,
+            **db_entity_terms,
+        }
+
+    # ─── 캐시 조회 ───────────────────────────────────────────────────────────
     @staticmethod
-    def _load_from_db(org_id: str, db=None) -> dict[str, str]:
+    def _get_rules(org_id: str, db=None) -> list[_RuleEntry]:  # noqa: ARG004
         """
-        mapping_rules 테이블에서 piping 도메인 룰을 로드하여
-        {source_key: standard_name} 딕셔너리로 반환합니다.
-        db가 주어지면 해당 세션을 재사용하고, 없으면 새 SessionLocal을 생성합니다.
+        모듈 레벨 lru_cache(_fetch_rules_cached)를 통해 룰을 반환합니다.
+        db 파라미터는 하위 호환성을 위해 유지하지만 사용하지 않습니다.
+        캐시 함수가 자체 세션을 열고 닫기 때문입니다.
         """
-        from backend.models.schema import MappingRule, StandardTerm
-        from sqlalchemy import select
+        return list(_fetch_rules_cached(org_id))
 
-        own_db = db is None
-        if own_db:
-            from backend.core.database import SessionLocal
-            db = SessionLocal()
-        try:
-            stmt = (
-                select(MappingRule.source_key, StandardTerm.standard_name)
-                .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
-                .where(MappingRule.domain_type == "piping")
-                .where(MappingRule.is_active == True)
-                .where(MappingRule.org_id == org_id)
-            )
-            rows = db.execute(stmt).all()
-            result = {row.source_key: row.standard_name for row in rows}
-            if result:
-                logging.info(f"[MappingAgent] DB에서 {len(result)}개 매핑 룰 로드 (org_id={org_id})")
-            return result
-        except Exception as e:
-            logging.warning(f"[MappingAgent] DB 매핑 로드 실패, 기본값 사용: {e}")
-            return {}
-        finally:
-            if own_db:
-                db.close()
-
+    # ─── 실행 ─────────────────────────────────────────────────────────────────
     def execute(self, layer_block_data: str | dict) -> dict:
         """
-        layer_block_data: {"layers": [...], "blocks": [...]} 형태의 JSON
-        반환: {"term_map": {"GV-50": "게이트밸브 50A", ...}, "unmapped": [...]}
+        layer_block_data: {
+            "layers": [...],          # 레이어명 목록
+            "blocks": [...],          # 블록명 목록
+            "entity_types": [...]     # CAD 엔티티 타입 목록 (선택)
+        } 형태의 JSON (문자열 또는 dict)
+
+        반환: {
+            "term_map":   {"GV-50": "게이트밸브 50A", ...},
+            "style_map":  {"GV-50": {"color": 1, ...}, ...},   # style_config가 있을 때만
+            "entity_type_map": {"LINE": "선", ...},
+            "unmapped":   [...]
+        }
         """
         try:
-            data = json.loads(layer_block_data) if isinstance(layer_block_data, str) else layer_block_data
+            data = (
+                json.loads(layer_block_data)
+                if isinstance(layer_block_data, str)
+                else layer_block_data
+            )
         except (json.JSONDecodeError, TypeError):
-            return {"term_map": {}, "unmapped": [], "error": "layer_block_data 파싱 실패"}
+            return {
+                "term_map": {},
+                "style_map": {},
+                "entity_type_map": {},
+                "unmapped": [],
+                "error": "layer_block_data 파싱 실패",
+            }
 
         resolved: dict[str, str] = {}
+        style_map: dict[str, dict] = {}
         unmapped: list[str] = []
 
+        # 레이어·블록명 처리
         all_names = data.get("layers", []) + data.get("blocks", [])
-
         for name in all_names:
-            label = self._resolve(name)
+            label, style = self._resolve(name)
             if label:
                 resolved[name] = label
+                if style:
+                    style_map[name] = style
             else:
                 unmapped.append(name)
 
-        return {"term_map": resolved, "unmapped": unmapped}
+        # 엔티티 타입 매핑 (entity_types 키가 있을 때)
+        entity_resolved: dict[str, str] = {}
+        for et in data.get("entity_types", []):
+            et_upper = et.upper()
+            label = self.entity_type_map.get(et_upper)
+            if label:
+                entity_resolved[et] = label
 
-    def _resolve(self, name: str) -> str | None:
+        return {
+            "term_map": resolved,
+            "style_map": style_map,
+            "entity_type_map": entity_resolved,
+            "unmapped": unmapped,
+        }
+
+    # ─── 내부 해석 ────────────────────────────────────────────────────────────
+    def _resolve(self, name: str) -> tuple[str | None, dict]:
         """
-        블록·레이어명에서 접두어와 구경(숫자)을 파싱해 용어를 반환합니다.
-        예: "GV-50" → "게이트밸브 50A"
-            "PMP-01" → "펌프 #01"
+        블록·레이어명을 해석해 (전문용어, style_config) 튜플을 반환합니다.
+
+        처리 순서:
+          1. EXACT / LAYER / BLOCK 룰 (완전 일치 우선)
+          2. PREFIX 룰 (접두어 + 구경/번호 파싱)
         """
-        # 접두어 추출 (숫자·특수문자 이전까지)
+        # 1. 정확 매핑 (EXACT / LAYER / BLOCK)
+        if name in self._exact_map:
+            rule = self._exact_map[name]
+            return rule.standard_name, rule.style_config
+
+        # 2. 접두어 기반 매핑 (PREFIX)
         match = re.match(r"^([A-Za-z]+)", name)
         if not match:
-            return None
+            return None, {}
 
         prefix = match.group(1).upper()
-        term = self.term_map.get(prefix)
-        if not term:
-            return None
 
-        # 구경(숫자) 추출 시도
+        # DB PREFIX 룰 우선, 없으면 기본 사전
+        db_prefix_rule = self._prefix_map.get(prefix)
+        term = db_prefix_rule.standard_name if db_prefix_rule else self.term_map.get(prefix)
+        if not term:
+            return None, {}
+
+        style = db_prefix_rule.style_config if db_prefix_rule else {}
+
+        # 구경/번호 추출
         size_match = re.search(r"(\d+)$", name)
         if size_match:
             size = size_match.group(1)
-            # 접두어가 설비(PMP, HX 등)이면 번호, 배관이면 구경(A)
-            suffix = f" #{size}" if prefix in {"PMP", "HX", "STR"} else f" {size}A"
-            return f"{term}{suffix}"
+            suffix = f" #{size}" if prefix in _EQUIPMENT_PREFIXES else f" {size}A"
+            return f"{term}{suffix}", style
 
-        return term
+        return term, style

@@ -36,6 +36,7 @@ from backend.services.state_service import (
     append_chat_message,
     append_turn_summary,
     apply_user_request,
+    confirm_pending_fixes,
     load_agent_state,
     merge_agent_payload_with_state,
     push_recent_chat_history,
@@ -71,21 +72,18 @@ async def confirm_fixes(
     body: AgentFixesConfirmRequest,
     db: Session = Depends(get_db),
 ):
-    """사용자가 선택한 수정 항목만 pending_fixes 로 갱신합니다."""
+    """
+    사용자가 선택한 수정 항목을 CONFIRMED 상태로 변경합니다.
+    나머지 PENDING 항목은 REJECTED 처리됩니다.
+    프론트는 이후 /agent/execute 를 다시 호출하여 ActionAgent를 실행하세요.
+    """
     try:
-        state = load_agent_state(db, body.session_id)
-        all_fixes = state.get("pending_fixes") or []
-        selected_ids = set(body.selected_fix_ids)
-
-        state["pending_fixes"] = [
-            fix for fix in all_fixes if fix["fix_id"] in selected_ids
-        ]
-        save_agent_state(db, body.session_id, state)
+        confirmed = confirm_pending_fixes(db, body.session_id, body.selected_fix_ids)
 
         return AgentFixesConfirmResponse(
             status="success",
             session_id=body.session_id,
-            selected_count=len(state["pending_fixes"]),
+            selected_count=len(confirmed),
             pending_fixes=[
                 PendingFixResponse(
                     fix_id=fix["fix_id"],
@@ -94,7 +92,7 @@ async def confirm_fixes(
                     action=fix["action"],
                     description=fix["description"],
                 )
-                for fix in state["pending_fixes"]
+                for fix in confirmed
             ],
         )
     except ValueError as exc:
