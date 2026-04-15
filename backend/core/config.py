@@ -9,18 +9,13 @@ Modification History :
     - 2026-04-08 (김지우) : DATABASE_URL override 및 부가 설정 추가
     - 2026-04-08 (김민정) : vLLM 서버 및 SSH 터널 설정 추가
     - 2026-04-14 (양창일) : DB_HOST DB_PORT DB_NAME DB_USER 기반 연결을 우선 사용하도록 수정
+    - 2026-04-15 (김지우) : RDS 배포 환경 대응 및 Langfuse 변수 충돌 원천 차단
 """
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 class Settings(BaseSettings):
-    database_url_override: str | None = Field(
-        default=None,
-        validation_alias="DATABASE_URL",
-    )
-
     DB_HOST: str = "localhost"
     DB_PORT: int = 5432
     DB_NAME: str = "postgres"
@@ -36,7 +31,6 @@ class Settings(BaseSettings):
     VLLM_API_KEY: str = "token-unused"
     VLLM_STATS_ENABLED: bool = True
 
-    # LLM 서비스 설정 (llm_service.py 공통 인터페이스)
     LLM_ENDPOINT_URL: str = "http://localhost:8000"
     LLM_API_KEY: str = "token-unused"
     LLM_MODEL_NAME: str = "qwen3.5-27b-qlora"
@@ -49,18 +43,17 @@ class Settings(BaseSettings):
 
     @property
     def DATABASE_URL(self) -> str:
-        if self.DB_HOST and self.DB_PORT and self.DB_NAME and self.DB_USER:
-            return (
-                f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}"
-                f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
-            )
+        return (
+            f"postgresql://{self.DB_USER}:{self.DB_PASSWORD}"
+            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+        )
 
-        if self.database_url_override:
-            return self.database_url_override
-
-        raise ValueError("Database configuration is not set.")
-
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
-
+    model_config = SettingsConfigDict(
+        env_file=".env", 
+        env_file_encoding='utf-8', 
+        extra="ignore"
+    )
 
 settings = Settings()
+
+print(f" [Config] Target Database Host: {settings.DB_HOST}:{settings.DB_PORT}")
