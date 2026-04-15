@@ -2,35 +2,36 @@
 File    : backend/models/schema.py
 Author  : 김지우
 Create  : 2026-04-13
-Description : Cadence AI Agent 전체 시스템 데이터베이스 모델 (ERD 완벽 반영) (SQLAlchemy ORM)
+Description : Cadence AI Agent 전체 시스템 데이터베이스 모델 (SQLAlchemy ORM)
 
 Modification History :
-    - 2026-04-14 (김지우) : DB 내용 업데이트
+    - 2026-04-14 (김지우) : DB 스키마 업데이트
+    - 2026-04-15 (양창일) : chat_sessions 기억 저장 구조를 TEXT 기반으로 리팩토링
 """
-from sqlalchemy import Column, String, Integer, Boolean, ForeignKey, Text, DateTime, JSON
-from sqlalchemy.sql import func
-from sqlalchemy.orm import relationship
-from pgvector.sqlalchemy import Vector
-from backend.core.database import Base
 
+from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy import Index
+from sqlalchemy.sql import func
 from sqlalchemy.types import UserDefinedType
 
-# PostgreSQL BOX 타입 지원
+from pgvector.sqlalchemy import Vector
+
+from backend.core.database import Base
+
+
 class BoxType(UserDefinedType):
-    """PostgreSQL의 기하학적 BOX 타입을 SQLAlchemy에서 사용하기 위한 커스텀 타입"""
     def get_col_spec(self, **kw):
         return "BOX"
 
-# 1. 시스템 관리자 및 조직
+
 class SystemAdmin(Base):
     __tablename__ = "system_admins"
-    id = Column(String, primary_key=True, index=True) # UUID 문자열 저장 가정
+    id = Column(String, primary_key=True, index=True)
     email = Column(String, unique=True, index=True)
     password_hash = Column(String)
     role = Column(String, default="super_admin")
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
 
 class Organization(Base):
     __tablename__ = "organizations"
@@ -49,7 +50,7 @@ class Organization(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
-# 2. 라이선스 및 디바이스
+
 class License(Base):
     __tablename__ = "licenses"
     id = Column(String, primary_key=True, index=True)
@@ -59,6 +60,7 @@ class License(Base):
     starts_at = Column(DateTime(timezone=True), server_default=func.now())
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
 
 class Device(Base):
     __tablename__ = "devices"
@@ -72,23 +74,24 @@ class Device(Base):
     first_seen = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True), onupdate=func.now())
 
-# 3. 결제 및 API 사용량
+
 class Payment(Base):
     __tablename__ = "payments"
     id = Column(String, primary_key=True, index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
     plan_name = Column(String)
     seats = Column(Integer, nullable=True)
-    amount = Column(Integer) # DECIMAL을 처리하려면 Numeric 사용도 고려
+    amount = Column(Integer)
     payment_method = Column(String, nullable=True)
     pg_provider = Column(String, nullable=True)
     pg_transaction_id = Column(String, nullable=True)
     status = Column(String, default="pending")
-    generated_license_id = Column(String, nullable=True) # 외래키 연결 필요 시 수정
+    generated_license_id = Column(String, nullable=True)
     billing_period_start = Column(DateTime(timezone=True), nullable=True)
     billing_period_end = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     completed_at = Column(DateTime(timezone=True), nullable=True)
+
 
 class ApiUsageLog(Base):
     __tablename__ = "api_usage_logs"
@@ -101,24 +104,26 @@ class ApiUsageLog(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-# 4. 채팅 세션 및 메시지
+
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
     id = Column(String, primary_key=True, index=True)
     device_id = Column(String, ForeignKey("devices.id", ondelete="CASCADE"))
     domain_type = Column(String)
     session_title = Column(String, nullable=True)
-    context_state = Column(JSONB, nullable=True) # JSON보다 검색에 유리한 JSONB 권장
+    summary_text = Column(Text, nullable=True, default="")
+    recent_chat = Column(Text, nullable=True, default="")
     langgraph_thread_id = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     expires_at = Column(DateTime(timezone=True), nullable=True)
 
+
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
     id = Column(String, primary_key=True, index=True)
     session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"))
-    role = Column(String) # user, assistant, tool, system
+    role = Column(String)
     content = Column(Text)
     agent_name = Column(String, nullable=True)
     tool_calls = Column(JSONB, nullable=True)
@@ -129,7 +134,7 @@ class ChatMessage(Base):
     metadata_ = Column("metadata", JSONB, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
-# 5. RAG 문서 및 벡터 저장소
+
 class DocumentS3(Base):
     __tablename__ = "documents_s3"
     id = Column(String, primary_key=True, index=True)
@@ -138,14 +143,14 @@ class DocumentS3(Base):
     file_type = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
+
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
     id = Column(Integer, primary_key=True, autoincrement=True)
     document_id = Column(String, ForeignKey("documents_s3.id", ondelete="CASCADE"))
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
-    
-    sparse_embedding = Column(JSONB, nullable=True) 
+    sparse_embedding = Column(JSONB, nullable=True)
     dense_embedding = Column(Vector(1024))
     domain = Column(String, nullable=True)
     category = Column(String, nullable=True)
@@ -153,14 +158,17 @@ class DocumentChunk(Base):
     effective_date = Column(DateTime, nullable=True)
     section_id = Column(String, nullable=True)
     chunk_type = Column(String, nullable=True)
-
     __table_args__ = (
-        Index('ix_perm_chunks_sparse_gin', sparse_embedding, postgresql_using='gin'),
-        Index('ix_perm_chunks_embedding_hnsw', dense_embedding, 
-              postgresql_using='hnsw', 
-              postgresql_with={'m': 16, 'ef_construction': 64}, 
-              postgresql_ops={'dense_embedding': 'vector_cosine_ops'}),
+        Index("ix_perm_chunks_sparse_gin", sparse_embedding, postgresql_using="gin"),
+        Index(
+            "ix_perm_chunks_embedding_hnsw",
+            dense_embedding,
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"dense_embedding": "vector_cosine_ops"},
+        ),
     )
+
 
 class TempDocument(Base):
     __tablename__ = "temp_documents"
@@ -174,16 +182,15 @@ class TempDocument(Base):
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
+
 class TempDocumentChunk(Base):
     __tablename__ = "temp_document_chunks"
     id = Column(Integer, primary_key=True, autoincrement=True)
     temp_document_id = Column(String, ForeignKey("temp_documents.id", ondelete="CASCADE"))
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
-    
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
-    
-    sparse_embedding = Column(JSONB, nullable=True) 
+    sparse_embedding = Column(JSONB, nullable=True)
     dense_embedding = Column(Vector(1024))
     domain = Column(String, nullable=True)
     category = Column(String, nullable=True)
@@ -191,16 +198,18 @@ class TempDocumentChunk(Base):
     effective_date = Column(DateTime, nullable=True)
     section_id = Column(String, nullable=True)
     chunk_type = Column(String, nullable=True)
-
     __table_args__ = (
-        Index('ix_temp_chunks_sparse_gin', sparse_embedding, postgresql_using='gin'),
-        Index('ix_temp_chunks_embedding_hnsw', dense_embedding, 
-              postgresql_using='hnsw', 
-              postgresql_with={'m': 16, 'ef_construction': 64}, 
-              postgresql_ops={'dense_embedding': 'vector_cosine_ops'}),
+        Index("ix_temp_chunks_sparse_gin", sparse_embedding, postgresql_using="gin"),
+        Index(
+            "ix_temp_chunks_embedding_hnsw",
+            dense_embedding,
+            postgresql_using="hnsw",
+            postgresql_with={"m": 16, "ef_construction": 64},
+            postgresql_ops={"dense_embedding": "vector_cosine_ops"},
+        ),
     )
 
-# 6. 표준화 및 매핑 룰
+
 class StandardTerm(Base):
     __tablename__ = "standard_terms"
     id = Column(String, primary_key=True, index=True)
@@ -215,6 +224,7 @@ class StandardTerm(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+
 class MappingRule(Base):
     __tablename__ = "mapping_rules"
     id = Column(String, primary_key=True, index=True)
@@ -227,7 +237,7 @@ class MappingRule(Base):
     is_active = Column(Boolean, default=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-# 7. CAD 도면 검토 및 결과
+
 class CadEntity(Base):
     __tablename__ = "cad_entities"
     id = Column(String, primary_key=True, index=True)
@@ -235,17 +245,15 @@ class CadEntity(Base):
     handle = Column(String, index=True)
     entity_type = Column(String)
     layer_name = Column(String, nullable=True)
-
-    bbox = Column(BoxType, nullable=True) 
-    
+    bbox = Column(BoxType, nullable=True)
     properties = Column(JSONB, nullable=True)
     embedding = Column(Vector(1024), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-
     __table_args__ = (
-        Index('idx_cad_entities_bbox', bbox, postgresql_using='gist'),
-        Index('idx_cad_entities_session_handle', session_id, handle),
+        Index("idx_cad_entities_bbox", bbox, postgresql_using="gist"),
+        Index("idx_cad_entities_session_handle", session_id, handle),
     )
+
 
 class ReviewResult(Base):
     __tablename__ = "review_results"
@@ -253,11 +261,8 @@ class ReviewResult(Base):
     session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
     target_handle = Column(String)
     violation_type = Column(String)
-    
     violation_level = Column(String, default="WARNING", index=True)
-    
     reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
-    
     description = Column(Text, nullable=True)
     auto_fix_json = Column(JSONB, nullable=True)
     status = Column(String, default="PENDING", index=True)
