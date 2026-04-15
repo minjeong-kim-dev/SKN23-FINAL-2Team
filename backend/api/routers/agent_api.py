@@ -13,6 +13,7 @@ Modification History :
     - 2026-04-13 (양창일) : retrieved_laws 세션 컨텍스트 업데이트 API 추가
     - 2026-04-14 (양창일) : agent execute 가 LangGraph review workflow 를 호출하도록 수정
     - 2026-04-14 (양창일) : fixes confirm 및 pending_fixes 응답을 유지하도록 충돌 해결
+    - 2026-04-15 (양창일) : TEXT 메모리 구조에 맞게 laws 영속 저장 전제를 제거
 """
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -32,7 +33,6 @@ from backend.services.agent_service import AgentService
 from backend.services.payload_service import normalize_agent_payload, normalize_retrieved_laws
 from backend.services.state_service import (
     apply_agent_execution_result,
-    apply_retrieved_laws,
     append_chat_message,
     append_turn_summary,
     apply_user_request,
@@ -52,17 +52,15 @@ async def update_agent_law_context(
     db: Session = Depends(get_db),
 ):
     try:
-        state = load_agent_state(db, body.session_id)
+        load_agent_state(db, body.session_id)
         normalized_laws = normalize_retrieved_laws({"retrieved_laws": body.retrieved_laws})
-        state = apply_retrieved_laws(state, normalized_laws)
-        save_agent_state(db, body.session_id, state)
 
         return AgentLawContextResponse(
             status="success",
-            message="Retrieved laws stored in session state.",
+            message="Retrieved laws validated. In TEXT memory mode, pass them again in /agent/execute payload.",
             session_id=body.session_id,
-            current_step=state["current_step"],
-            referenced_laws=[law["legal_reference"] for law in state["retrieved_laws"]],
+            current_step="laws_retrieved",
+            referenced_laws=[law["legal_reference"] for law in normalized_laws],
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -118,8 +116,13 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
         active_object_ids = list(normalized_payload.get("active_object_ids") or [])
 
         state = apply_user_request(state, user_request, active_object_ids)
-        state["drawing_data"] = normalized_payload.get("drawing_data") or {}
-        state["retrieved_laws"] = normalized_payload.get("retrieved_laws") or []
+
+        # TEXT memory mode 에서는 drawing_data / retrieved_laws 를 세션 DB에 영속 저장하지 않습니다.
+        # 따라서 이번 실행에서만 사용할 실행 컨텍스트로 다룹니다.
+        runtime_drawing_data = normalized_payload.get("drawing_data") or {}
+        runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
+        state["drawing_data"] = runtime_drawing_data
+        state["retrieved_laws"] = runtime_retrieved_laws
 
         message_id = append_chat_message(
             db=db,
