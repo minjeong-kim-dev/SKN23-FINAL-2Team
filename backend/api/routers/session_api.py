@@ -6,6 +6,7 @@ Description : chat session 생성 및 조회 API 라우터
 
 Modification History :
     - 2026-04-13 (양창일) : 초기 구조 생성
+    - 2026-04-14 (양창일) : device 미존재 시 400 응답으로 처리하도록 수정
 """
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -20,12 +21,15 @@ router = APIRouter()
 
 @router.post("/sessions", response_model=SessionResponse)
 async def create_session(body: SessionCreateRequest, db: Session = Depends(get_db)):
-    return create_chat_session(
-        db=db,
-        device_id=body.device_id,
-        domain_type=body.domain_type,
-        session_title=body.session_title,
-    )
+    try:
+        return create_chat_session(
+            db=db,
+            device_id=str(body.device_id),
+            domain_type=body.domain_type,
+            session_title=body.session_title,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/sessions/{session_id}", response_model=SessionResponse)
