@@ -63,6 +63,10 @@ class AgentService:
             "retrieved_laws": result_state["retrieved_laws"],
             "review_result": result_state["review_result"],
             "active_object_ids": result_state["active_object_ids"],
+            "summary_text": result_state.get("summary_text", ""),
+            "recent_chat": result_state.get("recent_chat", ""),
+            "combined_memory": result_state.get("combined_memory", ""),
+            "assistant_response": result_state.get("assistant_response", ""),
             "pending_fixes": result_state.get("pending_fixes", []),
             "received_payload": payload,
         }
