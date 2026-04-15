@@ -3,18 +3,25 @@ File    : backend/services/vector_service.py
 Author  : 김지우
 Date    : 2026-04-14
 Description : 임시 및 영구 시방서 테이블 검색 로직 (Dense + Sparse 하이브리드 RAG)
+
+Modification History :
+    - 2026-04-14 (김지우) : Dense + Sparse RRF 하이브리드 검색 초기 구현
+    - 2026-04-15 (김다빈) : BGE Reranker 추가 — RRF 이후 Cross-Encoder 재정렬 단계 도입
+                           hybrid_search_*_with_rerank() 함수 추가 (기존 함수 호환 유지)
 """
+
 import asyncio
 import json
+import logging
 import torch
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
-from FlagEmbedding import BGEM3FlagModel
+from FlagEmbedding import BGEM3FlagModel, FlagReranker
 from backend.models.schema import TempDocumentChunk, DocumentChunk
 
 
 # ──────────────────────────────────────────────
-# 임베딩 모델 초기화 (Dense + Sparse 통합)
+# 임베딩 / 리랭커 모델 초기화
 # ──────────────────────────────────────────────
 def _get_optimal_device() -> str:
     if torch.cuda.is_available():
@@ -25,12 +32,24 @@ def _get_optimal_device() -> str:
 
 
 _device = _get_optimal_device()
+
 embedding_model = BGEM3FlagModel(
     "BAAI/bge-m3",
     use_fp16=(_device != "cpu"),
     device=_device,
 )
 
+# Cross-Encoder 리랭커 — bge-m3과 동일 계열, 한국어 포함 다국어 지원
+_reranker_model = FlagReranker(
+    "BAAI/bge-reranker-v2-m3",
+    use_fp16=(_device != "cpu"),
+    device=_device,
+)
+
+
+# ──────────────────────────────────────────────
+# 임베딩 생성
+# ──────────────────────────────────────────────
 
 async def get_embedding(text: str) -> list[float]:
     """Dense 임베딩 반환 (1024차원) — 모델 추론을 별도 스레드에서 실행"""
@@ -230,7 +249,7 @@ async def hybrid_search_temp_chunks(
         get_sparse_embedding(query),
     )
 
-    dense_results = search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=limit * 2)
+    dense_results  = search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=limit * 2)
     sparse_results = search_temp_chunks_sparse(db, sparse_vec, spec_guid, org_id, limit=limit * 2)
 
     return _rrf_merge(dense_results, sparse_results, limit=limit)
@@ -249,7 +268,139 @@ async def hybrid_search_permanent_chunks(
         get_sparse_embedding(query),
     )
 
-    dense_results = search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=limit * 2)
+    dense_results  = search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=limit * 2)
     sparse_results = search_permanent_chunks_sparse(db, sparse_vec, document_id=document_id, domain=domain, limit=limit * 2)
 
     return _rrf_merge(dense_results, sparse_results, limit=limit)
+
+
+# ──────────────────────────────────────────────
+# Reranker (Cross-Encoder 재정렬)
+# ──────────────────────────────────────────────
+
+async def rerank_chunks(query: str, chunks: list, limit: int) -> list:
+    """
+    공개 Reranker API.
+    RagEngine 등 외부 모듈에서 직접 호출 가능.
+    내부 구현은 _rerank()에 위임.
+    """
+    return await _rerank(query, chunks, limit)
+
+
+async def _rerank(query: str, chunks: list, limit: int) -> list:
+    """
+    BGE Reranker v2-m3 Cross-Encoder로 청크를 재정렬합니다.
+
+    Parameters
+    ----------
+    query  : 사용자 쿼리 원문
+    chunks : RRF 결과 청크 리스트 (DocumentChunk | TempDocumentChunk)
+    limit  : 최종 반환 개수
+
+    Returns
+    -------
+    rerank 점수 내림차순으로 정렬된 청크 리스트 (최대 limit개)
+    """
+    if not chunks:
+        return chunks
+
+    pairs = [[query, chunk.content] for chunk in chunks]
+
+    def _score() -> list[float]:
+        return _reranker_model.compute_score(pairs, normalize=True)
+
+    try:
+        scores = await asyncio.to_thread(_score)
+    except Exception as e:
+        logging.warning("[vector_service] reranker 오류, RRF 순서 유지: %s", e)
+        return chunks[:limit]
+
+    ranked = sorted(zip(scores, chunks), key=lambda x: x[0], reverse=True)
+    return [chunk for _, chunk in ranked[:limit]]
+
+
+async def hybrid_search_permanent_chunks_with_rerank(
+    db: Session,
+    query: str,
+    document_id: str | None = None,
+    domain: str | None = None,
+    rrf_limit: int = 20,
+    final_limit: int = 5,
+) -> list[DocumentChunk]:
+    """
+    Dense + Sparse → RRF → Reranker 3단계 영구 시방서 검색.
+
+    Parameters
+    ----------
+    rrf_limit   : RRF 단계에서 추출할 후보 수 (Reranker 입력 크기)
+    final_limit : Reranker 이후 최종 반환 개수
+    """
+    dense_vec, sparse_vec = await asyncio.gather(
+        get_embedding(query),
+        get_sparse_embedding(query),
+    )
+
+    # 1. Dense + Sparse 각 rrf_limit * 2개씩 검색
+    dense_results  = search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=rrf_limit * 2)
+    sparse_results = search_permanent_chunks_sparse(db, sparse_vec, document_id=document_id, domain=domain, limit=rrf_limit * 2)
+
+    # 2. RRF 융합 (rrf_limit개로 압축)
+    rrf_results = _rrf_merge(dense_results, sparse_results, limit=rrf_limit)
+
+    # 3. Cross-Encoder Reranker로 최종 정렬
+    return await _rerank(query, rrf_results, limit=final_limit)
+
+
+async def hybrid_search_temp_chunks_with_rerank(
+    db: Session,
+    query: str,
+    spec_guid: str,
+    org_id: str,
+    rrf_limit: int = 20,
+    final_limit: int = 5,
+) -> list[TempDocumentChunk]:
+    """
+    Dense + Sparse → RRF → Reranker 3단계 임시 시방서 검색.
+
+    Parameters
+    ----------
+    rrf_limit   : RRF 단계에서 추출할 후보 수
+    final_limit : 최종 반환 개수
+    """
+    dense_vec, sparse_vec = await asyncio.gather(
+        get_embedding(query),
+        get_sparse_embedding(query),
+    )
+
+    dense_results  = search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=rrf_limit * 2)
+    sparse_results = search_temp_chunks_sparse(db, sparse_vec, spec_guid, org_id, limit=rrf_limit * 2)
+
+    rrf_results = _rrf_merge(dense_results, sparse_results, limit=rrf_limit)
+
+    return await _rerank(query, rrf_results, limit=final_limit)
+
+
+def get_dictionary_chunks(db: Session, domain: str) -> list[DocumentChunk]:
+    """
+    카테고리 'dictionary'로 등록된 사전 청크를 직접 조회합니다.
+    임베딩 검색 없이 domain + category 필터로 전체 반환하므로
+    항상 사전 내용이 누락 없이 ComplianceAgent에 주입됩니다.
+
+    Parameters
+    ----------
+    db     : SQLAlchemy Session
+    domain : 도메인 코드 ("arch" | "pipe" | "elec" | "fire")
+
+    Returns
+    -------
+    해당 도메인의 dictionary 청크 목록
+    """
+    return (
+        db.query(DocumentChunk)
+        .filter(
+            DocumentChunk.domain    == domain,
+            DocumentChunk.category  == "dictionary",
+        )
+        .order_by(DocumentChunk.section_id)
+        .all()
+    )
