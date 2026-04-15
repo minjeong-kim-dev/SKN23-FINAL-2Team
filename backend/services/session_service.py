@@ -7,9 +7,8 @@ Description : chat_sessions 생성 및 조회를 처리하는 서비스
 Modification History :
     - 2026-04-13 (양창일) : 세션 생성 및 조회 함수 추가
     - 2026-04-14 (양창일) : devices 존재 여부를 선검증하도록 수정
+    - 2026-04-15 (양창일) : summary_text recent_chat 컬럼 기반 응답으로 변경
 """
-
-import json
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -34,14 +33,15 @@ def create_chat_session(
 
     query = text(
         """
-        INSERT INTO chat_sessions (device_id, domain_type, session_title, context_state)
+        INSERT INTO chat_sessions (device_id, domain_type, session_title, summary_text, recent_chat)
         VALUES (
             :device_id,
             :domain_type,
             :session_title,
-            CAST(:context_state AS JSONB)
+            :summary_text,
+            :recent_chat
         )
-        RETURNING id, device_id, domain_type, session_title, context_state
+        RETURNING id, device_id, domain_type, session_title, summary_text, recent_chat
         """
     )
     result = db.execute(
@@ -50,7 +50,8 @@ def create_chat_session(
             "device_id": device_id,
             "domain_type": domain_type,
             "session_title": session_title,
-            "context_state": json.dumps({}, ensure_ascii=False),
+            "summary_text": "",
+            "recent_chat": "",
         },
     )
     db.commit()
@@ -60,14 +61,15 @@ def create_chat_session(
         "device_id": str(row["device_id"]),
         "domain_type": str(row["domain_type"]),
         "session_title": str(row["session_title"]),
-        "context_state": row["context_state"] or {},
+        "summary_text": str(row["summary_text"] or ""),
+        "recent_chat": str(row["recent_chat"] or ""),
     }
 
 
 def get_chat_session(db: Session, session_id: str) -> dict:
     query = text(
         """
-        SELECT id, device_id, domain_type, session_title, context_state
+        SELECT id, device_id, domain_type, session_title, summary_text, recent_chat
         FROM chat_sessions
         WHERE id = :session_id
         """
@@ -81,5 +83,6 @@ def get_chat_session(db: Session, session_id: str) -> dict:
         "device_id": str(row["device_id"]),
         "domain_type": str(row["domain_type"]),
         "session_title": str(row["session_title"]),
-        "context_state": row["context_state"] or {},
+        "summary_text": str(row["summary_text"] or ""),
+        "recent_chat": str(row["recent_chat"] or ""),
     }
