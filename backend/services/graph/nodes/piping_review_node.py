@@ -17,11 +17,17 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from typing import Any
 
 from backend.core.database import SessionLocal
 from backend.services import llm_service
+from backend.services.agents.common.multi_object_mapper import (
+    LayerBonusConfig,
+    find_best_match,
+    llm_fallback_resolver,
+)
 from backend.services.agents.piping.schemas import PIPING_SUB_AGENT_TOOLS
 from backend.services.agents.piping.sub.mapping import MappingAgent
 from backend.services.agents.piping.workflow_handler import PipingWorkflowHandler
@@ -34,6 +40,13 @@ from backend.services.graph.state import (
     ReviewResult,
     ViolationItem,
 )
+
+# 배관 도메인 레이어 보너스 설정 (L4=배관 블록, TEX=배관 주석 텍스트)
+_PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
+
+# 다중객체 매핑 파라미터
+_MAPPING_MAX_DIST_MM    = 10_000.0  # 도면 스케일 고려 (mm)
+_MAPPING_AMBIG_THRESHOLD = 10.0     # 1·2위 점수 차이 ≤ 이 값이면 sLLM에 위임
 
 
 # ── LangGraph 노드 진입점 ─────────────────────────────────────────────────────
@@ -111,15 +124,15 @@ async def _run_piping(state: AgentState, db) -> AgentState:
         "pending_fixes":      pending_fixes_in,
     }
 
-    # 4. 매핑 단계 (도면이 있을 때)
+    # 4a. 이름 기반 매핑 (레이어·블록명 → 배관 전문 용어)
     if has_drawing:
-        logging.info("[PipingNode] 1차 규칙 기반 매핑 시작...")
+        logging.info("[PipingNode] 4a. 규칙 기반 이름 매핑 시작...")
         mapper         = MappingAgent(org_id=org_id, db=db)
-        mapping_result = mapper.execute(drawing_data)   # dict 직접 전달 가능
+        mapping_result = mapper.execute(drawing_data)
 
         unmapped = mapping_result.get("unmapped", [])
         if unmapped:
-            logging.info("[PipingNode] 2차 LLM 매핑 시작 (%d건)...", len(unmapped))
+            logging.info("[PipingNode] LLM 2차 이름 매핑 시작 (%d건)...", len(unmapped))
             llm_mapped = await _llm_map_unmapped(unmapped)
             if llm_mapped:
                 mapping_result["term_map"].update(llm_mapped)
@@ -130,10 +143,18 @@ async def _run_piping(state: AgentState, db) -> AgentState:
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
         logging.info(
-            "[PipingNode] 매핑 완료 — term:%d, style:%d, unmapped:%d",
+            "[PipingNode] 4a 완료 — term:%d, style:%d, unmapped:%d",
             len(mapping_result.get("term_map", {})),
             len(mapping_result.get("style_map", {})),
             len(mapping_result.get("unmapped", [])),
+        )
+
+        # 4b. 다중 객체 위치 매핑 (TEXT↔BLOCK 공간 매핑)
+        #     1차: 거리·각도·레이어 점수 → 자동 확정
+        #     2차: 모호 케이스 → sLLM 최종 판단 → cad_entities.properties 에 저장
+        session_id = str(state.get("session_id") or "")
+        context["object_mapping"] = await _run_object_mapping(
+            drawing_data, session_id, db
         )
 
     # 5. LLM tool 선택 (메모리 포함 시스템 프롬프트)
@@ -410,3 +431,171 @@ def _make_fallback_call(message: str) -> dict:
             "arguments": json.dumps({"query": message}, ensure_ascii=False),
         }
     }
+
+
+# ── 4b. 다중 객체 위치 매핑 ───────────────────────────────────────────────────
+
+async def _run_object_mapping(
+    drawing_data: dict,
+    session_id: str,
+    db,
+) -> list[dict]:
+    """
+    도면 내 TEXT/MTEXT 엔티티와 BLOCK 엔티티를 공간적으로 매핑합니다.
+
+    1차: 거리·회전각·레이어 가중치 점수 → 자동 확정
+    2차: 모호 케이스(점수 차 ≤ 10) → sLLM 최종 판단
+
+    결과를 cad_entities.properties 에 저장하고
+    매핑 목록 [{"text_handle", "block_handle", "label", "score", "method"}, ...] 를 반환합니다.
+    """
+    raw_entities: list = (
+        drawing_data.get("entities") or drawing_data.get("elements") or []
+    )
+    text_entities = [
+        e for e in raw_entities if e.get("type") in ("TEXT", "MTEXT")
+    ]
+    block_entities = [
+        e for e in raw_entities if e.get("type") == "BLOCK"
+    ]
+
+    if not text_entities or not block_entities:
+        logging.info("[PipingNode] 4b 스킵 — 텍스트 또는 블록 없음")
+        return []
+
+    logging.info(
+        "[PipingNode] 4b. 다중객체 위치 매핑 시작 — TEXT:%d, BLOCK:%d",
+        len(text_entities), len(block_entities),
+    )
+
+    score_kwargs = {
+        "layer_bonus_config": _PIPING_LAYER_BONUS,
+        "max_distance_mm":    _MAPPING_MAX_DIST_MM,
+    }
+
+    auto_results: list[dict] = []
+    ambiguous_tasks: list[tuple[dict, dict, dict]] = []  # (text_ent, best, second)
+
+    # ── 1차: 규칙 기반 점수 계산 ─────────────────────────────────────────────
+    for text_ent in text_entities:
+        result = find_best_match(
+            text_ent,
+            block_entities,
+            ambiguity_threshold=_MAPPING_AMBIG_THRESHOLD,
+            score_kwargs=score_kwargs,
+        )
+        if result.best is None:
+            continue
+
+        if result.is_ambiguous and result.second is not None:
+            ambiguous_tasks.append((text_ent, result.best, result.second))
+        else:
+            auto_results.append({
+                "text_handle":  str(text_ent.get("handle", "")),
+                "block_handle": str(result.best.get("handle", "")),
+                "label":        _clean_text(text_ent.get("text", "")),
+                "score":        result.best_score,
+                "method":       "auto",
+            })
+
+    logging.info(
+        "[PipingNode] 4b 1차 완료 — 자동:%d, sLLM 대기:%d",
+        len(auto_results), len(ambiguous_tasks),
+    )
+
+    # ── 2차: sLLM fallback (모호 케이스) ─────────────────────────────────────
+    llm_results: list[dict] = []
+    for text_ent, best, second in ambiguous_tasks:
+        try:
+            winner_handle = await llm_fallback_resolver(
+                text_ent, best, second, domain_hint="배관"
+            )
+            score = (
+                _MAPPING_AMBIG_THRESHOLD  # 차이가 모호했으므로 근사값 사용
+            )
+            llm_results.append({
+                "text_handle":  str(text_ent.get("handle", "")),
+                "block_handle": winner_handle,
+                "label":        _clean_text(text_ent.get("text", "")),
+                "score":        score,
+                "method":       "llm_fallback",
+            })
+        except Exception as exc:
+            logging.warning(
+                "[PipingNode] sLLM fallback 실패 (text=%s): %s",
+                text_ent.get("handle"), exc,
+            )
+
+    all_mappings = auto_results + llm_results
+
+    # ── DB 저장: cad_entities.properties 에 매핑 결과 기록 ───────────────────
+    if session_id and all_mappings:
+        _save_mapping_to_db(all_mappings, session_id, db)
+
+    logging.info(
+        "[PipingNode] 4b 완료 — 총 %d쌍 (자동:%d, sLLM:%d)",
+        len(all_mappings), len(auto_results), len(llm_results),
+    )
+    return all_mappings
+
+
+def _clean_text(raw: str) -> str:
+    """MTEXT RTF escape 제거 후 실제 텍스트 반환."""
+    return re.sub(r"\\[A-Za-z0-9]+;", "", raw).strip()
+
+
+def _save_mapping_to_db(
+    mappings: list[dict],
+    session_id: str,
+    db,
+) -> None:
+    """
+    매핑 결과를 cad_entities.properties 에 upsert 합니다.
+
+    - text 엔티티 행: properties["mapped_block"] = block_handle
+    - block 엔티티 행: properties["mapped_label"] = 텍스트 내용 + method
+    session_id + handle 기준으로 이미 있으면 update, 없으면 insert.
+    """
+    from backend.models.schema import CadEntity  # 지연 임포트 (순환 참조 방지)
+
+    try:
+        for pair in mappings:
+            text_h  = pair["text_handle"]
+            block_h = pair["block_handle"]
+            label   = pair["label"]
+            method  = pair["method"]
+
+            for handle, props_patch in [
+                (text_h,  {"mapped_block": block_h, "mapping_method": method}),
+                (block_h, {"mapped_label": label,   "mapping_method": method}),
+            ]:
+                row = (
+                    db.query(CadEntity)
+                    .filter(
+                        CadEntity.session_id == session_id,
+                        CadEntity.handle     == handle,
+                    )
+                    .first()
+                )
+                if row:
+                    existing = row.properties or {}
+                    existing.update(props_patch)
+                    row.properties = existing
+                else:
+                    # 아직 cad_entities 에 없으면 신규 삽입
+                    import uuid as _uuid
+                    db.add(CadEntity(
+                        id=str(_uuid.uuid4()),
+                        session_id=session_id,
+                        handle=handle,
+                        entity_type="MAPPING",
+                        properties=props_patch,
+                    ))
+
+        db.commit()
+        logging.info(
+            "[PipingNode] 매핑 결과 DB 저장 완료 (%d쌍)", len(mappings)
+        )
+    except Exception as exc:
+        db.rollback()
+        logging.warning("[PipingNode] 매핑 DB 저장 실패 (무시): %s", exc)

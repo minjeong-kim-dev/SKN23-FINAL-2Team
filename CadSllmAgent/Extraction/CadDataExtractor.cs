@@ -405,7 +405,7 @@ namespace CadSllmAgent.Extraction
         /// <summary>[MTEXT] 텍스트 내용, 삽입점, 글자 높이, 너비, 회전, 정렬 기준점 추출.</summary>
         private static void FillMText(CadEntity c, MText mt)
         {
-            c.Text       = mt.Contents;
+            c.Text       = mt.Text;
             c.InsertPoint = new CadPoint
             {
                 X = Math.Round(mt.Location.X, 4),
@@ -515,7 +515,7 @@ namespace CadSllmAgent.Extraction
             // 텍스트 내용
             if (ml.ContentType == ContentType.MTextContent && ml.MText != null)
             {
-                c.Text = ml.MText.Contents;
+                c.Text = ml.MText.Text;
                 c.TextHeight = Math.Round(ml.MText.TextHeight, 4);
             }
             // 첫 번째 리더의 화살표 시작점 (주석이 가리키는 위치)
