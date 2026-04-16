@@ -14,9 +14,12 @@ Modification History :
                             subscription_plans 마스터 테이블 추가
                             payments.payment_type — 'plan_upgrade' 값 추가
                             api_usage_logs — (org_id, date_dt) 복합 인덱스 추가
+    - 2026-04-16 (김지우) : review_results 테이블 수정
 """
 
-from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text
+import enum
+import uuid
+from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text, Enum
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 from sqlalchemy.types import UserDefinedType
@@ -273,35 +276,24 @@ class MappingRule(Base):
     is_active = Column(Boolean, default=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
-
-class CadEntity(Base):
-    __tablename__ = "cad_entities"
-    id = Column(String, primary_key=True, index=True)
-    session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
-    handle = Column(String, index=True)
-    entity_type = Column(String)
-    layer_name = Column(String, nullable=True)
-    bbox = Column(BoxType, nullable=True)
-    properties = Column(JSONB, nullable=True)
-    embedding = Column(Vector(1024), nullable=True)
-    created_at = Column(DateTime(timezone=True), server_default=func.now())
-    __table_args__ = (
-        Index("idx_cad_entities_bbox", bbox, postgresql_using="gist"),
-        Index("idx_cad_entities_session_handle", session_id, handle),
-    )
-
+class FixStatus(str, enum.Enum):
+    PENDING = "PENDING"       # AI 검토 완료, 사용자 대기 중
+    CONFIRMED = "CONFIRMED"   # 사용자가 승인함 (C# 실행 대기)
+    APPLIED = "APPLIED"       # C#에서 실제 도면 수정 완료
+    REJECTED = "REJECTED"     # 사용자가 거절함
 
 class ReviewResult(Base):
     __tablename__ = "review_results"
-    id = Column(String, primary_key=True, index=True)
-    session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
-    target_handle = Column(String)
-    violation_type = Column(String)
+    id = Column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
+    session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False)
+    target_handle = Column(String, index=True, nullable=False) 
+    equipment_id = Column(String, nullable=True)               
+    violation_type = Column(String, nullable=False)
     violation_level = Column(String, default="WARNING", index=True)
-    reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True)
+    action = Column(String, nullable=True, default="")         
     description = Column(Text, nullable=True)
-    action = Column(String, nullable=True, default="")          # PendingFix.action
-    proposed_fix = Column(Text, nullable=True)                  # JSON 직렬화 문자열 (구 auto_fix_json)
-    status = Column(String, default="PENDING", index=True)      # PENDING / CONFIRMED / APPLIED / REJECTED
+    reference_chunk_id = Column(String, nullable=True, index=True)
+    proposed_fix = Column(Text, nullable=True)  
+    status = Column(Enum(FixStatus), default=FixStatus.PENDING, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
