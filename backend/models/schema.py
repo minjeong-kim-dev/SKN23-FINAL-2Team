@@ -8,9 +8,15 @@ Modification History :
     - 2026-04-14 (김지우) : DB 스키마 업데이트
     - 2026-04-15 (양창일) : chat_sessions 기억 저장 구조를 TEXT 기반으로 리팩토링
     - 2026-04-15 (송주엽) : chat_messages/review_results JSONB → TEXT, review_results action 컬럼 추가
+    - 2026-04-16 (송주엽) : Seat Add-on 과금 모델 반영
+                            payments — payment_type / added_seats / proration_days 추가
+                            organizations — daily_token_limit 추가
+                            subscription_plans 마스터 테이블 추가
+                            payments.payment_type — 'plan_upgrade' 값 추가
+                            api_usage_logs — (org_id, date_dt) 복합 인덱스 추가
 """
 
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
 from sqlalchemy.types import UserDefinedType
@@ -23,6 +29,25 @@ from backend.core.database import Base
 class BoxType(UserDefinedType):
     def get_col_spec(self, **kw):
         return "BOX"
+
+
+class SubscriptionPlan(Base):
+    """
+    요금제 마스터 테이블.
+    plan 코드별 가격·시트·주기 정보를 저장합니다.
+    업그레이드 차액(Proration) 계산 시 이 테이블을 조회합니다.
+    """
+    __tablename__ = "subscription_plans"
+    plan_code               = Column(String(20), primary_key=True)   # 'basic', 'pro_yearly' 등
+    plan_name               = Column(String(50), nullable=False)      # UI 표시명 (예: "프로 연간 구독")
+    billing_cycle           = Column(String(20), nullable=False, default="yearly")  # 'monthly' | 'yearly'
+    base_price              = Column(Numeric(12, 2), nullable=False)  # 기본 구독 요금
+    base_seats              = Column(Integer, nullable=False)         # 기본 제공 시트 수
+    addon_price_per_seat    = Column(Numeric(12, 2), nullable=False)  # 추가 시트 1개당 단가
+    daily_request_limit     = Column(Integer, nullable=False, default=10000)  # 플랜 기본 일일 API 한도
+    daily_token_limit       = Column(Integer, nullable=True)          # 플랜 기본 일일 토큰 한도 (NULL=무제한)
+    per_seat_request_bonus  = Column(Integer, nullable=False, default=500)   # 시트 1개 추가 시 일일 요청 추가분
+    is_active               = Column(Boolean, nullable=False, default=True)   # 현재 판매 중 여부
 
 
 class SystemAdmin(Base):
@@ -43,6 +68,7 @@ class Organization(Base):
     plan = Column(String, default="basic")
     max_seats = Column(Integer)
     daily_request_limit = Column(Integer, default=10000)
+    daily_token_limit = Column(Integer, nullable=True)          # 일일 토큰 소모 상한 (AI 비용 안전장치)
     business_reg_number = Column(String)
     business_reg_s3_url = Column(String)
     verification_status = Column(String, default="pending")
@@ -81,7 +107,10 @@ class Payment(Base):
     id = Column(String, primary_key=True, index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
     plan_name = Column(String)
-    seats = Column(Integer, nullable=True)
+    payment_type = Column(String(20), nullable=False, default="subscription")  # 'subscription' | 'seat_addon' | 'plan_upgrade'
+    seats = Column(Integer, nullable=True)          # 해당 결제 시점 기준 기업 총 시트 수
+    added_seats = Column(Integer, nullable=True)    # 이번 결제로 순수하게 추가 구매한 시트 수 (seat_addon 전용)
+    proration_days = Column(Integer, nullable=True) # 일할 계산 적용 일수 (seat_addon 전용)
     amount = Column(Integer)
     payment_method = Column(String, nullable=True)
     pg_provider = Column(String, nullable=True)
@@ -104,6 +133,12 @@ class ApiUsageLog(Base):
     total_tokens_used = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    __table_args__ = (
+        # 실시간 조직 단위 사용량 조회용 (SELECT SUM WHERE org_id=X AND date_dt=TODAY)
+        Index("idx_api_usage_logs_org_date", "org_id", "date_dt"),
+        # 라이선스 단위 일별 단건 보장 (UPSERT 기준키)
+        Index("idx_api_usage_logs_license_date", "license_id", "date_dt", unique=True),
+    )
 
 
 class ChatSession(Base):
