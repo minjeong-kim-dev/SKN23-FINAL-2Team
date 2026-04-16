@@ -6,6 +6,7 @@ Description : LangGraph 표준 Tool Calling 기반 공통 Graph 템플릿
 
 Modification History :
     - 2026-04-15 (양창일) : ToolNode + bind_tools 기반 공통 Graph 뼈대 작성
+    - 2026-04-16 (양창일) : [AI-04] 공통 오류 처리 및 재시도 로직 추가
 """
 
 from __future__ import annotations
@@ -13,13 +14,13 @@ from __future__ import annotations
 import json
 from typing import Annotated, TypedDict
 
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AnyMessage, HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from backend.core.config import settings
 
@@ -87,6 +88,9 @@ class AgentState(TypedDict):
     review_result: dict
     current_step: str
 
+    # [AI-04 안전장치 추가] finalize self-refine 루프 횟수 제한
+    retry_count: int
+
 
 # =========================================================
 # 4. 프롬프트 유틸
@@ -128,25 +132,44 @@ def build_context_prompt(state: AgentState) -> str:
 """
 
 
+def build_default_review_result() -> dict:
+    return ReviewResult(
+        is_violation=False,
+        violations=[],
+        suggestions=["검토 실패: 기본 결과를 반환했습니다. 입력 데이터와 모델 상태를 확인해 주세요."],
+        referenced_laws=[],
+    ).model_dump()
+
+
 # =========================================================
 # 5. LLM 준비
 # =========================================================
 # 1차 LLM: tool 호출 여부를 판단하는 agent 모델
-tool_enabled_llm = ChatOpenAI(
-    model="qwen3.5-27b-qlora",
-    temperature=0,
-    base_url=settings.VLLM_SERVER_URL,
-    api_key=settings.VLLM_API_KEY,
-).bind_tools(TOOLS)
+# [AI-04 안전장치 추가] 노드 레벨 재시도
+tool_enabled_llm = (
+    ChatOpenAI(
+        model="qwen3.5-27b-qlora",
+        temperature=0,
+        base_url=settings.VLLM_SERVER_URL,
+        api_key=settings.VLLM_API_KEY,
+    )
+    .bind_tools(TOOLS)
+    .with_retry(stop_after_attempt=3)
+)
 
 
 # 2차 LLM: 최종 결과를 ReviewResult 구조로 반환하는 모델
-structured_llm = ChatOpenAI(
-    model="qwen3.5-27b-qlora",
-    temperature=0,
-    base_url=settings.VLLM_SERVER_URL,
-    api_key=settings.VLLM_API_KEY,
-).with_structured_output(ReviewResult)
+# [AI-04 안전장치 추가] 노드 레벨 재시도
+structured_llm = (
+    ChatOpenAI(
+        model="qwen3.5-27b-qlora",
+        temperature=0,
+        base_url=settings.VLLM_SERVER_URL,
+        api_key=settings.VLLM_API_KEY,
+    )
+    .with_structured_output(ReviewResult)
+    .with_retry(stop_after_attempt=3)
+)
 
 
 # =========================================================
@@ -157,7 +180,7 @@ async def agent_node(state: AgentState) -> AgentState:
     역할:
     - 현재 문맥을 보고 tool 호출이 필요한지 결정
     - 필요하면 tool_calls 를 포함한 AIMessage 반환
-    - 필요 없으면 바로 일반 응답을 반환
+    - 필요 없으면 바로 다음 finalize 단계로 이동
     """
     context_prompt = build_context_prompt(state)
 
@@ -193,23 +216,54 @@ async def finalize_node(state: AgentState) -> AgentState:
     """
     context_prompt = build_context_prompt(state)
 
-    result: ReviewResult = await structured_llm.ainvoke(
-        [
-            SystemMessage(
-                content=(
-                    SYSTEM_PROMPT
-                    + "\n이제 tool 호출은 끝났다. 최종 검토 결과만 ReviewResult 형식으로 반환하라."
-                )
-            ),
-            HumanMessage(content=context_prompt),
-            *state["messages"],
-        ]
-    )
+    try:
+        result: ReviewResult = await structured_llm.ainvoke(
+            [
+                SystemMessage(
+                    content=(
+                        SYSTEM_PROMPT
+                        + "\n이제 tool 호출은 끝났다. 최종 검토 결과만 ReviewResult 형식으로 반환하라."
+                    )
+                ),
+                HumanMessage(content=context_prompt),
+                *state["messages"],
+            ]
+        )
 
-    return {
-        "review_result": result.model_dump(),
-        "current_step": "review_completed",
-    }
+        return {
+            "review_result": result.model_dump(),
+            "current_step": "review_completed",
+        }
+
+    # [AI-04 안전장치 추가] Graph 레벨 self-refine 재시도
+    except ValidationError as exc:
+        next_retry_count = state.get("retry_count", 0) + 1
+
+        if next_retry_count >= 3:
+            return {
+                "review_result": {
+                    **build_default_review_result(),
+                    "suggestions": [
+                        "검토 실패: 출력 형식 복구에 3회 실패했습니다. 기본 결과를 반환합니다."
+                    ],
+                },
+                "current_step": "error",
+                "retry_count": next_retry_count,
+            }
+
+        return {
+            "messages": [
+                HumanMessage(
+                    content=(
+                        "출력 형식이 ReviewResult 스키마와 맞지 않습니다: "
+                        f"{str(exc)}\n"
+                        "반드시 ReviewResult 스키마에 맞는 결과만 다시 생성하세요."
+                    )
+                )
+            ],
+            "current_step": "finalize_retry",
+            "retry_count": next_retry_count,
+        }
 
 
 # =========================================================
@@ -219,7 +273,17 @@ tool_node = ToolNode(TOOLS)
 
 
 # =========================================================
-# 9. Graph 구성
+# 9. Graph 라우팅
+# =========================================================
+def route_after_finalize(state: AgentState) -> str:
+    # [AI-04 안전장치 추가] 포맷 오류 시 finalize self-loop
+    if state.get("current_step") == "finalize_retry":
+        return "retry_finalize"
+    return "__end__"
+
+
+# =========================================================
+# 10. Graph 구성
 # =========================================================
 graph_builder = StateGraph(AgentState)
 
@@ -229,7 +293,6 @@ graph_builder.add_node("finalize", finalize_node)
 
 graph_builder.add_edge(START, "agent")
 
-# 핵심:
 # - agent 가 tool_calls 를 만들면 tools 로 감
 # - 아니면 finalize 로 감
 graph_builder.add_conditional_edges(
@@ -245,14 +308,21 @@ graph_builder.add_conditional_edges(
 # 추가 tool 이 필요한지 / 이제 끝낼지 다시 판단
 graph_builder.add_edge("tools", "agent")
 
-# 최종 결과 생성 후 종료
-graph_builder.add_edge("finalize", END)
+# [AI-04 안전장치 추가] finalize 결과에 따라 self-refine loop 또는 종료
+graph_builder.add_conditional_edges(
+    "finalize",
+    route_after_finalize,
+    {
+        "retry_finalize": "finalize",
+        "__end__": END,
+    },
+)
 
 tool_calling_review_graph = graph_builder.compile()
 
 
 # =========================================================
-# 10. 사용 예시
+# 11. 사용 예시
 # =========================================================
 if __name__ == "__main__":
     import asyncio
@@ -272,6 +342,7 @@ if __name__ == "__main__":
             "retrieved_laws": [],
             "review_result": {},
             "current_step": "request_received",
+            "retry_count": 0,
         }
 
         result = await tool_calling_review_graph.ainvoke(initial_state)
