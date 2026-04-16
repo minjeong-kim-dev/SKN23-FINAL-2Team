@@ -65,8 +65,8 @@
 | `password_hash` | `TEXT` | - | N | - | 관리자 비밀번호 해시 |
 | `plan` | `VARCHAR(20)` | - | N | `'basic'` | 구독 플랜 등급 (basic, pro, enterprise). **기능적 접근 권한**을 의미하며 결제 금액과 1:1로 고정되지 않음 |
 | `max_seats` | `INT` | - | Y | - | 허용 최대 단말기 수. 정기 구독 기본 제공분 + seat_addon 누적분의 합. Add-on 결제 성공 시 백엔드가 즉시 UPDATE |
-| `daily_request_limit`| `INT` | - | Y | `10000` | 일일 최대 API 호출 횟수. 동적 공식: `기본제공량 + (max_seats × 시트당추가량)` |
-| `daily_token_limit` | `INT` | - | Y | `NULL` | 일일 토큰 소모 상한 (AI 비용 안전장치). NULL = 무제한 |
+| `daily_token_limit` | `INT` | - | Y | `NULL` | 자정에 리셋되는 기준 원본 토큰 한도. `(기본토큰 + 추가시트보너스토큰)` |
+| `remaining_daily_tokens` | `INT` | - | Y | `NULL` | 실시간 사용 시 차감되는 지갑. 0 이하 시 API 차단되며, 자정에 `daily_token_limit`로 엎어침 |
 | `business_reg_number`| `VARCHAR(50)` | - | Y | - | 사업자등록번호 |
 | `business_reg_s3_url`| `TEXT` | - | Y | - | 사업자등록증 사본 URL |
 | `verification_status`| `VARCHAR(20)` | - | N | `'pending'` | 인증 상태 |
@@ -90,9 +90,8 @@
 | `base_price` | `DECIMAL(12,2)` | - | N | - | 기본 구독 요금 (원화) |
 | `base_seats` | `INT` | - | N | - | 기본 제공 PC(시트) 수 |
 | `addon_price_per_seat` | `DECIMAL(12,2)` | - | N | - | 추가 시트 1개당 연 단가 (일할 계산 기준) |
-| `daily_request_limit` | `INT` | - | N | `10000` | 플랜 기본 일일 API 호출 한도 |
 | `daily_token_limit` | `INT` | - | Y | `NULL` | 플랜 기본 일일 토큰 한도 (NULL = 무제한) |
-| `per_seat_request_bonus` | `INT` | - | N | `500` | 시트 1개 추가/업그레이드 시 일일 요청 한도 증가분 |
+| `per_seat_token_bonus` | `INT` | - | Y | `0` | 시트 1개 추가/업그레이드 시 일일 토큰 한도 증가분 |
 | `is_active` | `BOOLEAN` | - | N | `true` | 현재 판매 중인 요금제 여부 |
 
 > **활용:** Basic → Pro 업그레이드 시 백엔드가 두 플랜의 `base_price`를 조회해 `(Pro요금 − Basic요금) × (남은일수/구독일수)` 공식으로 차액을 자동 계산합니다.
@@ -199,27 +198,37 @@ INSERT INTO payments VALUES (
 );
 -- 동시에:
 UPDATE organizations
-SET   plan                = 'pro_yearly',
-      max_seats           = 10,
-      daily_request_limit = 10000 + (10 * 500),   -- subscription_plans 값 기반
-      daily_token_limit   = NULL
+SET   plan                   = 'pro_yearly',
+      max_seats              = 10,
+      daily_token_limit      = plan.daily_token_limit + (10 * plan.per_seat_token_bonus),
+      remaining_daily_tokens = plan.daily_token_limit + (10 * plan.per_seat_token_bonus)
 WHERE id = :org_id;
 ```
 
 #### 3.7. `api_usage_logs` (API 사용 로그)
 
-> **설계 원칙:** 한도(`organizations.daily_*_limit`)와 사용량(`api_usage_logs`)을 분리합니다.
-> - **한도**: `organizations` 테이블에 상주 — 빠른 읽기
-> - **사용량**: `api_usage_logs`에 집계 — UPSERT 기반 정확한 누적
-> - **실시간 체크**: 각 API 요청마다 아래 쿼리로 한도 초과 여부 판단
+### 4.4 실시간 사용량 직접 차감 및 자정 리셋 로직
+
+매 API 요청 진입 시 복잡한 `SELECT SUM` 없이 아래 쿼리로 직관적으로 처리합니다.
 
 ```sql
--- 오늘 조직 단위 사용량 집계 (org_id + date_dt 인덱스로 O(1))
-SELECT COALESCE(SUM(total_requests), 0)    AS used_requests,
-       COALESCE(SUM(total_tokens_used), 0) AS used_tokens
-FROM   api_usage_logs
-WHERE  org_id  = :org_id
-  AND  date_dt = CURRENT_DATE;
+-- 1. 무제한(NULL)이 아닌 경우에만 즉각적인 차감 UPDATE 시도
+UPDATE organizations 
+SET remaining_daily_tokens = remaining_daily_tokens - :tokens_used
+WHERE id = :org_id 
+  AND remaining_daily_tokens >= :tokens_used
+RETURNING remaining_daily_tokens;
+```
+
+> **설명:** 
+> - 만약 반환값이 없다면(0건 업데이트) 한도 부족을 의미하므로 즉시 **HTTP 429** 반환.
+> - 차감에 성공하면 요청 처리 후 `api_usage_logs` 에는 단순 백업/집계용으로 기록만 수행.
+
+**자정 12시 스케줄러 (매일 정각)**
+```sql
+-- 매일 자정, 차감용 토큰 지갑을 기준 한도량으로 리셋(엎어치기)
+UPDATE organizations 
+SET remaining_daily_tokens = daily_token_limit;
 ```
 
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
@@ -472,34 +481,19 @@ if active_device_count >= organization.max_seats:
 시트 추가·플랜 업그레이드 성공 시 `subscription_plans`를 조회하여 한도를 재산정하고 `organizations`에 UPDATE합니다.
 
 ```python
-# subscription_plans 에서 플랜 정보 조회 (하드코딩 없음)
+# subscription_plans 에서 플랜 정보 조회
 plan = SELECT * FROM subscription_plans WHERE plan_code = :plan_code
 
-new_daily_request_limit = plan.daily_request_limit + (new_max_seats * plan.per_seat_request_bonus)
+new_daily_token_limit = plan.daily_token_limit + (new_max_seats * plan.per_seat_token_bonus)
 
 UPDATE organizations
-SET   max_seats           = :new_max_seats,
-      daily_request_limit = :new_daily_request_limit,
-      daily_token_limit   = plan.daily_token_limit   -- 플랜 기본값 반영 (NULL = 무제한)
+SET   max_seats              = :new_max_seats,
+      daily_token_limit      = :new_daily_token_limit,
+      remaining_daily_tokens = :new_daily_token_limit
 WHERE id = :org_id;
 ```
 
-### 4.4 실시간 사용량 체크 로직
-
-매 API 요청 진입 시 아래 순서로 처리합니다.
-
-```
-① api_usage_logs 에서 오늘 org 누적 집계 조회
-   SELECT SUM(total_requests), SUM(total_tokens_used)
-   WHERE org_id = :org_id AND date_dt = CURRENT_DATE
-
-② organizations.daily_request_limit 와 비교
-   if used_requests >= daily_request_limit → HTTP 429 (요청 한도 초과)
-
-③ organizations.daily_token_limit 가 NULL 이 아니면 토큰도 비교
-   if used_tokens >= daily_token_limit → HTTP 429 (토큰 한도 초과)
-
-④ 요청 처리 후 api_usage_logs UPSERT
+③ 요청 처리 후 `api_usage_logs`는 사용량 통계 조회 목적으로만 UPSERT
    INSERT INTO api_usage_logs (org_id, license_id, date_dt, total_requests, total_tokens_used)
    VALUES (:org_id, :license_id, CURRENT_DATE, 1, :tokens)
    ON CONFLICT (license_id, date_dt)
@@ -508,9 +502,8 @@ WHERE id = :org_id;
                  updated_at        = NOW();
 ```
 
-> **왜 `organizations`에 usage 컬럼을 추가하지 않는가:**  
-> 동시 접속 시 동일 로우에 UPDATE 충돌이 발생하고, 자정 리셋 스케줄러가 필요해집니다.  
-> `api_usage_logs` UPSERT + `(org_id, date_dt)` 인덱스로 충분히 빠릅니다.
+> **왜 `organizations`에 실시간으로 차감하는가:**  
+> 직관적이고 빠른 쿼리로 레이스 컨디션을 방지하며, O(1) 성능을 일관되게 보장합니다. 매일 자정 리셋 스케줄러가 도입됨에 따라 설계 복잡도를 대폭 낮췄습니다.
 
 ### 4.5 마이그레이션 파일 목록
 
