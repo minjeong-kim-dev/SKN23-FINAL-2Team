@@ -33,8 +33,9 @@ def _get_agent(domain: str):
         from backend.services.agents.architecture.architecture_agent import ArchitectureAgent
         return ArchitectureAgent()
     elif domain == "pipe":
-        from backend.services.agents.piping.piping_agent import PipingAgent
-        return PipingAgent()
+        # pipe 도메인은 agent_service.py에서 piping_review_graph로 직접 라우팅됨
+        # review_graph → review_agent_node 경로로는 호출되지 않음
+        return None
     elif domain == "elec":
         from backend.services.agents.electric.electric_agent import ElectricAgent
         return ElectricAgent()
