@@ -42,7 +42,7 @@ app.add_middleware(
 
 # 1. REST API 라우터 등록
 app.include_router(document_api.router, prefix="/api/v1/documents", tags=["documents"])
-# app.include_router(agent_api.router, prefix="/api/v1", tags=["agents"])
+app.include_router(agent_api.router, prefix="/api/v1", tags=["agents"])
 app.include_router(session_api.router, prefix="/api/v1", tags=["sessions"])
 app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
 app.include_router(cad_interop.router, prefix="/api/v1/cad", tags=["cad"])

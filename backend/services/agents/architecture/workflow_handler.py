@@ -96,7 +96,7 @@ class ArchWorkflowHandler:
                 #    category="dictionary" 청크를 직접 조회하여 spec_context 앞에 합칩니다.
                 #    임베딩 검색 없이 전체 사전을 항상 주입하므로 누락이 없습니다.
                 try:
-                    dict_chunks = vector_service.get_dictionary_chunks(self.db, domain="arch")
+                    dict_chunks = vector_service.get_dictionary_chunks(self.db, domain="건축")
                     if dict_chunks:
                         dict_context = "\n\n".join(c.content for c in dict_chunks)
                         spec_context = (
