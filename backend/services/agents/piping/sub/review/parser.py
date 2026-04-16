@@ -11,11 +11,24 @@ Modification History :
                             "entities"·"elements" 키 모두 허용,
                             diameter·position 다중 소스 파생,
                             equipment_id = TAG_NAME 우선 → handle 폴백
+    - 2026-04-16 (송주엽) : 공통 다중객체 매핑 모듈(common.multi_object_mapper) 연동.
+                            map_texts_to_blocks() / async_map_texts_to_blocks() 메서드 추가.
+                            배관 도메인 LayerBonusConfig(L4/TEX) 적용.
 """
 
 import json
 import re
 from typing import Any
+
+from backend.services.agents.common.multi_object_mapper import (
+    LayerBonusConfig,
+    MappingResult,
+    auto_map_entities,
+    find_best_match,
+)
+
+# 배관 도메인 레이어 보너스 설정 (공통 모듈을 도메인 파라미터로 특화)
+_PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
 
 
 class ParserAgent:
@@ -156,6 +169,65 @@ class ParserAgent:
             })
 
         return {"elements": parsed}
+
+    # ── 다중 객체 매핑 (공통 모듈 활용) ─────────────────────────────────────
+
+    def map_texts_to_blocks(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> list[MappingResult]:
+        """
+        (동기) 텍스트 엔티티 목록과 블록 엔티티 목록을 1:1 매핑합니다.
+
+        모호한 경우(점수 차 ≤ ambiguity_threshold)는 result.is_ambiguous=True 로
+        표시됩니다. 즉시 LLM fallback 이 필요하면 async_map_texts_to_blocks 를
+        사용하세요.
+
+        Returns:
+            list[MappingResult]  — 텍스트 엔티티별 매핑 결과
+        """
+        results: list[MappingResult] = []
+        for text_ent in text_entities:
+            result = find_best_match(
+                text_ent,
+                block_entities,
+                ambiguity_threshold=ambiguity_threshold,
+                score_kwargs={"layer_bonus_config": _PIPING_LAYER_BONUS},
+            )
+            results.append(result)
+        return results
+
+    async def async_map_texts_to_blocks(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> list[dict]:
+        """
+        (비동기) 텍스트-블록 자동 매핑 + 모호 케이스 LLM fallback.
+
+        Returns:
+            [
+                {
+                    "text_handle":  str,
+                    "block_handle": str,
+                    "score":        float,
+                    "method":       "auto" | "llm_fallback",
+                },
+                ...
+            ]
+        """
+        return await auto_map_entities(
+            text_entities,
+            block_entities,
+            ambiguity_threshold=ambiguity_threshold,
+            domain_hint="배관",
+            score_kwargs={"layer_bonus_config": _PIPING_LAYER_BONUS},
+        )
 
     # ── 정적 헬퍼 ────────────────────────────────────────────────────────────
 
