@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Windows;
 using Microsoft.Web.WebView2.Wpf;
@@ -10,23 +10,37 @@ namespace CadSllmAgent.UI
     public class SpecReactWindow : Window
     {
         private WebView2 _webView;
+        private string _viewType;
 
-        public SpecReactWindow()
+        public SpecReactWindow(string viewType = "spec")
         {
-            this.Title = "시방서 관리 (Specification Management)";
-            this.Width = 850;
-            this.Height = 650;
+            _viewType = viewType;
+            this.Title = viewType == "api" ? "API Key 관리 (API Key Management)" : "시방서 관리 (Specification Management)";
+            
+            // ★ viewType에 따라 창 크기 최적화
+            if (viewType == "api")
+            {
+                this.Width = 550;
+                this.Height = 600;
+            }
+            else
+            {
+                this.Width = 800;
+                this.Height = 600;
+            }
+
             this.ResizeMode = ResizeMode.NoResize;
-            this.WindowStartupLocation = WindowStartupLocation.CenterScreen;
             this.Background = new System.Windows.Media.SolidColorBrush(
                 System.Windows.Media.Color.FromRgb(30, 30, 36));
+
+            // ★ [디자인 개선] 상단 흰색 타이틀 바 및 테두리 제거
+            this.WindowStyle = WindowStyle.None;
+            this.AllowsTransparency = true;
+            this.BorderThickness = new Thickness(0);
 
             _webView = new WebView2();
             this.Content = _webView;
 
-            // ★ [핵심 해결책] 
-            // 생성자에서 InitializeAsync()를 부르면 오토캐드와 충돌(까만 화면)합니다.
-            // 반드시 창이 화면에 'Loaded(로드됨)' 된 이후에 웹뷰를 켜야 합니다!
             this.Loaded += SpecReactWindow_Loaded;
         }
 
@@ -35,17 +49,28 @@ namespace CadSllmAgent.UI
         {
             try
             {
+                // ★ [정밀 위치 보정] 
+                // WindowStartupLocation.CenterScreen 대신 수동으로 현재 모니터 중앙 계산
+                double screenWidth = SystemParameters.PrimaryScreenWidth;
+                double screenHeight = SystemParameters.PrimaryScreenHeight;
+                
+                // 사용자가 중앙보다 약간 왼쪽을 선호하므로 정중앙에서 -50px 보정
+                this.Left = ((screenWidth - this.Width) / 2) - 50;
+                this.Top = (screenHeight - this.Height) / 2;
+
                 string folder = Path.Combine(Path.GetTempPath(), "CadSllm_SpecModal");
                 var env = await CoreWebView2Environment.CreateAsync(null, folder, null);
                 await _webView.EnsureCoreWebView2Async(env);
 
-                // ★ Source 속성 대신 확실한 Navigate 메서드 사용
-                _webView.CoreWebView2.Navigate("http://localhost:/?view=spec");
+                // ★ 전달받은 viewType에 따라 URL 동적 결정
+                _webView.CoreWebView2.Navigate($"http://localhost:5173/?view={_viewType}");
 
-                // 리액트에서 "CLOSE_MODAL" 신호를 보내면 C# 창 닫기
+                // 리액트에서 전송되는 신호 처리
                 _webView.CoreWebView2.WebMessageReceived += (s, args) =>
                 {
-                    if (args.TryGetWebMessageAsString() == "CLOSE_MODAL")
+                    string message = args.TryGetWebMessageAsString();
+                    
+                    if (message == "CLOSE_MODAL")
                     {
                         this.Close();
                     }

@@ -52,12 +52,19 @@ namespace CadSllmAgent.commands
         public void ToggleAgent() => AgentPalette.Toggle();
 
 
-        // ── 시방서 관리 (모달 창) ────────────────────────────────────
-
+        // ── 시방서 및 API Key 관리 (모달 창) ──────────────────────────
+        
         [CommandMethod("AGENT_SPEC_MANAGE")]
         public void ManageSpec()
         {
-            SpecReactWindow modalWindow = new SpecReactWindow();
+            SpecReactWindow modalWindow = new SpecReactWindow("spec");
+            AcApp.ShowModalWindow(modalWindow);
+        }
+
+        [CommandMethod("AGENT_KEY_MANAGE")]
+        public void ManageApiKey()
+        {
+            SpecReactWindow modalWindow = new SpecReactWindow("api");
             AcApp.ShowModalWindow(modalWindow);
         }
 

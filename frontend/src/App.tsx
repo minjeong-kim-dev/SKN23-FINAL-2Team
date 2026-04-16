@@ -18,6 +18,7 @@ import {
   type SessionSummary,
 } from "./api/chatApi";
 import SpecManagerModal from "./components/spec/SpecManagerModal";
+import ApiKeyManagerModal from "./components/setting/ApiKeyManagerModal";
 
 // ── AutoCAD 다크 테마 색상 ────────────────────────────────────────
 const C = {
@@ -50,18 +51,34 @@ const fmtDate = (iso: string) => {
 // ══════════════════════════════════════════════════════════════════
 export default function App() {
   const isSpecView = window.location.search.includes("view=spec");
+  const isApiView = window.location.search.includes("view=api");
+
   if (isSpecView) {
     return (
-      <div className="w-full h-screen overflow-hidden m-0 p-0 flex" style={{ background: C.bg }}>
+      <div className="w-full h-screen overflow-hidden m-0 p-0 flex flex-col" style={{ background: C.bg }}>
         <SpecManagerModal
           isOpen={true}
           onClose={() => {
-            console.log("모달 닫기");
+            window.history.back();
           }}
         />
       </div>
     );
   }
+
+  if (isApiView) {
+    return (
+      <div className="w-full h-screen overflow-hidden m-0 p-0 flex flex-col" style={{ background: C.bg }}>
+        <ApiKeyManagerModal
+          isOpen={true}
+          onClose={() => {
+            window.history.back();
+          }}
+        />
+      </div>
+    );
+  }
+
   return <ChatApp />;
 }
 
@@ -249,7 +266,7 @@ function ChatApp() {
             <p className="text-[12px] mt-1" style={{ color: C.textMuted }}>리본 메뉴에서 에이전트를 선택하세요</p>
             <div className="mt-6 space-y-1">
               <p className="text-[9px] font-mono tracking-widest mb-2" style={{ color: C.textMuted }}>DEV TEST</p>
-              {["전기", "배관", "건축", "소방", "자유질의"].map((id) => (
+              {["전기", "배관", "건축", "소방"].map((id) => (
                 <button
                   key={id}
                   onClick={() => openAgent(id, "test.dwg")}
