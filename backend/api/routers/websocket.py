@@ -1,43 +1,103 @@
 """
 File    : backend/api/routers/websocket.py
 Author  : 김지우
-Description : C#(cad) ↔ Backend ↔ React(ui) 실시간 메시지 릴레이
+Description : CAD ↔ Backend(Agent) ↔ UI 실시간 연동 및 도메인 에이전트 실행
+
+Modification History :
+    - 2026-04-17 (김지우) : 도메인별(electric/sub/...) DrawingAgent 경로 수정
+    - 2026-04-17 (김지우) : AgentService 스트리밍 연동 및 Redis 기반 도면 데이터 로드 아키텍처 반영
 """
+
 import json
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from backend.core.socket_manager import manager
+from backend.services.agent_service import AgentService
+from backend.services.cad_service import cad_service
+
+# 도메인별 명령어 변환기 임포트
+from backend.services.agents.electric.sub.drawing import DrawingAgent as ElectricDrawingAgent
 
 router = APIRouter()
+agent_service = AgentService()
 
 @router.websocket("/ws/{client_type}")
 async def websocket_endpoint(websocket: WebSocket, client_type: str):
-    # client_type: "cad" (AutoCAD) 또는 "ui" (React)
     await manager.connect(websocket, client_type)
     
     try:
         while True:
-            # receive_text 대신 receive_json을 쓰면 파싱이 더 편합니다
             data = await websocket.receive_json()
             action = data.get("action", "")
+            domain = data.get("domain", "elec")
+            session_id = data.get("session_id") # React가 보내준 세션 ID
 
-            # 1. UI(React) → CAD(C#) 릴레이
-            # 사용자가 버튼을 눌러 제어 명령을 내리는 경우
-            if client_type == "ui" and action in (
-                "EXTRACT_DATA", "APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"
-            ):
+            # 1. 도면 분석 요청 처리 (사용자가 UI에서 버튼 클릭 시)
+            if action == "REQUEST_REVIEW":
+                if not session_id:
+                    await manager.send_to_group({"action": "ERROR", "message": "session_id가 없습니다."}, "ui")
+                    continue
+
+                await manager.send_to_group({"action": "REVIEW_PROGRESS", "status": "START", "domain": domain}, "ui")
+                
+                # A. Redis에서 도면 데이터 꺼내오기 (UI에서 무거운 데이터 핑퐁 금지)
+                cache_key = f"drawing:{session_id}"
+                cad_data_json = await cad_service.redis.get(cache_key)
+                
+                if not cad_data_json:
+                    await manager.send_to_group({"action": "ERROR", "message": "캐시된 도면 데이터가 없거나 만료되었습니다."}, "ui")
+                    continue
+                    
+                drawing_data = json.loads(cad_data_json)
+
+                # B. AgentService 실행을 위한 Payload 구성
+                initial_state = {
+                    "messages": [],
+                    "retry_count": 0,
+                    "session_meta": {"session_id": session_id}
+                }
+                payload = {
+                    "drawing_data": drawing_data,
+                    "user_request": data.get("user_request", "법규 검토를 수행해줘")
+                }
+
+                # C. AgentService를 통한 스트리밍 실행 (중앙 통제)
+                async for event in agent_service.run_stream(domain, initial_state, payload):
+                    if event["status"] == "progress":
+                        await manager.send_to_group({
+                            "action": "REVIEW_PROGRESS",
+                            "node": event["node"],
+                            "step": event["step"]
+                        }, "ui")
+                    
+                    elif event["status"] == "complete":
+                        final_state = event["final_state"]
+                        review_result = final_state.get("review_result", {})
+                        pending_fixes = final_state.get("pending_fixes", [])
+
+                        # D. 도메인별 Translator 처리 (C# 명령어로 변환)
+                        cad_commands = "{}"
+                        if domain == "elec":
+                            translator = ElectricDrawingAgent()
+                            cad_commands = translator.generate_command(pending_fixes)
+
+                        # E. 검토 완료: UI에는 리포트를, CAD에는 수정 명령을 전송
+                        await manager.send_to_group({
+                            "action": "REVIEW_COMPLETED",
+                            "result": review_result,
+                            "fixes": pending_fixes
+                        }, "ui")
+
+                        await manager.send_to_group({
+                            "action": "APPLY_FIX_COMMANDS",
+                            "commands": json.loads(cad_commands)
+                        }, "cad")
+
+            # 2. 기존 릴레이 로직 (UI ↔ CAD)
+            elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
                 await manager.send_to_group(data, "cad")
 
-            # 2. CAD(C#) → UI(React) 릴레이
-            # 캐드 상태 변화나 추출 완료 알림을 화면에 띄우는 경우
-            elif client_type == "cad" and action in (
-                "CAD_DATA_EXTRACTED", "SET_THEME", "OPEN_AGENT", "HEARTBEAT"
-            ):
+            elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT"):
                 await manager.send_to_group(data, "ui")
-            
-            # 3. (추가) Backend에서 생성된 분석 결과 전달 테스트용
-            # 만약 소켓으로 직접 결과를 쏴야 할 경우
-            elif action == "PING":
-                await websocket.send_json({"action": "PONG"})
 
     except WebSocketDisconnect:
         manager.disconnect(websocket, client_type)

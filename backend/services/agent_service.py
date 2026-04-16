@@ -10,17 +10,16 @@ Modification History :
     - 2026-04-08 (양창일) : 도메인별 agent 인스턴스 연결 구조로 변경
     - 2026-04-14 (양창일) : LangGraph review graph 호출 구조로 변경
     - 2026-04-14 (양창일) : db 인자와 state 기반 실행을 함께 유지하도록 충돌 해결
+    - 2026-04-17 (김지우) : WebSocket 실시간 중계를 위한 run_stream 메서드 및 전기 도메인 추가
 """
-
 from __future__ import annotations
-
 from typing import Any
 
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
 from backend.services.graph.piping_review_graph import piping_review_graph
 from backend.services.graph.review_graph import review_graph
+from backend.services.graph.electric_review_graph import electric_graph
 from backend.services.graph.state import AgentState
-
 
 class AgentService:
     async def run(
@@ -30,49 +29,77 @@ class AgentService:
         payload: dict[str, Any],
         db=None,
     ) -> dict[str, Any]:
+        """기존 동기적(한 번에 반환) 실행 메서드"""
         if domain not in AGENT_DOMAINS:
             raise ValueError("Invalid domain")
 
-        graph_state: AgentState = {
+        graph_state: AgentState = self._build_initial_state(domain, state, payload)
+        graph = self._get_domain_graph(domain)
+        result_state = await graph.ainvoke(graph_state)
+
+        return self._format_result(domain, result_state, payload)
+
+    async def run_stream(
+        self,
+        domain: AgentDomain,
+        state: AgentState,
+        payload: dict[str, Any],
+        db=None,
+    ):
+        """웹소켓 실시간 중계(Streaming)를 위한 비동기 제너레이터"""
+        if domain not in AGENT_DOMAINS:
+            raise ValueError("Invalid domain")
+
+        graph_state: AgentState = self._build_initial_state(domain, state, payload)
+        graph = self._get_domain_graph(domain)
+
+        final_state = graph_state
+
+        # LangGraph의 각 노드가 끝날 때마다 상태를 yield (방출)
+        async for event in graph.astream(graph_state):
+            for node_name, state_values in event.items():
+                final_state.update(state_values)
+                yield {
+                    "status": "progress",
+                    "node": node_name,
+                    "step": state_values.get("current_step", "")
+                }
+
+        # 전체 실행이 끝나면 최종 결과를 yield
+        yield {
+            "status": "complete",
+            "final_state": final_state
+        }
+
+    # --- 내부 헬퍼 메서드 ---
+    def _build_initial_state(self, domain, state, payload) -> AgentState:
+        return {
             **state,
-            "session_meta": {
-                **state["session_meta"],
-                "domain_type": domain,
-            },
-            "user_request": str(
-                payload.get("message")
-                or payload.get("user_request")
-                or state.get("user_request")
-                or ""
-            ),
+            "session_meta": {**(state.get("session_meta") or {}), "domain_type": domain},
+            "user_request": str(payload.get("message") or payload.get("user_request") or state.get("user_request") or ""),
             "drawing_data": payload.get("drawing_data") or state.get("drawing_data") or {},
             "retrieved_laws": payload.get("retrieved_laws") or state.get("retrieved_laws") or [],
-            "active_object_ids": list(
-                payload.get("active_object_ids") or state.get("active_object_ids") or []
-            ),
-            "pending_fixes": list(
-                payload.get("pending_fixes") or state.get("pending_fixes") or []
-            ),
+            "active_object_ids": list(payload.get("active_object_ids") or state.get("active_object_ids") or []),
+            "pending_fixes": list(payload.get("pending_fixes") or state.get("pending_fixes") or []),
             "runtime_meta": {
-                "org_id":   payload.get("org_id")   or (state.get("session_extra") or {}).get("org_id"),
-                "spec_guid":payload.get("spec_guid") or (state.get("session_extra") or {}).get("spec_guid"),
+                "org_id": payload.get("org_id") or (state.get("session_extra") or {}).get("org_id"),
+                "spec_guid": payload.get("spec_guid") or (state.get("session_extra") or {}).get("spec_guid"),
             },
         }
 
-        graph = piping_review_graph if domain == "pipe" else review_graph
-        result_state = await graph.ainvoke(graph_state)
+    def _get_domain_graph(self, domain):
+        if domain == "pipe": return piping_review_graph
+        if domain == "elec": return electric_graph
+        return review_graph
 
+    def _format_result(self, domain, result_state, payload):
         return {
             "domain": domain,
-            "current_step": result_state["current_step"],
-            "drawing_data": result_state["drawing_data"],
-            "retrieved_laws": result_state["retrieved_laws"],
-            "review_result": result_state["review_result"],
-            "active_object_ids": result_state["active_object_ids"],
-            "summary_text": result_state.get("summary_text", ""),
-            "recent_chat": result_state.get("recent_chat", ""),
-            "combined_memory": result_state.get("combined_memory", ""),
-            "assistant_response": result_state.get("assistant_response", ""),
+            "current_step": result_state.get("current_step", ""),
+            "drawing_data": result_state.get("drawing_data", {}),
+            "retrieved_laws": result_state.get("retrieved_laws", []),
+            "review_result": result_state.get("review_result", {}),
+            "active_object_ids": result_state.get("active_object_ids", []),
             "pending_fixes": result_state.get("pending_fixes", []),
             "received_payload": payload,
         }
