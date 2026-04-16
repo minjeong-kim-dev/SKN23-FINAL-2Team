@@ -47,9 +47,8 @@ class SubscriptionPlan(Base):
     base_price              = Column(Numeric(12, 2), nullable=False)  # 기본 구독 요금
     base_seats              = Column(Integer, nullable=False)         # 기본 제공 시트 수
     addon_price_per_seat    = Column(Numeric(12, 2), nullable=False)  # 추가 시트 1개당 단가
-    daily_request_limit     = Column(Integer, nullable=False, default=10000)  # 플랜 기본 일일 API 한도
     daily_token_limit       = Column(Integer, nullable=True)          # 플랜 기본 일일 토큰 한도 (NULL=무제한)
-    per_seat_request_bonus  = Column(Integer, nullable=False, default=500)   # 시트 1개 추가 시 일일 요청 추가분
+    per_seat_token_bonus    = Column(Integer, nullable=True, default=0) # 시트 1개 추가 시 일일 토큰 추가분
     is_active               = Column(Boolean, nullable=False, default=True)   # 현재 판매 중 여부
 
 
@@ -70,8 +69,8 @@ class Organization(Base):
     password_hash = Column(String)
     plan = Column(String, default="basic")
     max_seats = Column(Integer)
-    daily_request_limit = Column(Integer, default=10000)
-    daily_token_limit = Column(Integer, nullable=True)          # 일일 토큰 소모 상한 (AI 비용 안전장치)
+    daily_token_limit = Column(Integer, nullable=True)          # 일일 자정 리셋의 기준이 되는 원발 한도 (플랜기본 + 추가시트보너스)
+    remaining_daily_tokens = Column(Integer, nullable=True)     # 사용 시 실시간 차감되는 잔여 토큰량 (0 이하 시 차단)
     business_reg_number = Column(String)
     business_reg_s3_url = Column(String)
     verification_status = Column(String, default="pending")
