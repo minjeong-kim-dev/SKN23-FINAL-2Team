@@ -12,6 +12,9 @@
 * **하이브리드 RAG 이중화:** 전역 표준 문서(`documents_s3`)와 기업 커스텀 문서(`temp_documents`) 저장소를 분리하고, BGE-M3 모델에 맞춘 Dense/Sparse 벡터를 모두 지원합니다.
 * **단일 진실 공급원(SSOT) 매핑 체계:** 현장의 비표준 은어/약어를 AI가 이해하는 단일 법적/표준 명칭(`standard_terms`)으로 강제 치환하는 무결성 맵핑을 구현했습니다.
 * **과금 및 라이센스 추적:** C# 플러그인에서 접속하는 물리적 단말기(`devices`)와 토큰 사용량(`api_usage_logs`)을 일일 단위로 로깅하여 정확한 과금 근거를 확보합니다.
+* **Seat Add-on / Plan Upgrade 과금 모델:** 상위 요금제 강제 업그레이드 없이 현재 플랜을 유지하면서 시트(단말기)를 추가 구매할 수 있으며, 플랜 업그레이드 시에도 남은 기간에 대한 차액만 일할 계산하여 청구합니다. 모든 결제 이력은 `payments.payment_type`으로 구분되어 단일 테이블에 저장됩니다.
+* **요금제 마스터 분리:** 플랜별 가격·시트·한도 정보를 `subscription_plans` 테이블에서 관리합니다. 가격 인상·프로모션 시 코드 변경 없이 DB 레코드만 수정하면 됩니다.
+* **실시간 사용량 관리:** 한도(`organizations.daily_*_limit`)와 사용량(`api_usage_logs`)을 분리하여 관리합니다. 매 API 요청 시 `api_usage_logs`에 집계하고 한도 초과 여부를 체크합니다.
 
 ---
 
@@ -21,9 +24,10 @@
 | :--- | :--- | :--- | :--- |
 | **Admin & B2B** | `system_admins` | 시스템 관리자 | 플랫폼 총괄 운영자 계정 |
 | | `organizations` | 고객사 (기업) | B2B 서비스 가입 기업 기본 정보 |
-| **Billing & Auth**| `licenses` | API 라이선스 | 기업별 C# 플러그인 접속용 인증 키 |
-| | `payments` | 결제 이력 | 구독 플랜 결제 및 갱신 내역 |
-| | `api_usage_logs`| API 사용 로그 | 일자/라이센스별 토큰 소비량 및 호출 횟수 |
+| **Billing & Auth**| `subscription_plans` | 요금제 마스터 | 플랜별 가격·시트·한도 정보 (하드코딩 대체) |
+| | `licenses` | API 라이선스 | 기업별 C# 플러그인 접속용 인증 키 |
+| | `payments` | 결제 이력 | 정기구독·시트추가·플랜업그레이드 결제 이력 |
+| | `api_usage_logs`| API 사용 로그 | 일자/라이센스별 API 호출 횟수 및 토큰 소비량 |
 | **Interaction** | `devices` | 등록 단말기 | 라이센스가 적용된 실제 PC(HW) 정보 |
 | | `chat_sessions` | 채팅 세션 | 도메인별 대화방, Rolling 요약 메모리 (`summary_text` + `recent_chat`) |
 | | `chat_messages` | 개별 대화 메시지 | 사용자 발화 및 AI 도구 호출 로그 (tool_calls, active_object_ids TEXT) |
@@ -59,9 +63,10 @@
 | `company_name` | `VARCHAR(200)` | - | N | - | 기업명 |
 | `admin_email` | `VARCHAR(255)` | - | N | - | 기업 최고 관리자 계정 (UNIQUE) |
 | `password_hash` | `TEXT` | - | N | - | 관리자 비밀번호 해시 |
-| `plan` | `VARCHAR(20)` | - | N | `'basic'` | 구독 플랜 (basic, enterprise) |
-| `max_seats` | `INT` | - | Y | - | 허용 최대 PC 대수 |
-| `daily_request_limit`| `INT` | - | Y | `10000` | 일일 최대 API 호출 제한량 |
+| `plan` | `VARCHAR(20)` | - | N | `'basic'` | 구독 플랜 등급 (basic, pro, enterprise). **기능적 접근 권한**을 의미하며 결제 금액과 1:1로 고정되지 않음 |
+| `max_seats` | `INT` | - | Y | - | 허용 최대 단말기 수. 정기 구독 기본 제공분 + seat_addon 누적분의 합. Add-on 결제 성공 시 백엔드가 즉시 UPDATE |
+| `daily_request_limit`| `INT` | - | Y | `10000` | 일일 최대 API 호출 횟수. 동적 공식: `기본제공량 + (max_seats × 시트당추가량)` |
+| `daily_token_limit` | `INT` | - | Y | `NULL` | 일일 토큰 소모 상한 (AI 비용 안전장치). NULL = 무제한 |
 | `business_reg_number`| `VARCHAR(50)` | - | Y | - | 사업자등록번호 |
 | `business_reg_s3_url`| `TEXT` | - | Y | - | 사업자등록증 사본 URL |
 | `verification_status`| `VARCHAR(20)` | - | N | `'pending'` | 인증 상태 |
@@ -74,7 +79,25 @@
 
 ### 2) Billing & Auth (결제, 인증 및 과금 로깅)
 
-#### 3.3. `licenses` (API 라이센스)
+#### 3.3. `subscription_plans` (요금제 마스터)
+플랜별 가격·시트·한도를 DB에서 관리합니다. 백엔드는 업그레이드 차액 계산 시 이 테이블을 조회합니다.
+
+| 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
+| :--- | :--- | :---: | :--: | :--- | :--- |
+| `plan_code` | `VARCHAR(20)` | PK | N | - | 플랜 고유 코드 (예: `basic`, `pro_yearly`). `organizations.plan`과 일치 |
+| `plan_name` | `VARCHAR(50)` | - | N | - | UI 표시명 (예: "프로 연간 구독") |
+| `billing_cycle` | `VARCHAR(20)` | - | N | `'yearly'` | 결제 주기 (`monthly` / `yearly`) |
+| `base_price` | `DECIMAL(12,2)` | - | N | - | 기본 구독 요금 (원화) |
+| `base_seats` | `INT` | - | N | - | 기본 제공 PC(시트) 수 |
+| `addon_price_per_seat` | `DECIMAL(12,2)` | - | N | - | 추가 시트 1개당 연 단가 (일할 계산 기준) |
+| `daily_request_limit` | `INT` | - | N | `10000` | 플랜 기본 일일 API 호출 한도 |
+| `daily_token_limit` | `INT` | - | Y | `NULL` | 플랜 기본 일일 토큰 한도 (NULL = 무제한) |
+| `per_seat_request_bonus` | `INT` | - | N | `500` | 시트 1개 추가/업그레이드 시 일일 요청 한도 증가분 |
+| `is_active` | `BOOLEAN` | - | N | `true` | 현재 판매 중인 요금제 여부 |
+
+> **활용:** Basic → Pro 업그레이드 시 백엔드가 두 플랜의 `base_price`를 조회해 `(Pro요금 − Basic요금) × (남은일수/구독일수)` 공식으로 차액을 자동 계산합니다.
+
+#### 3.5. `licenses` (API 라이센스)
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
 | `id` | `UUID` | PK | N | `uuid_generate_v4()` | 라이센스 식별자 |
@@ -85,23 +108,120 @@
 | `expires_at` | `TIMESTAMPTZ` | - | Y | - | 만료 예정일 |
 | `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 키 발급 일시 |
 
-#### 3.4. `payments` (결제 이력)
+#### 3.6. `payments` (결제 이력)
+
+> **과금 모델:** 정기 구독·시트 추가·플랜 업그레이드 세 가지 결제 유형을 `payment_type`으로 구분하여 단일 테이블에 저장합니다.
+
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
 | `id` | `UUID` | PK | N | `uuid_generate_v4()` | 결제 고유 식별자 |
 | `org_id` | `UUID` | FK | N | - | 결제 기업 (organizations.id) |
-| `plan_name` | `VARCHAR(20)` | - | N | - | 결제 플랜명 |
-| `seats` | `INT` | - | Y | - | 구매 라이센스 수량 |
-| `amount` | `DECIMAL(12,2)`| - | N | - | 결제 금액 |
+| `plan_name` | `VARCHAR(20)` | - | N | - | 결제 플랜명 (pro, enterprise 등) |
+| `payment_type` | `VARCHAR(20)` | - | N | `'subscription'` | 결제 유형: `subscription`(정기 갱신) / `seat_addon`(시트 추가) / `plan_upgrade`(플랜 업그레이드 차액) |
+| `seats` | `INT` | - | Y | - | **해당 결제 시점 기업 총 보유 시트 수** (기본 + 누적 Add-on 합산) |
+| `added_seats` | `INT` | - | Y | `NULL` | 순수 추가 시트 수. `seat_addon` 전용 / 업그레이드 시 기본 시트 차이 기록 |
+| `proration_days` | `INT` | - | Y | `NULL` | 일할 계산 기준 남은 일수. `seat_addon` / `plan_upgrade` 전용 |
+| `amount` | `DECIMAL(12,2)`| - | N | - | 실제 청구 금액 (원화 기준) |
+| `payment_method` | `VARCHAR(50)` | - | Y | - | 결제 수단 |
+| `pg_provider` | `VARCHAR(50)` | - | Y | - | PG사 (토스페이먼츠, 아임포트 등) |
 | `pg_transaction_id`| `VARCHAR(100)` | - | Y | - | PG사 거래 번호 |
-| `status` | `VARCHAR(20)` | - | N | `'pending'` | 결제 상태 |
-| `generated_license_id`| `UUID`| FK | Y | - | 발급된 라이센스 (licenses.id) |
+| `status` | `VARCHAR(20)` | - | N | `'pending'` | 결제 상태 (pending / completed / failed / refunded) |
+| `generated_license_id`| `UUID`| FK | Y | - | 발급된 라이센스 (licenses.id). 신규 구독 시에만 사용 |
 | `billing_period_start`| `TIMESTAMPTZ`| - | Y | - | 구독 보장 시작일 |
 | `billing_period_end` | `TIMESTAMPTZ`| - | Y | - | 구독 보장 종료일 |
 | `completed_at` | `TIMESTAMPTZ` | - | Y | - | 실제 결제 완료 일시 |
 | `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 결제 생성 일시 |
 
-#### 3.5. `api_usage_logs` (API 사용 로그)
+> **제약 조건:**
+> - `CHECK (payment_type IN ('subscription', 'seat_addon', 'plan_upgrade'))`
+> - `CHECK (payment_type = 'subscription' OR (added_seats IS NOT NULL AND proration_days IS NOT NULL))`
+>   — `seat_addon` / `plan_upgrade` 시 `added_seats`, `proration_days` 필수
+
+##### 결제 시나리오 예시
+
+**① 시트 추가 구매 (중간 일할 계산)**
+
+```
+상황: Pro 10시트 연 구독(1월 1일 ~ 12월 31일) 이용 중, 7월 1일에 1시트 추가
+      추가 시트 단가: 연 120,000원 / proration_days: 184일 (7월 1일 ~ 12월 31일)
+      청구 금액: 120,000 × (184 / 365) ≈ 60,493원
+
+INSERT INTO payments VALUES (
+    ...,
+    payment_type   = 'seat_addon',
+    seats          = 11,       -- 기존 10 + 추가 1
+    added_seats    = 1,
+    proration_days = 184,
+    amount         = 60493
+);
+-- 동시에: UPDATE organizations SET max_seats = 11 WHERE id = :org_id
+```
+
+**② 다음 연도 정기 갱신 (총 시트 기준 일괄 청구)**
+
+```
+상황: 1월 1일 자동 갱신. 보유 시트 = 11 (기본 10 + 추가 1)
+      플랜 기본: 1,200,000원 / 추가 시트 연 단가: 120,000원
+      총 청구: 1,200,000 + (1 × 120,000) = 1,320,000원
+
+INSERT INTO payments VALUES (
+    ...,
+    payment_type   = 'subscription',
+    seats          = 11,
+    added_seats    = NULL,
+    proration_days = NULL,
+    amount         = 1320000
+);
+```
+
+**③ 플랜 업그레이드 차액 결제 (Basic → Pro)**
+
+```
+상황: Basic(연 600,000원, 5시트) 구독 15일 경과 후 Pro(연 1,200,000원, 10시트)로 업그레이드
+      남은 기간: 350일 / 구독 기간: 365일
+
+계산:
+  Basic 미사용분 환불 가치 = 600,000 × (350/365) ≈ 575,342원
+  Pro 남은 기간 사용 가치  = 1,200,000 × (350/365) ≈ 1,150,685원
+  실제 청구 차액           = 1,150,685 − 575,342 = 575,343원
+
+-- subscription_plans 조회로 자동 계산 (하드코딩 없음)
+SELECT base_price FROM subscription_plans WHERE plan_code IN ('basic', 'pro_yearly');
+
+INSERT INTO payments VALUES (
+    ...,
+    payment_type   = 'plan_upgrade',
+    plan_name      = 'pro_yearly',      -- 변경 후 플랜
+    seats          = 10,                -- Pro 기본 시트
+    added_seats    = 5,                 -- Pro 기본(10) − Basic 기본(5)
+    proration_days = 350,
+    amount         = 575343
+);
+-- 동시에:
+UPDATE organizations
+SET   plan                = 'pro_yearly',
+      max_seats           = 10,
+      daily_request_limit = 10000 + (10 * 500),   -- subscription_plans 값 기반
+      daily_token_limit   = NULL
+WHERE id = :org_id;
+```
+
+#### 3.7. `api_usage_logs` (API 사용 로그)
+
+> **설계 원칙:** 한도(`organizations.daily_*_limit`)와 사용량(`api_usage_logs`)을 분리합니다.
+> - **한도**: `organizations` 테이블에 상주 — 빠른 읽기
+> - **사용량**: `api_usage_logs`에 집계 — UPSERT 기반 정확한 누적
+> - **실시간 체크**: 각 API 요청마다 아래 쿼리로 한도 초과 여부 판단
+
+```sql
+-- 오늘 조직 단위 사용량 집계 (org_id + date_dt 인덱스로 O(1))
+SELECT COALESCE(SUM(total_requests), 0)    AS used_requests,
+       COALESCE(SUM(total_tokens_used), 0) AS used_tokens
+FROM   api_usage_logs
+WHERE  org_id  = :org_id
+  AND  date_dt = CURRENT_DATE;
+```
+
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
 | `id` | `UUID` | PK | N | `uuid_generate_v4()` | 로그 고유 식별자 |
@@ -112,7 +232,9 @@
 | `total_tokens_used`| `INT` | - | Y | `0` | 해당 일자 소모 토큰 총합 |
 | `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 최근 업데이트 일시 |
 
-> **인덱스 제약 조건:** `UNIQUE(license_id, date_dt)` 로 일자별 단일 로우 보장.
+> **인덱스:**
+> - `UNIQUE (license_id, date_dt)` — 라이선스 단위 일별 단건 보장 (UPSERT 기준키)
+> - `INDEX (org_id, date_dt)` — 조직 단위 실시간 집계 쿼리 최적화
 
 ---
 
@@ -309,3 +431,90 @@ PENDING → CONFIRMED → APPLIED
 | `REJECTED` | 사용자가 선택하지 않아 폐기된 항목 |
 
 > **인덱스:** `idx_review_results_level`, `idx_review_results_session_status`
+
+---
+
+## 4. 과금 비즈니스 로직 (Billing Business Logic)
+
+### 4.1 개요: 3가지 결제 유형과 테이블 역할
+
+```
+subscription_plans      → 가격 마스터 (하드코딩 대체, 차액 계산 기준)
+organizations.plan      → 기능 제어 (어떤 기능을 쓸 수 있나)
+organizations.max_seats → 접속 제어 (몇 명이 동시에 쓸 수 있나)
+organizations.daily_*_limit → 사용 한도 (얼마나 쓸 수 있나)
+api_usage_logs          → 사용량 집계 (오늘 얼마나 썼나)
+payments                → 회계 기록 (언제 얼마를 냈나)
+```
+
+| `payment_type` | 언제 발생 | `organizations` 변경 |
+| :--- | :--- | :--- |
+| `subscription` | 연간 자동 갱신 | 변경 없음 (이미 올바른 상태) |
+| `seat_addon` | 같은 플랜 내 시트 추가 | `max_seats += added_seats`, `daily_request_limit` 재산정 |
+| `plan_upgrade` | 상위 플랜으로 변경 | `plan`, `max_seats`, `daily_request_limit`, `daily_token_limit` 갱신 |
+
+### 4.2 단말기 접속 제한 로직
+
+장치 인증 시 백엔드가 다음을 체크합니다.
+
+```python
+active_device_count = SELECT COUNT(*) FROM devices
+                      WHERE license_id = :license_id AND is_active = TRUE
+
+if active_device_count >= organization.max_seats:
+    raise HTTP 403  # 시트 초과
+```
+
+- **api_key는 새로 발급하지 않습니다.** 기존 키를 기업 내 공용으로 사용합니다.
+
+### 4.3 API 한도 동적 산정 (subscription_plans 기반)
+
+시트 추가·플랜 업그레이드 성공 시 `subscription_plans`를 조회하여 한도를 재산정하고 `organizations`에 UPDATE합니다.
+
+```python
+# subscription_plans 에서 플랜 정보 조회 (하드코딩 없음)
+plan = SELECT * FROM subscription_plans WHERE plan_code = :plan_code
+
+new_daily_request_limit = plan.daily_request_limit + (new_max_seats * plan.per_seat_request_bonus)
+
+UPDATE organizations
+SET   max_seats           = :new_max_seats,
+      daily_request_limit = :new_daily_request_limit,
+      daily_token_limit   = plan.daily_token_limit   -- 플랜 기본값 반영 (NULL = 무제한)
+WHERE id = :org_id;
+```
+
+### 4.4 실시간 사용량 체크 로직
+
+매 API 요청 진입 시 아래 순서로 처리합니다.
+
+```
+① api_usage_logs 에서 오늘 org 누적 집계 조회
+   SELECT SUM(total_requests), SUM(total_tokens_used)
+   WHERE org_id = :org_id AND date_dt = CURRENT_DATE
+
+② organizations.daily_request_limit 와 비교
+   if used_requests >= daily_request_limit → HTTP 429 (요청 한도 초과)
+
+③ organizations.daily_token_limit 가 NULL 이 아니면 토큰도 비교
+   if used_tokens >= daily_token_limit → HTTP 429 (토큰 한도 초과)
+
+④ 요청 처리 후 api_usage_logs UPSERT
+   INSERT INTO api_usage_logs (org_id, license_id, date_dt, total_requests, total_tokens_used)
+   VALUES (:org_id, :license_id, CURRENT_DATE, 1, :tokens)
+   ON CONFLICT (license_id, date_dt)
+   DO UPDATE SET total_requests    = total_requests + 1,
+                 total_tokens_used = total_tokens_used + EXCLUDED.total_tokens_used,
+                 updated_at        = NOW();
+```
+
+> **왜 `organizations`에 usage 컬럼을 추가하지 않는가:**  
+> 동시 접속 시 동일 로우에 UPDATE 충돌이 발생하고, 자정 리셋 스케줄러가 필요해집니다.  
+> `api_usage_logs` UPSERT + `(org_id, date_dt)` 인덱스로 충분히 빠릅니다.
+
+### 4.5 마이그레이션 파일 목록
+
+| 파일 | 내용 |
+| :--- | :--- |
+| [`backend/sql/seat_addon_billing_migration.sql`](../backend/sql/seat_addon_billing_migration.sql) | `payments` — `payment_type` / `added_seats` / `proration_days` 추가, `organizations` — `daily_token_limit` 추가 |
+| [`backend/sql/plan_upgrade_migration.sql`](../backend/sql/plan_upgrade_migration.sql) | `subscription_plans` 테이블 신규 생성 + 초기 데이터, `payments.payment_type` CHECK에 `'plan_upgrade'` 추가, `api_usage_logs` 인덱스 추가 |
