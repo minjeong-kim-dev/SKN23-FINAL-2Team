@@ -5,12 +5,18 @@ Create  : 2026-04-11
 Description : C# AutoCAD 플러그인과 직접 통신하는 REST API 라우터
 
 Modification History :
-    - 2026-04-06 (김지우) : C# 연동 초기 구조 생성
+    - 2026-04-06 (김지우)  : C# 연동 초기 구조 생성
     - 2026-04-13 (양창일) : session 기반 CAD 데이터 처리 로직 추가 및 FT-01 로직 통합
     - 2026-04-15 (양창일) : TEXT 메모리 구조에 맞게 CAD 데이터 영속 저장 전제를 제거
+    - 2026-04-15 (김지우) : 데이터 수신 확인을 위해 DB 의존성 임시 주석 처리 및 터미널 출력 추가
+    - 2026-04-15 (김다빈) : CAD_DATA_READY WebSocket 추가 (React가 drawing_data를 즉시 저장할 수 있도록)
+                           process_cad_analysis — mock 제거, 도메인 에이전트 실제 호출로 교체
+                           session_id 없을 때 FT-01 저장만 수행 (에러 대신 graceful 처리)
+    - 2026-04-15 (김지우) : JSON 추출 테스트를 위해 모든 DB 연결(get_db, SessionLocal) 및 에이전트 호출 완전 주석 처리
 """
 
 import json
+import logging
 import os
 from datetime import datetime
 from typing import Any
@@ -18,115 +24,264 @@ from typing import Any
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from backend.core.database import get_db
+# 🚨 DB 관련 임포트 주석 처리
+# from backend.core.database import SessionLocal, get_db
 from backend.core.socket_manager import manager
 from backend.services.payload_service import normalize_drawing_data
-from backend.services.state_service import load_agent_state
+# from backend.services.state_service import load_agent_state
 
 FT01_SAVE_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "..", "ft01_dataset")
 
 router = APIRouter()
 
 
+def _get_domain_agent(domain: str):
+    """도메인 문자열 → 에이전트 인스턴스 (지연 임포트)"""
+    if domain == "arch":
+        from backend.services.agents.architecture.architecture_agent import ArchitectureAgent
+        return ArchitectureAgent()
+    elif domain == "pipe":
+        from backend.services.agents.piping.piping_agent import PipingAgent
+        return PipingAgent()
+    elif domain == "elec":
+        from backend.services.agents.electric.electric_agent import ElectricAgent
+        return ElectricAgent()
+    elif domain == "fire":
+        from backend.services.agents.fire.fire_agent import FireAgent
+        return FireAgent()
+    return None
+
+
 @router.post("/analyze")
 async def receive_cad_data(
     request_data: dict[str, Any],
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db),
+    # 🚨 DB 의존성 주입 주석 처리 (FastAPI가 DB를 찾지 않게 만듦)
+    # db: Session = Depends(get_db), 
 ):
-    action = request_data.get("action")
+    """
+    C#이 CadDataExtractor.Extract() 결과를 전송하는 엔드포인트.
+    현재는 DB 없이 JSON 추출만 테스트하기 위해 DB 관련 로직은 모두 막혀 있습니다.
+    """
+    action  = request_data.get("action")
     payload = request_data.get("payload")
     session_id = str(
         request_data.get("session_id")
-        or (payload.get("session_id") if payload else "")
+        or (payload.get("session_id") if isinstance(payload, dict) else "")
         or ""
     )
 
     if action != "CAD_DATA_EXTRACTED" or not payload:
         raise HTTPException(status_code=400, detail="Invalid CAD payload.")
-    if not session_id:
-        raise HTTPException(status_code=400, detail="session_id is required.")
 
-    # 세션 존재 여부만 확인합니다.
-    load_agent_state(db, session_id)
+    # 디버그용 터미널 출력
+    print("\n" + "*"*50)
+    print("🚀 [DEBUG] 캐드 데이터 수신 성공 (JSON 테스트 모드)")
+    print(f"📂 세션 ID: {session_id}")
+    entities = payload.get("entities", [])
+    print(f"📊 객체 개수: {len(entities)}개")
+    if entities:
+        sample = entities[0]
+        print(f"📝 샘플 객체 핸들: {sample.get('handle', 'N/A')}, 타입: {sample.get('type', 'N/A')}, 레이어: {sample.get('layer', 'N/A')}")
+    print("*"*50 + "\n")
+
+    # 🚨 세션 존재 확인 (DB 접속) 로직 주석 처리
+    domain_type = ""
+    # if session_id:
+    #     try:
+    #         state = load_agent_state(db, session_id)
+    #         domain_type = state["session_meta"].get("domain_type", "")
+    #     except ValueError:
+    #         logging.warning("[cad_interop] session_id=%s not found, FT-01 only mode", session_id)
+    #         session_id = ""
 
     drawing_data = normalize_drawing_data({"cad_data": payload})
     entity_count = drawing_data.get("entity_count", 0)
 
+    # ── 1. React에 drawing_data 즉시 전달 (Zustand 저장용) ─────────────────
     await manager.send_to_group(
         {
-            "action": "ANALYSIS_STARTED",
-            "session_id": session_id,
-            "message": f"Started CAD analysis for {entity_count} entities.",
+            "action":       "CAD_DATA_READY",
+            "session_id":   session_id,
+            "drawing_data": drawing_data,
+            "entity_count": entity_count,
         },
         "ui",
     )
 
-    background_tasks.add_task(process_cad_analysis, session_id, payload)
+    # ── 2. 분석 시작 알림 ────────────────────────────────────────────────────
+    await manager.send_to_group(
+        {
+            "action":     "ANALYSIS_STARTED",
+            "session_id": session_id,
+            "message":    f"CAD 도면 수신 완료 ({entity_count}개 엔티티). JSON 저장을 진행합니다.",
+        },
+        "ui",
+    )
+
+    # ── 3. 백그라운드: 실제 에이전트 분석 (session_id + domain이 있을 때만) ──
+    background_tasks.add_task(
+        process_cad_analysis,
+        session_id=session_id,
+        domain_type=domain_type,
+        cad_payload=payload,
+        drawing_data=drawing_data,
+    )
 
     return {
-        "status": "success",
-        "session_id": session_id,
-        "message": "CAD data received. In TEXT memory mode, pass normalized drawing_data again in /agent/execute payload.",
+        "status":       "success",
+        "session_id":   session_id,
+        "entity_count": entity_count,
+        "message":      "CAD data received. DB is bypassed for JSON test.",
         "drawing_data": drawing_data,
     }
 
 
-async def process_cad_analysis(session_id: str, cad_data: dict[str, Any]):
+async def process_cad_analysis(
+    session_id: str,
+    domain_type: str,
+    cad_payload: dict[str, Any],
+    drawing_data: dict[str, Any],
+):
     """
-    백그라운드 분석 로직:
-    - FT-01: 수신된 CAD JSON을 파일로 저장
-    - 분석 결과 생성 및 CAD/UI 릴레이
+    백그라운드 분석 로직.
+    1. FT-01: CAD JSON을 파일로 저장 (항상 실행)
+    2. 도메인 에이전트 실행 (🚨 현재 JSON 테스트를 위해 주석 처리됨)
     """
+    # ── FT-01: JSON 저장 ────────────────────────────────────────────────────
     try:
         os.makedirs(FT01_SAVE_DIR, exist_ok=True)
-        entities = cad_data.get("entities", [])
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"cad_{session_id}_{timestamp}.json"
+        sid_short = (session_id or "nosession")[:8]
+        filename  = f"cad_{sid_short}_{timestamp}.json"
         save_path = os.path.join(FT01_SAVE_DIR, filename)
-
+        
         with open(save_path, "w", encoding="utf-8") as file:
-            json.dump(cad_data, file, ensure_ascii=False)
+            json.dump(cad_payload, file, ensure_ascii=False)
+            
+        logging.info("[FT-01] CAD JSON 저장: %s", filename)
+        print(f"💾 [DEBUG] JSON 파일 저장 완료: {save_path}")
+    except Exception as exc:
+        logging.warning("[FT-01] JSON 저장 실패: %s", exc)
 
-        first_handle = ""
-        if entities:
-            first_handle = str(entities[0].get("handle", entities[0].get("object_id", "")))
+    # 🚨 아래 에이전트 및 DB 실행 로직은 JSON 추출 테스트 완료 후 활성화해야 합니다.
+    # 테스트 종료를 위해 여기서 함수를 반환합니다.
+    return
 
-        mock_result = {
-            "annotated_entities": [
-                {
-                    "handle": first_handle,
-                    "violation": {
-                        "id": "V001",
-                        "description": f"Review item detected from {filename}",
-                    },
-                }
-            ]
+    # =========================================================================
+    # 아래는 주석 처리된 원본 로직 (나중에 복구할 때 참고하세요)
+    # =========================================================================
+    """
+    if not session_id or not domain_type:
+        logging.info("[cad_interop] session_id 또는 domain 없음 — 에이전트 분석 건너뜀")
+        return
+
+    agent = _get_domain_agent(domain_type)
+    if agent is None:
+        logging.warning("[cad_interop] 알 수 없는 domain: %s", domain_type)
+        return
+
+    db: Session | None = None
+    try:
+        db = SessionLocal()
+
+        payload = {
+            "session_id":   session_id,
+            "message":      "도면이 로드되었습니다. 건축법 기준으로 전체 검토를 진행해주세요.",
+            "user_request": "도면이 로드되었습니다. 건축법 기준으로 전체 검토를 진행해주세요.",
+            "drawing_data": drawing_data,
+            "drawing_loaded": True,
         }
 
-        await manager.send_to_group(
-            {
-                "action": "REVIEW_RESULT",
-                "session_id": session_id,
-                "payload": mock_result,
-            },
-            "cad",
-        )
+        result = await agent.run(payload, db=db)
 
-        await manager.send_to_group(
-            {
-                "action": "REVIEW_RESULT_UI",
-                "session_id": session_id,
-                "payload": mock_result,
-            },
-            "ui",
-        )
+        review_result     = result.get("review_result") or {}
+        pending_fixes     = result.get("pending_fixes") or []
+        annotated_entities = _build_annotated_entities(pending_fixes, drawing_data)
+
+        # ── REVIEW_RESULT → C# (RevCloud 생성) ─────────────────────────────
+        await manager.send_to_group(...)
+
+        # ── REVIEW_RESULT_UI → React (위반 카드 렌더링) ─────────────────────
+        await manager.send_to_group(...)
+
+        viol_count = len(review_result.get("violations") or [])
+        logging.info(...)
+
     except Exception as exc:
-        await manager.send_to_group(
-            {
-                "action": "ERROR",
-                "session_id": session_id,
-                "message": f"CAD analysis failed: {str(exc)}",
+        logging.exception("[cad_interop] 에이전트 실행 오류: %s", exc)
+        print(f" [DEBUG] Background 처리 중 에러: {exc}")
+        await manager.send_to_group(...)
+    finally:
+        if db is not None:
+            db.close()
+    """
+
+
+def _build_annotated_entities(
+    pending_fixes: list[dict],
+    drawing_data: dict[str, Any],
+) -> list[dict]:
+    entity_map: dict[str, dict] = {
+        e.get("handle", ""): e
+        for e in (drawing_data.get("entities") or [])
+    }
+
+    annotated = []
+    for fix in pending_fixes:
+        handle = fix.get("handle") or fix.get("equipment_id") or ""
+        entity = entity_map.get(handle, {})
+        proposed = fix.get("proposed_fix") or {}
+
+        annotated.append({
+            "handle":    handle,
+            "type":      entity.get("type", ""),
+            "layer":     entity.get("layer", fix.get("violation_type", "")),
+            "bbox":      entity.get("bbox"),
+            "violation": {
+                "id":          fix.get("fix_id", ""),
+                "severity":    proposed.get("severity", "Minor"),
+                "rule":        proposed.get("reason", ""),
+                "description": fix.get("description", ""),
+                "suggestion":  proposed.get("required_value", ""),
+                "auto_fix":    _build_auto_fix(fix),
             },
-            "ui",
-        )
+        })
+    return annotated
+
+
+def _build_auto_fix(fix: dict) -> dict | None:
+    proposed = fix.get("proposed_fix") or {}
+    action   = str(proposed.get("action", "")).upper()
+
+    if action == "SCALE":
+        sf = proposed.get("scale_factor", 1.0)
+        return {"type": "SCALE", "scale_x": sf, "scale_y": sf}
+    elif action == "MOVE":
+        return {"type": "MOVE", "delta_x": 0.0, "delta_y": 0.0}
+    elif action == "DELETE":
+        return {"type": "DELETE"}
+    elif action == "LAYER":
+        return {"type": "LAYER", "new_layer": proposed.get("new_layer", "")}
+    elif action == "ATTRIBUTE":
+        return {
+            "type":          "ATTRIBUTE",
+            "attribute_tag": proposed.get("key", ""),
+            "new_value":     str(proposed.get("new_value", "")),
+        }
+    elif action == "GEOMETRY":
+        return {"type": "GEOMETRY"}
+    elif action == "ROTATE":
+        return {"type": "ROTATE", "angle": proposed.get("angle_deg", 0.0)}
+    elif action == "COLOR":
+        return {"type": "COLOR", "new_color": proposed.get("new_color")}
+    elif action == "LINETYPE":
+        return {"type": "LINETYPE", "new_linetype": proposed.get("new_linetype", "")}
+    elif action == "LINEWEIGHT":
+        return {"type": "LINEWEIGHT", "new_lineweight": proposed.get("new_lineweight")}
+    elif action == "TEXT_CONTENT":
+        return {"type": "TEXT_CONTENT", "new_text": proposed.get("new_text", "")}
+    elif action == "TEXT_HEIGHT":
+        return {"type": "TEXT_HEIGHT", "new_height": proposed.get("new_height")}
+    return None
+

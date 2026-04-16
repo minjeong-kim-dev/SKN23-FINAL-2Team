@@ -17,6 +17,10 @@ openai==1.35.0
 langchain-openai==0.1.17
 boto3==1.35.24
 
+# Embedding / Reranker (vector_service.py)
+FlagEmbedding==1.2.11         # BGE-M3 Dense+Sparse 임베딩 + Reranker v2-m3
+transformers==4.44.2          # FlagEmbedding 1.2.11 호환 버전
+
 # Document parsing (송주엽/김지우)
 pymupdf==1.24.5       # PDF 파싱
 openpyxl==3.1.3       # Excel 리포트
@@ -25,8 +29,8 @@ openpyxl==3.1.3       # Excel 리포트
 langfuse==2.36.0
 
 # LangGraph 오케스트레이션 (양창일 / AI-01)
-langgraph==0.2.0
-langchain-core>=0.2.27
+langgraph>=0.3.0
+langchain-core>=0.3.0
 
 # Vector store - 세션 단위 In-Memory (송주엽 / DOC-02)
 faiss-cpu==1.8.0

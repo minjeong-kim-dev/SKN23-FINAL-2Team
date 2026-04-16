@@ -80,11 +80,12 @@ class TurnSummary(TypedDict):
 
 class PendingFix(TypedDict):
     fix_id: str
-    equipment_id: str
+    equipment_id: str          # piping/elec/fire: 설비 ID / arch: handle 값과 동일
     violation_type: str
     action: str
     description: str
     proposed_fix: dict
+    handle: NotRequired[str]   # arch 전용: CAD 엔티티 handle (C# DrawingPatcher용)
 
 
 class AgentState(TypedDict):

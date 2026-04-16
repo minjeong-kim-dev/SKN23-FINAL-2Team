@@ -3,18 +3,26 @@
  * Author  : 김지우
  * Create  : 2026-04-06
  * Description : 
- *   AutoCAD 커맨드 정의 및 UI 호출 로직.
- *   AGENT_SPEC_MANAGE 커맨드를 통한 시방서 관리 모달 호출 추가.
+ * AutoCAD 커맨드 정의 및 UI 호출 로직.
+ * AGENT_SPEC_MANAGE 커맨드를 통한 시방서 관리 모달 호출 추가.
  *
  * Modification History :
- *   - 2026-04-06 (김지우) : 시방서 관리 커맨드(AGENT_SPEC_MANAGE) 구현
+ * - 2026-04-06 (김지우) : 시방서 관리 커맨드(AGENT_SPEC_MANAGE) 구현
+ * - 2026-04-15 (김지우) : AI 수정 테스트용 커맨드(TEST_AI_FIX) 및 참조(using) 추가
  */
-
 using System;
 using Autodesk.AutoCAD.Runtime;
 using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.UI;
+using CadSllmAgent.Services;
+
+// 추가된 필수 참조 네임스페이스
+using CadSllmAgent.Models;
+using CadSllmAgent.Review;
+
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
+
+//[assembly: CommandClass(typeof(CadSllmAgent.commands.AgentCommands))]
 
 namespace CadSllmAgent.commands
 {
@@ -44,14 +52,13 @@ namespace CadSllmAgent.commands
         public void ToggleAgent() => AgentPalette.Toggle();
 
 
-
         // ── 시방서 관리 (모달 창) ────────────────────────────────────
 
         [CommandMethod("AGENT_SPEC_MANAGE")]
         public void ManageSpec()
         {
             SpecReactWindow modalWindow = new SpecReactWindow();
-            Autodesk.AutoCAD.ApplicationServices.Application.ShowModalWindow(modalWindow);
+            AcApp.ShowModalWindow(modalWindow);
         }
 
 
@@ -62,7 +69,7 @@ namespace CadSllmAgent.commands
             // 1. 테스트용 위반 데이터 생성 (실제 도면에 존재하는 Handle 번호를 써야 함)
             var testEntity = new AnnotatedEntity
             {
-                Handle = "29A", // 현재 도면에서 선 하나 찍어서 확인한 핸들 번호
+                Handle = "29A", // 주의: 테스트 시 도면에 실제 있는 16진수 핸들로 변경하세요
                 Violation = new ViolationInfo
                 {
                     Id = "TEST-V-01",
@@ -77,8 +84,9 @@ namespace CadSllmAgent.commands
 
             // 2. 패처 호출
             bool result = DrawingPatcher.ApplyFix(testEntity);
-            
-            Application.DocumentManager.MdiActiveDocument.Editor.WriteMessage($"\n테스트 결과: {result}");
+
+            // CS0104 에러 방지를 위해 Application 대신 AcApp 사용
+            AcApp.DocumentManager.MdiActiveDocument.Editor.WriteMessage($"\n테스트 결과: {result}");
         }
         // ────────────────────────────────────────────────────────────
     }
