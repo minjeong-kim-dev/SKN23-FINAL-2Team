@@ -118,13 +118,16 @@ def search_permanent_chunks(
 # ──────────────────────────────────────────────
 
 def _sparse_score_subquery() -> str:
-    """쿼리 sparse 벡터와 저장된 JSONB sparse 벡터의 내적(dot product) SQL 조각"""
+    """쿼리 sparse 벡터와 저장된 JSONB sparse 벡터의 내적(dot product) SQL 조각.
+    CAST(:sparse_json AS jsonb) 사용 — SQLAlchemy text()에서 ::jsonb 캐스트는
+    파라미터 바인딩(:)과 충돌하므로 CAST() 문법으로 대체.
+    """
     return """(
         SELECT COALESCE(
             SUM((q.val::float) * COALESCE((c.sparse_embedding ->> q.key)::float, 0)),
             0
         )
-        FROM jsonb_each_text(:sparse_json::jsonb) AS q(key, val)
+        FROM jsonb_each_text(CAST(:sparse_json AS jsonb)) AS q(key, val)
     )"""
 
 
@@ -191,7 +194,7 @@ def search_permanent_chunks_sparse(
                        SUM((q.val::float) * COALESCE((c.sparse_embedding ->> q.key)::float, 0)),
                        0
                    )
-                   FROM jsonb_each_text(:sparse_json::jsonb) AS q(key, val)
+                   FROM jsonb_each_text(CAST(:sparse_json AS jsonb)) AS q(key, val)
                ) AS sparse_score
         FROM document_chunks c
         WHERE {where_sql}

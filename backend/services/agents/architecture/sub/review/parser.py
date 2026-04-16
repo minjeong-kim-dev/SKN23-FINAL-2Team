@@ -8,36 +8,59 @@ Description :
     CadDrawingData JSON(entities 배열)을 건축 검토용 구조체로 변환.
     CadDataExtractor가 출력한 handle/type/layer/bbox 기반 필드를 그대로 사용.
 
-    추출 범주:
-        walls       — POLYLINE (constant_width > 0 또는 WALL 레이어)
+    지원 엔티티 타입:
+        walls       — LWPOLYLINE/POLYLINE (constant_width > 0 또는 WALL 레이어)
+                      LINE (WALL 레이어 또는 길이 기반 추정)
+        columns     — CIRCLE (소형 원 → 기둥 추정)
+        curved_walls— ARC (곡선 벽체 또는 구조 요소)
         spaces      — HATCH (hatch_area 보유)
-        openings    — BLOCK (door/window 블록명 패턴)
+                      ELLIPSE (면적 보유 시 공간 윤곽)
+        openings    — INSERT (door/window/stair 블록명 패턴)
+                      ARC (도어스윙 패턴: 반원 또는 사분원)
         dimensions  — DIMENSION (measurement 보유)
         annotations — MTEXT / TEXT
 
     drawing_unit 변환:
         mm(기본) 기준으로 통일. cm×10, m×1000, inch×25.4, feet×304.8.
+
+Modification History :
+    - 2026-04-15 (김다빈) : 초기 구현
+    - 2026-04-15 (김다빈) : LINE/ARC/CIRCLE/ELLIPSE 처리 추가, 도어스윙 감지
 """
 
+import math
 import re
 from typing import Any
 
-# 단위별 mm 변환 계수
+# ── 단위 변환 계수 ──────────────────────────────────────────────────────────
 _UNIT_TO_MM: dict[str, float] = {
-    "mm": 1.0,
-    "cm": 10.0,
-    "m":  1000.0,
-    "inch": 25.4,
-    "feet": 304.8,
-    "unknown": 1.0,  # 단위 불명 시 그대로 사용
+    "mm":      1.0,
+    "cm":      10.0,
+    "m":       1000.0,
+    "inch":    25.4,
+    "feet":    304.8,
+    "unknown": 1.0,
 }
 
-# 문 블록명 패턴 (대소문자 무시)
-_DOOR_PATTERN  = re.compile(r"(door|문|도어|dr[-_]?)", re.IGNORECASE)
-_WIN_PATTERN   = re.compile(r"(window|창문|창호|win[-_]?|wd[-_]?)", re.IGNORECASE)
-_STAIR_PATTERN = re.compile(r"(stair|계단|st[-_]?)", re.IGNORECASE)
-# 벽체 레이어 패턴
-_WALL_LAYER    = re.compile(r"(wall|벽|WALL|W[-_])", re.IGNORECASE)
+# ── 레이어명 패턴 ───────────────────────────────────────────────────────────
+_WALL_LAYER   = re.compile(r"(wall|벽|WALL|W[-_]|구조|structural|section)", re.IGNORECASE)
+_DOOR_LAYER   = re.compile(r"(door|문|도어|dr[-_]?|opening)", re.IGNORECASE)
+_WIN_LAYER    = re.compile(r"(window|창문|창호|win[-_]?|wd[-_]?|glass|글라스)", re.IGNORECASE)
+_STAIR_LAYER  = re.compile(r"(stair|계단|st[-_]?)", re.IGNORECASE)
+_COL_LAYER    = re.compile(r"(column|기둥|col[-_]?|pillar)", re.IGNORECASE)
+_SPACE_LAYER  = re.compile(r"(hatch|해치|room|space|area|공간)", re.IGNORECASE)
+
+# ── 블록명 패턴 (INSERT) ────────────────────────────────────────────────────
+_DOOR_BLOCK   = re.compile(r"(door|문|도어|dr[-_]?)", re.IGNORECASE)
+_WIN_BLOCK    = re.compile(r"(window|창문|창호|win[-_]?|wd[-_]?)", re.IGNORECASE)
+_STAIR_BLOCK  = re.compile(r"(stair|계단|st[-_]?)", re.IGNORECASE)
+
+# 도어스윙 판별: ARC 각도 범위가 ~90° 또는 ~180°인 경우
+_DOOR_SWING_ANGLES = {90.0, 180.0}
+_DOOR_SWING_TOL    = 15.0   # ±허용 오차(°)
+
+# 기둥 판별: CIRCLE 반지름 상한 (mm 기준, 단위 변환 후)
+_COLUMN_RADIUS_MAX_MM = 500.0   # 반지름 500mm 이하 → 기둥 추정
 
 
 def _to_mm(value: float | None, factor: float) -> float | None:
@@ -46,10 +69,48 @@ def _to_mm(value: float | None, factor: float) -> float | None:
     return value * factor
 
 
+def _arc_span(start_angle: float, end_angle: float) -> float:
+    """ARC의 각도 범위(°) 계산. end < start이면 360° wrap-around 처리."""
+    span = end_angle - start_angle
+    if span <= 0:
+        span += 360.0
+    return span
+
+
+def _is_door_swing(ent: dict, factor: float) -> bool:
+    """ARC가 도어스윙 패턴인지 판별.
+    판별 기준:
+      1. 레이어명이 DOOR 패턴
+      2. 각도 범위가 90° 또는 180° (±15° 허용)
+      3. 반지름이 일반적인 문 폭 범위 (500~1500mm 변환 후)
+    """
+    layer = ent.get("layer", "")
+    if _DOOR_LAYER.search(layer):
+        return True
+
+    radius_raw = ent.get("radius") or 0
+    radius_mm  = radius_raw * factor
+    start = ent.get("start_angle") or 0
+    end   = ent.get("end_angle")   or 0
+    if not end:
+        return False
+
+    span = _arc_span(start, end)
+    for target in _DOOR_SWING_ANGLES:
+        if abs(span - target) <= _DOOR_SWING_TOL:
+            # 반지름이 문 폭 범위(500~1500mm)이면 도어스윙으로 확정
+            if 400 <= radius_mm <= 1800:
+                return True
+
+    return False
+
+
 class ArchParserAgent:
     """
     CadDrawingData JSON → ArchDrawingContext 변환기.
     ComplianceAgent가 소비할 수 있는 범주별 엔티티 목록을 반환합니다.
+
+    처리 가능한 모든 엔티티를 최대한 분류하여 정보 손실을 최소화합니다.
     """
 
     def parse(self, drawing_data: dict[str, Any]) -> dict[str, Any]:
@@ -62,41 +123,48 @@ class ArchParserAgent:
         Returns
         -------
         ArchDrawingContext dict:
-            {drawing_unit, unit_factor, walls, spaces, openings,
-             dimensions, annotations, raw_entities}
+            {drawing_unit, unit_factor,
+             walls, columns, curved_walls,
+             spaces, openings, dimensions, annotations,
+             unclassified, raw_entity_count}
         """
         unit   = drawing_data.get("drawing_unit", "unknown")
         factor = _UNIT_TO_MM.get(unit, 1.0)
         entities: list[dict] = drawing_data.get("entities", [])
 
-        walls:       list[dict] = []
-        spaces:      list[dict] = []
-        openings:    list[dict] = []
-        dimensions:  list[dict] = []
-        annotations: list[dict] = []
+        walls:        list[dict] = []
+        columns:      list[dict] = []
+        curved_walls: list[dict] = []
+        spaces:       list[dict] = []
+        openings:     list[dict] = []
+        dimensions:   list[dict] = []
+        annotations:  list[dict] = []
+        unclassified: list[dict] = []
 
         for ent in entities:
-            etype = (ent.get("type") or "").upper()
-            layer = ent.get("layer") or ""
+            etype  = (ent.get("type") or "").upper()
+            layer  = ent.get("layer") or ""
             handle = ent.get("handle") or ""
-            bbox  = ent.get("bbox")
+            bbox   = ent.get("bbox")
 
+            # ── LWPOLYLINE / POLYLINE ──────────────────────────────────────
             if etype in ("LWPOLYLINE", "POLYLINE", "2DPOLYLINE"):
-                cw = ent.get("constant_width") or 0.0
-                area = ent.get("area")
-                is_wall = (cw and cw > 0) or bool(_WALL_LAYER.search(layer))
+                cw      = ent.get("constant_width") or 0.0
+                area    = ent.get("area")
+                is_wall = bool((cw and cw > 0) or _WALL_LAYER.search(layer))
+
                 if is_wall:
                     walls.append({
-                        "handle":   handle,
-                        "layer":    layer,
-                        "bbox":     bbox,
+                        "handle":       handle,
+                        "layer":        layer,
+                        "bbox":         bbox,
                         "thickness_mm": _to_mm(cw or None, factor),
                         "length_mm":    _to_mm(ent.get("perimeter") or ent.get("length"), factor),
                         "area_mm2":     _to_mm(area, factor) if area else None,
                         "is_closed":    ent.get("is_closed", False),
+                        "source":       "polyline",
                     })
                 elif ent.get("is_closed") and area:
-                    # 닫힌 폴리라인 → 공간 윤곽으로도 처리
                     spaces.append({
                         "handle":  handle,
                         "layer":   layer,
@@ -104,27 +172,150 @@ class ArchParserAgent:
                         "area_mm2": _to_mm(area, factor),
                         "source":  "polyline",
                     })
+                else:
+                    unclassified.append({"handle": handle, "type": etype, "layer": layer, "bbox": bbox})
 
+            # ── LINE ───────────────────────────────────────────────────────
+            elif etype == "LINE":
+                length_mm = _to_mm(ent.get("length"), factor)
+                is_wall   = bool(_WALL_LAYER.search(layer))
+
+                entry = {
+                    "handle":    handle,
+                    "layer":     layer,
+                    "bbox":      bbox,
+                    "length_mm": length_mm,
+                    "start":     ent.get("start"),
+                    "end":       ent.get("end"),
+                    "angle":     ent.get("angle"),
+                    "source":    "line",
+                }
+
+                if is_wall:
+                    walls.append({**entry, "thickness_mm": None})
+                else:
+                    # 레이어 불명 LINE → unclassified로 보내되
+                    # ComplianceAgent가 길이 정보 참고 가능하도록 보존
+                    unclassified.append({**entry, "type": "LINE"})
+
+            # ── ARC ────────────────────────────────────────────────────────
+            elif etype == "ARC":
+                radius_mm = _to_mm(ent.get("radius"), factor)
+                span      = _arc_span(
+                    ent.get("start_angle") or 0,
+                    ent.get("end_angle")   or 0,
+                )
+
+                if _is_door_swing(ent, factor):
+                    openings.append({
+                        "handle":     handle,
+                        "layer":      layer,
+                        "bbox":       bbox,
+                        "category":   "door",
+                        "radius_mm":  radius_mm,
+                        "span_deg":   span,
+                        "source":     "arc_swing",
+                    })
+                elif _WALL_LAYER.search(layer):
+                    curved_walls.append({
+                        "handle":       handle,
+                        "layer":        layer,
+                        "bbox":         bbox,
+                        "radius_mm":    radius_mm,
+                        "span_deg":     span,
+                        "arc_length_mm": _to_mm(ent.get("arc_length"), factor),
+                        "source":       "arc",
+                    })
+                else:
+                    unclassified.append({
+                        "handle": handle, "type": "ARC",
+                        "layer": layer, "bbox": bbox,
+                        "radius_mm": radius_mm, "span_deg": span,
+                    })
+
+            # ── CIRCLE ─────────────────────────────────────────────────────
+            elif etype == "CIRCLE":
+                radius_mm = _to_mm(ent.get("radius"), factor) or 0.0
+
+                if _COL_LAYER.search(layer) or radius_mm <= _COLUMN_RADIUS_MAX_MM:
+                    columns.append({
+                        "handle":    handle,
+                        "layer":     layer,
+                        "bbox":      bbox,
+                        "radius_mm": radius_mm,
+                        "center":    ent.get("center"),
+                        "source":    "circle",
+                    })
+                else:
+                    unclassified.append({
+                        "handle": handle, "type": "CIRCLE",
+                        "layer": layer, "bbox": bbox, "radius_mm": radius_mm,
+                    })
+
+            # ── HATCH ──────────────────────────────────────────────────────
             elif etype == "HATCH":
                 ha = ent.get("hatch_area")
                 if ha:
                     spaces.append({
+                        "handle":        handle,
+                        "layer":         layer,
+                        "bbox":          bbox,
+                        "area_mm2":      _to_mm(ha, factor),
+                        "pattern_name":  ent.get("pattern_name"),
+                        "source":        "hatch",
+                    })
+                else:
+                    unclassified.append({"handle": handle, "type": "HATCH", "layer": layer, "bbox": bbox})
+
+            # ── ELLIPSE ────────────────────────────────────────────────────
+            elif etype == "ELLIPSE":
+                # 타원: major_axis 길이로 대략적 크기 파악
+                major = ent.get("major_axis") or {}
+                major_len_mm = _to_mm(
+                    math.hypot(major.get("x", 0), major.get("y", 0)),
+                    factor,
+                ) if major else None
+                minor_ratio  = ent.get("minor_ratio") or 1.0
+                minor_len_mm = (major_len_mm * minor_ratio) if major_len_mm else None
+
+                if _SPACE_LAYER.search(layer):
+                    spaces.append({
+                        "handle":        handle,
+                        "layer":         layer,
+                        "bbox":          bbox,
+                        "major_len_mm":  major_len_mm,
+                        "minor_len_mm":  minor_len_mm,
+                        "source":        "ellipse",
+                    })
+                elif _DOOR_LAYER.search(layer) or _WIN_LAYER.search(layer):
+                    openings.append({
                         "handle":       handle,
                         "layer":        layer,
                         "bbox":         bbox,
-                        "area_mm2":     _to_mm(ha, factor),
-                        "pattern_name": ent.get("pattern_name"),
-                        "source":       "hatch",
+                        "category":     "door" if _DOOR_LAYER.search(layer) else "window",
+                        "major_len_mm": major_len_mm,
+                        "source":       "ellipse",
+                    })
+                else:
+                    # 레이어 불명 ELLIPSE: 크기 정보와 함께 unclassified 보존
+                    unclassified.append({
+                        "handle":       handle,
+                        "type":         "ELLIPSE",
+                        "layer":        layer,
+                        "bbox":         bbox,
+                        "major_len_mm": major_len_mm,
+                        "minor_len_mm": minor_len_mm,
                     })
 
+            # ── INSERT (블록 삽입) ──────────────────────────────────────────
             elif etype == "INSERT":
-                bn = ent.get("block_name") or ""
+                bn  = ent.get("block_name") or ""
                 cat = "unknown"
-                if _DOOR_PATTERN.search(bn) or _DOOR_PATTERN.search(layer):
+                if _DOOR_BLOCK.search(bn) or _DOOR_LAYER.search(layer):
                     cat = "door"
-                elif _WIN_PATTERN.search(bn) or _WIN_PATTERN.search(layer):
+                elif _WIN_BLOCK.search(bn) or _WIN_LAYER.search(layer):
                     cat = "window"
-                elif _STAIR_PATTERN.search(bn) or _STAIR_PATTERN.search(layer):
+                elif _STAIR_BLOCK.search(bn) or _STAIR_LAYER.search(layer):
                     cat = "stair"
                 openings.append({
                     "handle":       handle,
@@ -137,21 +328,24 @@ class ArchParserAgent:
                     "scale_x":      ent.get("scale_x"),
                     "scale_y":      ent.get("scale_y"),
                     "attributes":   ent.get("attributes"),
+                    "source":       "insert",
                 })
 
+            # ── DIMENSION ──────────────────────────────────────────────────
             elif etype == "DIMENSION":
                 m = ent.get("measurement")
                 dimensions.append({
-                    "handle":       handle,
-                    "layer":        layer,
-                    "bbox":         bbox,
+                    "handle":         handle,
+                    "layer":          layer,
+                    "bbox":           bbox,
                     "measurement_mm": _to_mm(m, factor) if m is not None else None,
-                    "dim_text":     ent.get("dim_text"),
-                    "dim_type":     ent.get("dim_type"),
-                    "xline1_point": ent.get("xline1_point"),
-                    "xline2_point": ent.get("xline2_point"),
+                    "dim_text":       ent.get("dim_text"),
+                    "dim_type":       ent.get("dim_type"),
+                    "xline1_point":   ent.get("xline1_point"),
+                    "xline2_point":   ent.get("xline2_point"),
                 })
 
+            # ── TEXT / MTEXT ────────────────────────────────────────────────
             elif etype in ("TEXT", "MTEXT"):
                 annotations.append({
                     "handle":      handle,
@@ -161,13 +355,35 @@ class ArchParserAgent:
                     "text_height": ent.get("text_height"),
                 })
 
+            # ── 기타 미인식 타입 ────────────────────────────────────────────
+            else:
+                unclassified.append({
+                    "handle": handle,
+                    "type":   etype,
+                    "layer":  layer,
+                    "bbox":   bbox,
+                })
+
         return {
-            "drawing_unit": unit,
-            "unit_factor":  factor,
-            "walls":        walls,
-            "spaces":       spaces,
-            "openings":     openings,
-            "dimensions":   dimensions,
-            "annotations":  annotations,
-            "raw_entity_count": len(entities),
+            "drawing_unit":       unit,
+            "unit_factor":        factor,
+            "walls":              walls,
+            "columns":            columns,
+            "curved_walls":       curved_walls,
+            "spaces":             spaces,
+            "openings":           openings,
+            "dimensions":         dimensions,
+            "annotations":        annotations,
+            "unclassified":       unclassified,
+            "raw_entity_count":   len(entities),
+            "classified_summary": {
+                "walls":        len(walls),
+                "columns":      len(columns),
+                "curved_walls": len(curved_walls),
+                "spaces":       len(spaces),
+                "openings":     len(openings),
+                "dimensions":   len(dimensions),
+                "annotations":  len(annotations),
+                "unclassified": len(unclassified),
+            },
         }

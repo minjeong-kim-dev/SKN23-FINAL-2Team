@@ -48,6 +48,9 @@ _CANDIDATE_PER_QUERY = 10
 # Reranker 최대 입력 후보 수
 _MAX_RERANK_POOL = 120
 
+# DB에 저장된 건축 도메인 값 (document_chunks.domain 컬럼 기준)
+_ARCH_DB_DOMAINS = ["건축", "건축 시방서"]
+
 # ── 건축 도메인 고정 서브쿼리 ────────────────────────────────────────────────
 # 단일 쿼리로 놓치기 쉬운 건축법 법규 카테고리를 보완합니다.
 ARCH_SUB_QUERIES: list[str] = [
@@ -167,14 +170,18 @@ class ArchRagEngine:
         org_id: str | None,
         limit: int,
     ) -> list:
-        """단일 쿼리 → 영구 + 임시 하이브리드 검색 (Reranker 없이 RRF까지)."""
+        """단일 쿼리 → 영구 + 임시 하이브리드 검색 (Reranker 없이 RRF까지).
+
+        영구 시방서는 _ARCH_DB_DOMAINS(건축, 건축 시방서)를 병렬 검색합니다.
+        """
         tasks_inner = [
             vector_service.hybrid_search_permanent_chunks(
                 self.db, query,
                 document_id=document_id,
-                domain="arch",
+                domain=domain,
                 limit=limit,
             )
+            for domain in _ARCH_DB_DOMAINS
         ]
         if spec_guid and org_id:
             tasks_inner.append(
