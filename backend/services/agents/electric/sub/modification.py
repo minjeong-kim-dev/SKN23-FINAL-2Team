@@ -36,6 +36,9 @@ class ModificationAgent:
         return fixes
 
     def _calculate_new_position(self, violation, current_pos):
+        if not current_pos:
+            return {"action": "ERROR", "reason": "현재 도면에서 해당 설비의 좌표를 찾을 수 없음"}
+        
         try:
             req_val = float(violation.get("required_value", "0").replace("mm", ""))
             cur_val = float(violation.get("current_value", "0").replace("mm", ""))
