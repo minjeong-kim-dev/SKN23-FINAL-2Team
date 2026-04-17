@@ -28,7 +28,7 @@ from backend.services.agents.common.multi_object_mapper import (
     find_best_match,
     llm_fallback_resolver,
 )
-from backend.services.agents.piping.schemas import PIPING_SUB_AGENT_TOOLS
+from backend.services.agents.common.tools.piping_tools import PIPING_SUB_AGENT_TOOLS
 from backend.services.agents.piping.sub.mapping import MappingAgent
 from backend.services.agents.piping.workflow_handler import PipingWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
