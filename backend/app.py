@@ -11,6 +11,7 @@ Modification History :
     - 2026-04-13 (김다빈) : WebSocket 릴레이 구현, import 정리
     - 2026-04-13 (양창일) : session_api 등록 및 머지 충돌 정리
     - 2026-04-15 (김지우) : WebSocket 라우터 등록
+    - 2026-04-17 (김지우) : redis 서버 연결 확인 테스트 코드 추가
 """
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
@@ -22,6 +23,7 @@ from backend.api.routers import (
     license_api
 )
 from backend.workers.scheduler import setup_scheduler
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -51,3 +53,14 @@ app.include_router(license_api.router, prefix="/api/v1/licenses", tags=["license
 
 # 2. WebSocket 라우터 등록 (prefix 없이 직접 연결)
 app.include_router(websocket.router)
+
+
+# Redis 와 연결 잘되었는지 테스트 코드 (삭제해두댐 ~)
+import redis
+
+try:
+    r = redis.Redis(host='localhost', port=6379, db=0)
+    if r.ping():
+        print("Redis 서버 연결 성공하심 ㅊㅊ")
+except Exception as e:
+    print(f"Redis 연결 실패 따잇 : {e}")
