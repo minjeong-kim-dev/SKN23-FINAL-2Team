@@ -11,14 +11,17 @@ Modification History :
     - 2026-04-14 (양창일) : LangGraph review graph 호출 구조로 변경
     - 2026-04-14 (양창일) : db 인자와 state 기반 실행을 함께 유지하도록 충돌 해결
     - 2026-04-17 (김지우) : WebSocket 실시간 중계를 위한 run_stream 메서드 및 전기 도메인 추가
+    - 2026-04-17 (김지우) : 도메인 통합
 """
 from __future__ import annotations
 from typing import Any
 
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
-from backend.services.graph.piping_review_graph import piping_review_graph
 from backend.services.graph.review_graph import review_graph
+
+from backend.services.graph.piping_review_graph import piping_review_graph
 from backend.services.graph.electric_review_graph import electric_graph
+
 from backend.services.graph.state import AgentState
 
 class AgentService:
@@ -90,7 +93,7 @@ class AgentService:
     def _get_domain_graph(self, domain):
         if domain == "pipe": return piping_review_graph
         if domain == "elec": return electric_graph
-        return review_graph
+        return review_graph # 소방, 건축은 파일 없어서 공통 로직 사용
 
     def _format_result(self, domain, result_state, payload):
         return {
