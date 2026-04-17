@@ -32,6 +32,7 @@ langgraph==0.2.34
 langgraph-checkpoint==2.1.2
 langgraph-sdk==0.1.35
 langsmith==0.1.147
+langfuse==2.53.5
 openai==1.45.0
 tiktoken==0.7.0
 

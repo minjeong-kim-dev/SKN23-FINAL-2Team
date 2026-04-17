@@ -4,10 +4,11 @@ import useAgentStore from '../store/agentStore'; // Zustand 스토어 (가정)
 
 export const useSocket = () => {
   const ws = useRef<WebSocket | null>(null);
-  
+
   // 스토어에서 상태 업데이트 함수들 가져오기 (예시)
   const setAnalyzing = useAgentStore((state) => state.setAnalyzing);
   const setReviewResults = useAgentStore((state) => state.setReviewResults);
+  const addMessage = useAgentStore((state) => state.addMessage);
 
   useEffect(() => {
     // 1. 파이썬 서버의 'ui' 채널로 웹소켓 연결
@@ -23,12 +24,19 @@ export const useSocket = () => {
       console.log('[React] 수신된 메시지:', data);
 
       switch (data.action) {
+        case 'CHAT_RESPONSE': // ✨ 케이스 추가!
+          // Zustand 스토어의 messages 배열에 AI의 답변 추가
+          addMessage({
+            id: Date.now().toString(),
+            sender: 'agent',
+            text: data.message,
+          });
+          break;
+
         case 'ANALYSIS_STARTED':
-          // 로딩 스피너 켜기
           setAnalyzing(true);
           break;
         case 'REVIEW_RESULT_UI':
-          // 분석 결과 데이터 스토어에 저장 및 로딩 끄기
           setReviewResults(data.payload);
           setAnalyzing(false);
           break;

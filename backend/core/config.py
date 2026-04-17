@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     REDIS_DB: int = 0
     REDIS_PASSWORD: str | None = None
 
+    # OpenAI 설정 추가 (테스트용)
+    OPENAI_API_KEY: str | None = None
+    OPENAI_MODEL_NAME: str = "gpt-4.1-mini"  # 기본값 설정
+
     @property
     def REDIS_URL(self) -> str:
         if self.REDIS_PASSWORD:

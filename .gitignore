@@ -28,7 +28,7 @@ dist-ssr
 
 .env
 skn23-2team-key.pem
-
+dump.rdb
 
 
 # --- Visual Studio 관련 ---
