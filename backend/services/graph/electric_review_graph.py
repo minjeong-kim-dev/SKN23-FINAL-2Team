@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from backend.core.config import settings
 from backend.services.graph.state import AgentState, ReviewResult
-from backend.services.agents.electric.electric_tools import ELECTRIC_TOOLS
+from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
 from backend.services.graph.nodes.electric_review_node import mapping_node, modification_node
 
 # LLM 초기화 및 도구 바인딩
