@@ -14,8 +14,10 @@ Modification History :
     - 2026-04-14 (양창일) : agent execute 가 LangGraph review workflow 를 호출하도록 수정
     - 2026-04-14 (양창일) : fixes confirm 및 pending_fixes 응답을 유지하도록 충돌 해결
     - 2026-04-15 (양창일) : TEXT 메모리 구조에 맞게 laws 영속 저장 전제를 제거
+    - 2026-04-17 (김민정) : KPI 지표 측정(eval_tracker) 연동
 """
 
+import time
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -42,6 +44,7 @@ from backend.services.state_service import (
     push_recent_chat_history,
     save_agent_state,
 )
+from backend.services.evaluation import eval_tracker
 
 router = APIRouter()
 agent_service = AgentService()
@@ -137,11 +140,22 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
             active_object_ids=active_object_ids,
         )
 
+        # KPI 측정을 위한 시작 시간 기록 및 분석 결과 지표를 Langfuse로 전송
+        start_time = time.time()
         result = await agent_service.run(
             body.domain,
             state,
             normalized_payload,
             db=db,
+        )
+
+        # KPI 지표 기록
+        await eval_tracker.track_cad_review_metrics(
+            session_id=body.session_id,
+            domain=body.domain,
+            agent_result=result,
+            start_time=start_time,
+            drawing_data=runtime_drawing_data
         )
         state = apply_agent_execution_result(state, result)
 
