@@ -7,12 +7,12 @@ Description : review_agent_node 와 memory_summary_node 를 실제 LangGraph 워
 Modification History :
     - 2026-04-14 (양창일) : review_agent_node 연결용 공통 LangGraph 추가
     - 2026-04-15 (양창일) : 메모리 요약 노드를 후속 단계로 연결
-<<<<<<< HEAD
+
     - 2026-04-17 (김지우) : 4개 도메인(electric, piping, architecture, fire)의 LangGraph 워크플로우를 조립하는 메인 그래프 빌더
-=======
+
     - 2026-04-17 (송주엽) : build_review_graph 파라미터화 — 배관 그래프 통합
                             piping_review_graph를 이 파일에서 함께 생성
->>>>>>> b187e796ff3094310331437211260f1fe66ac1e2
+
 """
 
 from typing import Callable
