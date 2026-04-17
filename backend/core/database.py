@@ -7,15 +7,19 @@ Description : SQLAlchemy 설정 및 DB 세션 생성기
 Modification History :
     - 2026-04-07 (김지우) : DB 연결 및 개설
     - 2026-04-07 (김민정) : SSH 터널링 기능 추가 및 로컬 개발 환경 대응
+    - 2026-04-17 (김지우) : 동기 세션을 비동기로 전환 및 URL 파싱 순서 수정
 """
 import os
-from sqlalchemy import create_engine
+
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
+
 from backend.core.config import settings
 
 # --- SSH 터널링 초기화 (API-05 연동 및 로컬 개발 대응) ---
 tunnel = None
+# 1. 기본 DB URL을 먼저 가져옵니다.
 db_url = settings.DATABASE_URL
 
 # USE_SSH_TUNNEL=True
@@ -45,19 +49,27 @@ if settings.USE_SSH_TUNNEL:
         except Exception as e:
             print(f"SSH 터널 시작 실패: {e}")
 
-# 1. AWS RDS(또는 로컬 SSH 터널)로 가는 엔진(통로) 생성
-engine = create_engine(db_url)
+# 2. SSH 터널링이 모두 끝난 최종 db_url을 비동기(asyncpg)용으로 변환합니다.
+async_db_url = db_url.replace("postgresql://", "postgresql+asyncpg://")
 
-# 2. 데이터를 주고받는 창구(Session) 설정
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+# 3. 비동기 엔진(통로) 생성
+engine = create_async_engine(async_db_url, echo=False)
 
-# 3. DB 모델들의 부모 클래스
+# 4. 비동기 세션 설정
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine,
+    class_=AsyncSession
+)
+
+# 5. DB 모델들의 부모 클래스
 Base = declarative_base()
 
-# 4. FastAPI에서 DB 세션을 안전하게 사용하기 위한 도구 (의존성 주입용)
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+# 6. FastAPI에서 DB 세션을 안전하게 사용하기 위한 비동기 제너레이터
+async def get_db():
+    async with SessionLocal() as db:
+        try:
+            yield db
+        finally:
+            await db.close()
