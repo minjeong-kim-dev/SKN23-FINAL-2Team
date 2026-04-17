@@ -1,11 +1,10 @@
 """
 File    : backend/api/routers/websocket.py
 Author  : 김지우
-Description : CAD ↔ Backend(Agent) ↔ UI 실시간 연동 및 도메인 에이전트 실행
+Description : 4대 도메인(전기, 배관, 건축, 소방) 통합 Dispatcher 및 실시간 연동
 
 Modification History :
-    - 2026-04-17 (김지우) : 도메인별(electric/sub/...) DrawingAgent 경로 수정
-    - 2026-04-17 (김지우) : AgentService 스트리밍 연동 및 Redis 기반 도면 데이터 로드 아키텍처 반영
+    - 2026-04-17 (김지우) : 4개 도메인 Translator(DrawingAgent/ActionAgent) 통합 매핑 및 연동
 """
 
 import json
@@ -14,11 +13,22 @@ from backend.core.socket_manager import manager
 from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 
-# 도메인별 명령어 변환기 임포트
+# --- [1] 도메인별 명령어 변환기 임포트 ---
 from backend.services.agents.electric.sub.drawing import DrawingAgent as ElectricDrawingAgent
+from backend.services.agents.piping.sub.action import ActionAgent as PipingActionAgent
+from backend.services.agents.architecture.sub.action import ActionAgent as ArchActionAgent
+from backend.services.agents.fire.sub.action import ActionAgent as FireActionAgent
 
 router = APIRouter()
 agent_service = AgentService()
+
+# --- [2] 도메인별 Translator 매핑 딕셔너리 ---
+TRANSLATORS = {
+    "elec": ElectricDrawingAgent,
+    "pipe": PipingActionAgent,
+    "arch": ArchActionAgent,
+    "fire": FireActionAgent
+}
 
 @router.websocket("/ws/{client_type}")
 async def websocket_endpoint(websocket: WebSocket, client_type: str):
@@ -29,61 +39,49 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
             data = await websocket.receive_json()
             action = data.get("action", "")
             domain = data.get("domain", "elec")
-            session_id = data.get("session_id") # React가 보내준 세션 ID
+            session_id = data.get("session_id")
 
-            # 1. 도면 분석 요청 처리 (사용자가 UI에서 버튼 클릭 시)
             if action == "REQUEST_REVIEW":
                 if not session_id:
-                    await manager.send_to_group({"action": "ERROR", "message": "session_id가 없습니다."}, "ui")
+                    await manager.send_to_group({"action": "ERROR", "message": "session_id 누락"}, "ui")
                     continue
 
                 await manager.send_to_group({"action": "REVIEW_PROGRESS", "status": "START", "domain": domain}, "ui")
                 
-                # A. Redis에서 도면 데이터 꺼내오기 (UI에서 무거운 데이터 핑퐁 금지)
+                # Redis에서 도면 데이터 로드
                 cache_key = f"drawing:{session_id}"
                 cad_data_json = await cad_service.redis.get(cache_key)
-                
                 if not cad_data_json:
-                    await manager.send_to_group({"action": "ERROR", "message": "캐시된 도면 데이터가 없거나 만료되었습니다."}, "ui")
+                    await manager.send_to_group({"action": "ERROR", "message": "캐시 데이터 만료"}, "ui")
                     continue
-                    
                 drawing_data = json.loads(cad_data_json)
 
-                # B. AgentService 실행을 위한 Payload 구성
-                initial_state = {
-                    "messages": [],
-                    "retry_count": 0,
-                    "session_meta": {"session_id": session_id}
-                }
-                payload = {
-                    "drawing_data": drawing_data,
-                    "user_request": data.get("user_request", "법규 검토를 수행해줘")
-                }
+                # AgentService 실행 준비
+                initial_state = {"messages": [], "retry_count": 0, "session_meta": {"session_id": session_id}}
+                payload = {"drawing_data": drawing_data, "user_request": data.get("user_request", "검토 수행")}
 
-                # C. AgentService를 통한 스트리밍 실행 (중앙 통제)
+                # AgentService 스트리밍 실행
                 async for event in agent_service.run_stream(domain, initial_state, payload):
                     if event["status"] == "progress":
                         await manager.send_to_group({
-                            "action": "REVIEW_PROGRESS",
-                            "node": event["node"],
-                            "step": event["step"]
+                            "action": "REVIEW_PROGRESS", "node": event["node"], "step": event["step"]
                         }, "ui")
                     
                     elif event["status"] == "complete":
                         final_state = event["final_state"]
-                        review_result = final_state.get("review_result", {})
                         pending_fixes = final_state.get("pending_fixes", [])
 
-                        # D. 도메인별 Translator 처리 (C# 명령어로 변환)
-                        cad_commands = "{}"
-                        if domain == "elec":
-                            translator = ElectricDrawingAgent()
-                            cad_commands = translator.generate_command(pending_fixes)
+                        # --- [3] 핵심: 도메인에 맞는 변환기 자동 선택 및 실행 ---
+                        # 만약 알 수 없는 도메인이 들어오면 기본값으로 전기를 사용합니다. (여기 수정할 예정. 일단 테스트용 확인 후)
+                        translator_cls = TRANSLATORS.get(domain, ElectricDrawingAgent)
+                        translator = translator_cls()
+                        
+                        # 파이썬은 위치 인자로 값을 넘기므로, 내부 변수명이 pending_fixes든 modifications든 정상 작동합니다.
+                        cad_commands = translator.generate_command(pending_fixes)
 
-                        # E. 검토 완료: UI에는 리포트를, CAD에는 수정 명령을 전송
                         await manager.send_to_group({
                             "action": "REVIEW_COMPLETED",
-                            "result": review_result,
+                            "result": final_state.get("review_result", {}),
                             "fixes": pending_fixes
                         }, "ui")
 
@@ -92,10 +90,9 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                             "commands": json.loads(cad_commands)
                         }, "cad")
 
-            # 2. 기존 릴레이 로직 (UI ↔ CAD)
+            # UI ↔ CAD 릴레이 로직
             elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
                 await manager.send_to_group(data, "cad")
-
             elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT"):
                 await manager.send_to_group(data, "ui")
 
