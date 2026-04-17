@@ -74,6 +74,42 @@ class AgentService:
             "final_state": final_state
         }
 
+
+    async def chat(self, domain: AgentDomain, session_id: str, user_text: str) -> str:
+        """사용자의 일반 질문을 sLLM에 전달하고 텍스트 답변만 반환합니다."""
+        if domain not in AGENT_DOMAINS:
+            return "알 수 없는 도메인입니다."
+
+        try:
+            graph = self._get_domain_graph(domain)
+            
+            # 채팅용 가벼운 State 구성
+            chat_state = {
+                "messages": [("user", user_text)], 
+                "retry_count": 0,
+                "session_meta": {"session_id": session_id, "domain_type": domain},
+                "user_request": user_text,
+                "drawing_data": {}, # 도면 분석이 아니므로 비워둠
+                "retrieved_laws": [],
+                "pending_fixes": []
+            }
+            
+            # 그래프 동기 실행 (스트리밍 없이 답변만 뚝딱 생성)
+            result = await graph.ainvoke(chat_state)
+            
+            # LangGraph 결과물에서 최종 메시지만 추출
+            # (지우님의 AgentState 구조에 맞춰져 있습니다)
+            review_result = result.get("review_result", {})
+            ai_response = review_result.get("final_message", "죄송합니다. 답변을 생성하지 못했습니다.")
+            
+            return ai_response
+            
+        except Exception as e:
+            print(f"[LLM Error in chat] {str(e)}")
+            return "AI 모델(sLLM)과 통신하는 중 문제가 발생했습니다."
+
+
+
     # --- 내부 헬퍼 메서드 ---
     def _build_initial_state(self, domain, state, payload) -> AgentState:
         return {

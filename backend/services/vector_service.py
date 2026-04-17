@@ -8,6 +8,7 @@ Modification History :
     - 2026-04-14 (김지우) : Dense + Sparse RRF 하이브리드 검색 초기 구현
     - 2026-04-15 (김다빈) : BGE Reranker 추가 — RRF 이후 Cross-Encoder 재정렬 단계 도입
                            hybrid_search_*_with_rerank() 함수 추가 (기존 함수 호환 유지)
+    - 2026-04-17 (김지우) : _sparse_score_subquery함수에 대해 상수 관리로 변경 (가독성 위함))
 """
 
 import asyncio
@@ -117,14 +118,14 @@ def search_permanent_chunks(
 # Sparse 검색 (JSONB 내적 기반)
 # ──────────────────────────────────────────────
 
-def _sparse_score_subquery() -> str:
+def _sparse_score_subquery(table_alias: str = 'c') -> str:
     """쿼리 sparse 벡터와 저장된 JSONB sparse 벡터의 내적(dot product) SQL 조각.
     CAST(:sparse_json AS jsonb) 사용 — SQLAlchemy text()에서 ::jsonb 캐스트는
     파라미터 바인딩(:)과 충돌하므로 CAST() 문법으로 대체.
     """
-    return """(
+    return f"""(
         SELECT COALESCE(
-            SUM((q.val::float) * COALESCE((c.sparse_embedding ->> q.key)::float, 0)),
+            SUM((q.val::float) * COALESCE(({table_alias}.sparse_embedding ->> q.key)::float, 0)),
             0
         )
         FROM jsonb_each_text(CAST(:sparse_json AS jsonb)) AS q(key, val)
