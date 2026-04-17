@@ -17,9 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
-from backend.services.graph.review_graph import review_graph
-
-from backend.services.graph.piping_review_graph import piping_review_graph
+from backend.services.graph.review_graph import review_graph, piping_review_graph
 from backend.services.graph.electric_review_graph import electric_graph
 
 from backend.services.graph.state import AgentState

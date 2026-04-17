@@ -7,12 +7,24 @@ Description : review_agent_node 와 memory_summary_node 를 실제 LangGraph 워
 Modification History :
     - 2026-04-14 (양창일) : review_agent_node 연결용 공통 LangGraph 추가
     - 2026-04-15 (양창일) : 메모리 요약 노드를 후속 단계로 연결
+<<<<<<< HEAD
     - 2026-04-17 (김지우) : 4개 도메인(electric, piping, architecture, fire)의 LangGraph 워크플로우를 조립하는 메인 그래프 빌더
+=======
+    - 2026-04-17 (송주엽) : build_review_graph 파라미터화 — 배관 그래프 통합
+                            piping_review_graph를 이 파일에서 함께 생성
+>>>>>>> b187e796ff3094310331437211260f1fe66ac1e2
 """
+
+from typing import Callable
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
+
+from backend.services.graph.nodes.memory_summary_node import memory_summary_node
+from backend.services.graph.nodes.piping_review_node import piping_review_node
+from backend.services.graph.nodes.review_agent_template import review_agent_node
+    
 from backend.services.graph.state import AgentState
 from backend.services.graph.nodes.memory_summary_node import memory_summary_node
 from backend.services.graph.nodes.review_agent_template import review_agent_node as template_node
@@ -26,6 +38,7 @@ from backend.services.graph.nodes.electric_review_node import (
 )
 # 전기 도구는 그래프 빌더에서 직접 사용하므로 임포트 유지
 from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
+
 
 # 배관(pipe) 전용 노드
 from backend.services.graph.nodes.piping_review_node import piping_review_node as pipe_agent
@@ -48,6 +61,13 @@ def build_standard_graph(agent_fn):
     
     workflow.add_edge(START, "review_node")
     workflow.add_edge("review_node", "memory_summary_node")
+
+def build_review_graph(node_fn: Callable = review_agent_node):
+    workflow = StateGraph(AgentState)
+    workflow.add_node("domain_node", node_fn)
+    workflow.add_node("memory_summary_node", memory_summary_node)
+    workflow.add_edge(START, "domain_node")
+    workflow.add_edge("domain_node", "memory_summary_node")
     workflow.add_edge("memory_summary_node", END)
     return workflow.compile()
 
@@ -79,11 +99,5 @@ def build_electric_graph():
     workflow.add_edge("modification", END)
     return workflow.compile()
 
-# 도메인 4종 최종 그래프 생성
-electric_graph = build_electric_graph()
-piping_review_graph = build_standard_graph(pipe_agent)
-arch_review_graph = build_standard_graph(template_node)
-fire_review_graph = build_standard_graph(template_node)
-
-# 하위 호환용 기본 그래프
-review_graph = arch_review_graph
+review_graph = build_review_graph()
+piping_review_graph = build_review_graph(node_fn=piping_review_node)
