@@ -28,12 +28,13 @@ logger = logging.getLogger(__name__)
 # ==========================================
 # 1. LLM 및 시스템 프롬프트 초기화
 # ==========================================
+# ✨ 수정: vLLM URL 제거하고 로컬 테스트용 OpenAI 세팅으로 변경
 tool_enabled_llm = (
     ChatOpenAI(
-        model="qwen3.5-27b-qlora",
+        model="gpt-4o-mini",  # 로컬 테스트용 OpenAI 모델
         temperature=0,
-        base_url=settings.VLLM_SERVER_URL,
-        api_key=settings.VLLM_API_KEY,
+        api_key=settings.OPENAI_API_KEY, # 로컬 테스트용 키 사용
+        # base_url=settings.VLLM_SERVER_URL, # 주석 처리
     )
     .bind_tools(ELECTRIC_TOOLS)
     .with_retry(stop_after_attempt=3)
@@ -41,10 +42,9 @@ tool_enabled_llm = (
 
 structured_llm = (
     ChatOpenAI(
-        model="qwen3.5-27b-qlora",
+        model="gpt-4o-mini",
         temperature=0,
-        base_url=settings.VLLM_SERVER_URL,
-        api_key=settings.VLLM_API_KEY,
+        api_key=settings.OPENAI_API_KEY,
     )
     .with_structured_output(ReviewResult)
     .with_retry(stop_after_attempt=3)
@@ -52,20 +52,26 @@ structured_llm = (
 
 SYSTEM_PROMPT = """
 너는 전기 도면 법규 검토 전문가다.
-도면의 전력망 토폴로지와 부하 데이터를 기반으로 KEC 규정을 검토한다.
+도면의 전력망 토폴로지와 부하 데이터를 기반으로 KEC 규정과 사용자 시방서를 검토한다.
 필요 시 도구를 호출하여 전압강하, 이격거리, 허용전류를 계산하라.
 """
 
 def build_context_prompt(state: AgentState) -> str:
     drawing_data = json.dumps(state.get("drawing_data", {}), ensure_ascii=False)
-    return f"[사용자 요청]\n{state.get('user_request', '')}\n\n[도면 데이터]\n{drawing_data}"
+    
+    # ✨ 추가: 앞서 RAG에서 찾아온 시방서 데이터를 텍스트로 합쳐서 프롬프트에 주입
+    retrieved_specs = state.get("retrieved_specs", [])
+    spec_text = "\n".join([f"- {spec.get('content')}" for spec in retrieved_specs]) if retrieved_specs else "적용된 시방서 없음 (기본 법규만 적용)"
+    
+    return f"[사용자 요청]\n{state.get('user_request', '')}\n\n[시방서 및 규정]\n{spec_text}\n\n[도면 데이터]\n{drawing_data}"
 
 # ==========================================
 # 2. 서브 에이전트 인스턴스화
 # ==========================================
 mapping_agent = MappingAgent()
 search_agent = SearchAgent(db_conn=None) 
-law_agent = LawAgent(llm_client=None)    
+# ✨ 수정: llm_client 인자 제거 (시그니처 불일치 해결)
+law_agent = LawAgent()    
 mod_agent = ModificationAgent(llm_client=None)
 drawing_agent = DrawingAgent()
 
@@ -125,11 +131,9 @@ async def finalize_node(state: AgentState) -> Dict[str, Any]:
 async def modification_node(state: AgentState) -> Dict[str, Any]:
     """위반 사항을 분석하여 PendingFix 규격으로 대안 생성"""
     review_result = state.get("review_result", {})
-    equipments = state.get("drawing_data", {}).get("equipments", {}) 
     
     pending_fixes = []
     for idx, violation in enumerate(review_result.get("violations", [])):
-        # 임시 처리 (실제 로직 적용 시 수정)
         fix_calc = {"action": "MOVE", "new_coordinates": {}}
         
         pending_fixes.append({
@@ -162,7 +166,7 @@ async def law_check_node(state: AgentState) -> Dict[str, Any]:
 
     for target_id, eq_data in equipments.items():
         layout_str = json.dumps(eq_data, ensure_ascii=False)
-        violations = law_agent.check_compliance(target_id, spec_context, layout_str)
+        violations = await law_agent.check_compliance(target_id, spec_context, layout_str)
         if violations:
             all_violations.extend(violations)
 

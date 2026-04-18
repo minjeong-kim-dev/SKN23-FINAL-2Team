@@ -11,6 +11,7 @@ Modification History :
     - 2026-04-15 (김다빈) : CAD_DATA_READY WebSocket 추가
     - 2026-04-16 (김지우) : C# AutoCAD 플러그인과 통신하여 데이터를 받고 하이브리드 저장소 캐싱
     - 2026-04-17 (김지우) : AI 분석 로직 제거 (UI의 WebSocket 트리거 방식으로 흐름 일원화)
+    - 2026-04-18 (김지우) : active_object_ids 추출 및 WebSocket 페이로드에 포함
 """
 
 import logging
@@ -30,7 +31,9 @@ async def analyze_cad(payload: dict, background_tasks: BackgroundTasks):
     수신된 데이터는 Redis에 캐싱되고 S3에 저장되며, UI에 완료 알림을 보냅니다.
     """
     action = payload.get("action")
-    cad_data = payload.get("payload")  # C#에서 보낸 실제 데이터 뭉치
+    raw_payload = payload.get("payload") or {}
+    cad_data = raw_payload.get("drawing_data") or raw_payload 
+    active_object_ids = raw_payload.get("active_object_ids", [])
     session_id = payload.get("session_id")
 
     # 1. 유효성 검사
@@ -54,6 +57,7 @@ async def analyze_cad(payload: dict, background_tasks: BackgroundTasks):
                 "action": "CAD_DATA_READY",
                 "session_id": session_id,
                 "entity_count": entity_count,
+                "payload": {"active_object_ids": active_object_ids},
             },
             "ui",
         )

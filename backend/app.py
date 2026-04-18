@@ -24,6 +24,9 @@ from backend.api.routers import (
 )
 from backend.workers.scheduler import setup_scheduler
 
+import warnings # 경고 로그 없앰
+warnings.filterwarnings("ignore", category=FutureWarning)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

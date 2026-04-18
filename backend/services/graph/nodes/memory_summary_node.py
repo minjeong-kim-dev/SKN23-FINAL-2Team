@@ -65,12 +65,18 @@ async def summarize_oldest_turn(llm: ChatOpenAI, oldest_turn_text: str) -> str:
 
 
 async def memory_summary_node(state: AgentState) -> AgentState:
-    llm = ChatOpenAI(
-        model="qwen3.5-27b-qlora",
-        temperature=0,
-        base_url=settings.VLLM_SERVER_URL,
-        api_key=settings.VLLM_API_KEY,
+    # llm = ChatOpenAI(
+    #     model="qwen3.5-27b-qlora",
+    #     temperature=0,
+    #     base_url=settings.VLLM_SERVER_URL,
+    #     api_key=settings.VLLM_API_KEY,
+    # )
+    llm = ChatOpenAI(  
+        model=settings.OPENAI_MODEL_NAME, 
+        api_key=settings.OPENAI_API_KEY,
+        temperature=0
     )
+        
 
     summary_text = (state.get("summary_text") or "").strip()
     recent_chat = (state.get("recent_chat") or "").strip()

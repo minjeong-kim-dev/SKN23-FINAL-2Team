@@ -3,6 +3,9 @@ File    : backend/services/llm_service.py
 Author  : 김지우
 Date    : 2026-04-14
 Description : 로컬/원격 서빙 중인 Qwen(sLLM) 모델과의 통신을 담당하는 통합 인터페이스
+
+Modified: 
+    - 2026-04-19 : 로컬 테스트를 위해 openai gpt 이용하도록 변경 (기존꺼 주석처리) 
 """
 import httpx
 import json
@@ -23,15 +26,18 @@ async def generate_answer(
     - response_format 제공 시: JSON 파싱된 dict를 반환합니다.
     - 그 외: 응답 content 문자열을 반환합니다.
     """
-    url = f"{settings.LLM_ENDPOINT_URL}/v1/chat/completions"
+    # url = f"{settings.LLM_ENDPOINT_URL}/v1/chat/completions" # 런팟에 배포시 주석 해제
+    url = "https://api.openai.com/v1/chat/completions" # 로컬에서 테스트시 사용 (openai gpt 이용)
 
     headers = {
-        "Authorization": f"Bearer {settings.LLM_API_KEY}",
+        # "Authorization": f"Bearer {settings.LLM_API_KEY}", # 런팟에 배포시 주석 해제
+        "Authorization": f"Bearer {settings.OPENAI_API_KEY}", # 로컬에서 테스트시 사용 (openai gpt 이용)
         "Content-Type": "application/json",
     }
 
     payload: dict = {
-        "model": settings.LLM_MODEL_NAME,
+        # "model": settings.LLM_MODEL_NAME, # 런팟에 배포시 주석 해제
+        "model": "gpt-4o-mini", # 로컬에서 테스트시 사용 (openai gpt 이용)
         "messages": messages,
         "temperature": temperature,
         "max_tokens": 2048,

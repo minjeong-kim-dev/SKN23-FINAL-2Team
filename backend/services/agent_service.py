@@ -12,13 +12,14 @@ Modification History :
     - 2026-04-14 (양창일) : db 인자와 state 기반 실행을 함께 유지하도록 충돌 해결
     - 2026-04-17 (김지우) : WebSocket 실시간 중계를 위한 run_stream 메서드 및 전기 도메인 추가
     - 2026-04-17 (김지우) : 도메인 통합
+    - 2026-04-18 (김지우) : state에 retrieved_specs(하이브리드 시방서 결과) 주입 추가
 """
+
 from __future__ import annotations
 from typing import Any
 
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
-from backend.services.graph.review_graph import review_graph, piping_review_graph
-from backend.services.graph.electric_review_graph import electric_graph
+from backend.services.graph.review_graph import review_graph, piping_review_graph, electric_graph
 
 from backend.services.graph.state import AgentState
 
@@ -56,7 +57,6 @@ class AgentService:
 
         final_state = graph_state
 
-        # LangGraph의 각 노드가 끝날 때마다 상태를 yield (방출)
         async for event in graph.astream(graph_state):
             for node_name, state_values in event.items():
                 final_state.update(state_values)
@@ -66,7 +66,6 @@ class AgentService:
                     "step": state_values.get("current_step", "")
                 }
 
-        # 전체 실행이 끝나면 최종 결과를 yield
         yield {
             "status": "complete",
             "final_state": final_state
@@ -81,22 +80,19 @@ class AgentService:
         try:
             graph = self._get_domain_graph(domain)
             
-            # 채팅용 가벼운 State 구성
             chat_state = {
                 "messages": [("user", user_text)], 
                 "retry_count": 0,
                 "session_meta": {"session_id": session_id, "domain_type": domain},
                 "user_request": user_text,
-                "drawing_data": {}, # 도면 분석이 아니므로 비워둠
+                "drawing_data": {}, 
                 "retrieved_laws": [],
+                "retrieved_specs": [], 
                 "pending_fixes": []
             }
             
-            # 그래프 동기 실행 (스트리밍 없이 답변만 뚝딱 생성)
             result = await graph.ainvoke(chat_state)
             
-            # LangGraph 결과물에서 최종 메시지만 추출
-            # (지우님의 AgentState 구조에 맞춰져 있습니다)
             review_result = result.get("review_result", {})
             ai_response = review_result.get("final_message", "죄송합니다. 답변을 생성하지 못했습니다.")
             
@@ -107,7 +103,6 @@ class AgentService:
             return "AI 모델(sLLM)과 통신하는 중 문제가 발생했습니다."
 
 
-
     # --- 내부 헬퍼 메서드 ---
     def _build_initial_state(self, domain, state, payload) -> AgentState:
         return {
@@ -116,6 +111,8 @@ class AgentService:
             "user_request": str(payload.get("message") or payload.get("user_request") or state.get("user_request") or ""),
             "drawing_data": payload.get("drawing_data") or state.get("drawing_data") or {},
             "retrieved_laws": payload.get("retrieved_laws") or state.get("retrieved_laws") or [],
+            # ✨ agent_api.py에서 하이브리드 검색 후 넘겨준 시방서 결과 매핑
+            "retrieved_specs": payload.get("retrieved_specs") or state.get("retrieved_specs") or [], 
             "active_object_ids": list(payload.get("active_object_ids") or state.get("active_object_ids") or []),
             "pending_fixes": list(payload.get("pending_fixes") or state.get("pending_fixes") or []),
             "runtime_meta": {
@@ -127,7 +124,7 @@ class AgentService:
     def _get_domain_graph(self, domain):
         if domain == "pipe": return piping_review_graph
         if domain == "elec": return electric_graph
-        return review_graph # 소방, 건축은 파일 없어서 공통 로직 사용
+        return review_graph
 
     def _format_result(self, domain, result_state, payload):
         return {

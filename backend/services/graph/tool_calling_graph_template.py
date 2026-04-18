@@ -144,32 +144,45 @@ def build_default_review_result() -> dict:
 # =========================================================
 # 5. LLM 준비
 # =========================================================
-# 1차 LLM: tool 호출 여부를 판단하는 agent 모델
-# [AI-04 안전장치 추가] 노드 레벨 재시도
-tool_enabled_llm = (
-    ChatOpenAI(
-        model="qwen3.5-27b-qlora",
-        temperature=0,
-        base_url=settings.VLLM_SERVER_URL,
-        api_key=settings.VLLM_API_KEY,
-    )
-    .bind_tools(TOOLS)
-    .with_retry(stop_after_attempt=3)
-)
+# # 1차 LLM: tool 호출 여부를 판단하는 agent 모델
+# # [AI-04 안전장치 추가] 노드 레벨 재시도
+# tool_enabled_llm = (
+#     ChatOpenAI(
+#         model="qwen3.5-27b-qlora",
+#         temperature=0,
+#         base_url=settings.VLLM_SERVER_URL,
+#         api_key=settings.VLLM_API_KEY,
+#     )
+#     .bind_tools(TOOLS)
+#     .with_retry(stop_after_attempt=3)
+# )
 
 
-# 2차 LLM: 최종 결과를 ReviewResult 구조로 반환하는 모델
-# [AI-04 안전장치 추가] 노드 레벨 재시도
-structured_llm = (
-    ChatOpenAI(
-        model="qwen3.5-27b-qlora",
-        temperature=0,
-        base_url=settings.VLLM_SERVER_URL,
-        api_key=settings.VLLM_API_KEY,
-    )
-    .with_structured_output(ReviewResult)
-    .with_retry(stop_after_attempt=3)
-)
+# # 2차 LLM: 최종 결과를 ReviewResult 구조로 반환하는 모델
+# # [AI-04 안전장치 추가] 노드 레벨 재시도
+# structured_llm = (
+#     ChatOpenAI(
+#         model="qwen3.5-27b-qlora",
+#         temperature=0,
+#         base_url=settings.VLLM_SERVER_URL,
+#         api_key=settings.VLLM_API_KEY,
+#     )
+#     .with_structured_output(ReviewResult)
+#     .with_retry(stop_after_attempt=3)
+# )
+
+tool_enabled_llm = ChatOpenAI(
+    model="gpt-4o-mini",          # 변경
+    temperature=0,
+    api_key=settings.OPENAI_API_KEY,  # 변경
+).bind_tools(TOOLS).with_retry(stop_after_attempt=3)
+
+structured_llm = ChatOpenAI(
+    model="gpt-4o-mini",          # 변경
+    temperature=0,
+    api_key=settings.OPENAI_API_KEY,  # 변경
+).with_structured_output(ReviewResult).with_retry(stop_after_attempt=3)
+
 
 
 # =========================================================

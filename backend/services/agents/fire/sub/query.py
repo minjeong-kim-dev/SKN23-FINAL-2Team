@@ -6,12 +6,14 @@ Description : 소방 법규 및 기준을 위한 하이브리드 RAG 검색 에�
 
 Modification History:
     - 2026-04-15 (김민정) : 하이브리드 RAG 기반 법규 검색 로직 구현
+    - 2026-04-18 (김지우) : llm_service 연동으로 리팩터링
 """
 
 import json
 from langchain.tools import tool
 from backend.core.database import SessionLocal
 from backend.services.vector_service import hybrid_search_permanent_chunks
+from backend.services.llm_service import generate_answer  # ✨ 통합 LLM 서비스 임포트
 
 @tool
 async def call_query_agent(query: str) -> str:
@@ -20,7 +22,6 @@ async def call_query_agent(query: str) -> str:
     설계 기준, 설치 간격, 법적 근거 등 소방 관련 지식이 필요할 때 사용합니다.
     조회할 규정이나 기준 관련 질문을 입력으로 받습니다.
     """
-    # 툴 실행 시 내부적으로 QueryAgent를 생성하여 로직 수행
     with SessionLocal() as db:
         agent = QueryAgent(db)
         results = await agent.execute(query)
@@ -30,8 +31,6 @@ async def call_query_agent(query: str) -> str:
 class QueryAgent:
     def __init__(self, db, llm_client=None):
         self.db = db
-        self.llm_client = llm_client
-        self.model = "qwen3.5-27b-qlora"
         self.doc_id = "NFSC_FIRE_SAFETY"
 
     async def execute(self, query: str) -> list:
@@ -57,9 +56,8 @@ class QueryAgent:
     async def resolve_terms(self, terms: list) -> dict:
         """
         도면의 레이어/블록명(terms)을 받아 표준 소방 타입으로 매핑합니다.
-        이 함수는 FireAgent에서 지능형 매핑을 위해 내부적으로 호출합니다.
         """
-        if not terms or not self.llm_client:
+        if not terms:
             return {}
 
         # 1. 관련 용어 정의를 RAG로 검색
@@ -84,17 +82,16 @@ class QueryAgent:
         [도면 용어 리스트]: {json.dumps(terms, ensure_ascii=False)}
         """
 
-        response = self.llm_client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            response_format={"type": "json_object"}
-        )
-
         try:
-            result = json.loads(response.choices[0].message.content)
-            return result.get("mapping", {})
-        except:
+            # ✨ llm_service 사용 및 파싱 간소화
+            response_data = await generate_answer(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                response_format={"type": "json_object"}
+            )
+            return response_data.get("mapping", {})
+        except Exception as e:
+            print(f"[QueryAgent] 용어 매핑 오류: {str(e)}")
             return {}

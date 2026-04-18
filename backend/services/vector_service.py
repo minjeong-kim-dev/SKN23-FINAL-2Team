@@ -9,7 +9,14 @@ Modification History :
     - 2026-04-15 (김다빈) : BGE Reranker 추가 — RRF 이후 Cross-Encoder 재정렬 단계 도입
                            hybrid_search_*_with_rerank() 함수 추가 (기존 함수 호환 유지)
     - 2026-04-17 (김지우) : _sparse_score_subquery함수에 대해 상수 관리로 변경 (가독성 위함))
+    - 2026-04-18 (김지우) : local_files_only=True 추가 (모델 로컬 저장소 사용)
 """
+
+# 모델 로드 전 최상단에 추가 (HuggingFace 허브 체크를 강제로 끔)
+import os
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1" 
+
 
 import asyncio
 import json
@@ -19,6 +26,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from FlagEmbedding import BGEM3FlagModel, FlagReranker
 from backend.models.schema import TempDocumentChunk, DocumentChunk
+
 
 
 # ──────────────────────────────────────────────
@@ -34,17 +42,18 @@ def _get_optimal_device() -> str:
 
 _device = _get_optimal_device()
 
+# Embedding Model 설정
 embedding_model = BGEM3FlagModel(
     "BAAI/bge-m3",
-    use_fp16=(_device != "cpu"),
-    device=_device,
+    use_fp16=(_device != "cpu"), # CPU가 아닐 때만 fp16 사용 (자동 설정)
+    device=_device
 )
 
-# Cross-Encoder 리랭커 — bge-m3과 동일 계열, 한국어 포함 다국어 지원
+# Cross-Encoder 리랭커 설정
 _reranker_model = FlagReranker(
     "BAAI/bge-reranker-v2-m3",
-    use_fp16=(_device != "cpu"),
-    device=_device,
+    use_fp16=(_device != "cpu"), # 중복된 인자 제거
+    device=_device
 )
 
 
