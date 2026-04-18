@@ -39,7 +39,9 @@
  *
  * Modification History :
  *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추출 추가 (SFT 거리 판단용)
+ *   - 2026-04-19 (김지우) : C# active_object_ids 추출 로직 추가
  */
+
 
 using System;
 using System.Collections.Generic;
@@ -48,27 +50,19 @@ using System.Linq;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
+using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using CadSllmAgent.Models;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Extraction
 {
-    /// <summary>
-    /// EXT-01 + EXE-02: 현재 열린 도면에서 entity를 추출하여 CadDrawingData 를 반환한다.
-    /// OFF/FREEZE 레이어 제외, 최소 면적 필터, 최대 수량 캡 적용.
-    /// </summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class CadDataExtractor
     {
-        // ── 필터 상수 ──────────────────────────────────────────────────────
-        /// <summary>bbox 면적이 이 값 미만이면 노이즈로 간주해 제거. (도면 좌표 단위²)</summary>
         private const double MinBBoxArea = 0.01;
-
-        /// <summary>필터 후 entity 수가 이를 넘으면 bbox 면적 큰 순으로 자른다.</summary>
         private const int MaxEntityCount = 1500;
 
-        // ── 지원 타입 ──────────────────────────────────────────────────────
         private static readonly HashSet<string> SupportedTypes = new(StringComparer.OrdinalIgnoreCase)
         {
             "LINE", "ARC", "CIRCLE", "POLYLINE", "LWPOLYLINE",
@@ -76,9 +70,29 @@ namespace CadSllmAgent.Extraction
             "SPLINE", "ELLIPSE", "SOLID", "HATCH", "MLEADER"
         };
 
-        // ──────────────────────────────────────────────────────────────────
+        // 선택된 객체의 Handle 목록을 추출합니다. (추가된 메서드)
+        public static List<string> GetActiveSelectionHandles()
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return new List<string>();
 
-        /// <summary>현재 활성 도면에서 entity를 추출해 CadDrawingData를 반환한다.</summary>
+            var ed = doc.Editor;
+            PromptSelectionResult selectionResult = ed.SelectImplied();
+            var handles = new List<string>();
+
+            if (selectionResult.Status == PromptStatus.OK)
+            {
+                using var tr = doc.Database.TransactionManager.StartTransaction();
+                foreach (ObjectId id in selectionResult.Value.GetObjectIds())
+                {
+                    handles.Add(id.Handle.ToString());
+                }
+                tr.Commit();
+            }
+
+            return handles;
+        }
+
         public static CadDrawingData Extract()
         {
             var sw  = Stopwatch.StartNew();
@@ -93,9 +107,8 @@ namespace CadSllmAgent.Extraction
 
             using var tr = db.TransactionManager.StartTransaction();
 
-            // ── 레이어 상태 수집 (EXE-02) ────────────────────────────────
             var layerTable = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-            var layerState = new Dictionary<string, bool[]>(); // [0]=isOff, [1]=isFrozen
+            var layerState = new Dictionary<string, bool[]>();
 
             foreach (ObjectId layerId in layerTable)
             {
@@ -103,10 +116,8 @@ namespace CadSllmAgent.Extraction
                 layerState[lr.Name] = new[] { lr.IsOff, lr.IsFrozen };
             }
 
-            // ── Model Space entity 순회 ───────────────────────────────────
             var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            var btr = (BlockTableRecord)tr.GetObject(
-                          bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+            var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
             var layerCountMap = new Dictionary<string, int>();
             var rawEntities   = new List<(CadEntity ent, double area)>();
@@ -118,14 +129,12 @@ namespace CadSllmAgent.Extraction
                 var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
                 if (ent == null) continue;
 
-                // [필터 1] EXE-02: OFF / FREEZE 레이어
                 if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1]))
                 { skippedLayer++; continue; }
 
                 var cadEnt = BuildCadEntity(tr, ent);
                 if (cadEnt == null) continue;
 
-                // [필터 2] 최소 bbox 면적
                 double area = 0;
                 if (cadEnt.BBox != null)
                 {
@@ -138,7 +147,6 @@ namespace CadSllmAgent.Extraction
                 layerCountMap[ent.Layer] = cnt + 1;
             }
 
-            // [필터 3] 최대 수량 캡 — bbox 면적 큰 순
             IEnumerable<CadEntity> finalEntities = rawEntities.Count <= MaxEntityCount
                 ? rawEntities.Select(t => t.ent)
                 : rawEntities.OrderByDescending(t => t.area).Take(MaxEntityCount).Select(t => t.ent);
@@ -146,13 +154,11 @@ namespace CadSllmAgent.Extraction
             foreach (var e in finalEntities) result.Entities.Add(e);
             int skippedCap = Math.Max(0, rawEntities.Count - result.Entities.Count);
 
-            // ── 레이어 요약 (EXT-01 + EXT-02) ───────────────────────────
             foreach (ObjectId layerId in layerTable)
             {
                 var lr = (LayerTableRecord)tr.GetObject(layerId, OpenMode.ForRead);
                 if (!layerCountMap.TryGetValue(lr.Name, out int count)) count = 0;
 
-                // EXT-02: 색상 문자열 변환
                 string colorStr = lr.Color.ColorMethod switch
                 {
                     Autodesk.AutoCAD.Colors.ColorMethod.ByLayer => "BYLAYER",
@@ -160,7 +166,6 @@ namespace CadSllmAgent.Extraction
                     _                                           => lr.Color.ColorIndex.ToString()
                 };
 
-                // EXT-02: 선가중치 문자열 변환
                 string lwStr = lr.LineWeight switch
                 {
                     LineWeight.ByLayer => "BYLAYER",
@@ -168,7 +173,6 @@ namespace CadSllmAgent.Extraction
                     _                  => (int)lr.LineWeight < 0 ? "DEFAULT" : $"{(int)lr.LineWeight / 100.0:F2}mm"
                 };
 
-                // EXT-02: 선종류 이름 조회
                 string? linetypeName = null;
                 try
                 {
@@ -207,7 +211,6 @@ namespace CadSllmAgent.Extraction
             return result;
         }
 
-        /// <summary>CadDrawingData를 JSON 문자열로 직렬화한다.</summary>
         public static string ToJson(CadDrawingData data) =>
             JsonSerializer.Serialize(data, new JsonSerializerOptions
             {
@@ -215,9 +218,6 @@ namespace CadSllmAgent.Extraction
                 DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
             });
 
-        // ── entity 변환 (EXT-01 핵심) ────────────────────────────────────
-
-        /// <summary>AutoCAD Entity → CadEntity 변환. 지원하지 않는 타입이면 null 반환.</summary>
         private static CadEntity? BuildCadEntity(Transaction tr, Entity ent)
         {
             string typeName = GetTypeName(ent);
@@ -237,63 +237,50 @@ namespace CadSllmAgent.Extraction
                 Lineweight = GetLineweightString(ent),
             };
 
-            // 타입별 기하 정보 추가
             switch (ent)
             {
                 case Line line:
                     FillLine(cadEnt, line);
                     break;
-
                 case Circle circle:
                     FillCircle(cadEnt, circle);
                     break;
-
                 case Arc arc:
                     FillArc(cadEnt, arc);
                     break;
-
                 case Polyline pl:
                     FillPolyline(cadEnt, pl);
                     break;
-
                 case Spline spline:
                     FillSpline(cadEnt, spline);
                     break;
-
                 case Ellipse ellipse:
                     FillEllipse(cadEnt, ellipse);
                     break;
-
                 case BlockReference bref:
                     cadEnt.Type = "BLOCK";
                     FillBlock(tr, cadEnt, bref);
                     break;
-
                 case MText mt:
                     cadEnt.Type = "MTEXT";
                     FillMText(cadEnt, mt);
                     break;
-
                 case DBText dt:
                     cadEnt.Type = "TEXT";
                     FillText(cadEnt, dt);
                     break;
-
                 case Dimension dim:
                     cadEnt.Type = "DIMENSION";
                     FillDimension(cadEnt, dim);
                     break;
-
                 case Hatch hatch:
                     cadEnt.Type = "HATCH";
                     FillHatch(cadEnt, hatch);
                     break;
-
                 case Solid solid:
                     cadEnt.Type = "SOLID";
                     FillSolid(cadEnt, solid);
                     break;
-
                 case MLeader mleader:
                     cadEnt.Type = "MLEADER";
                     FillMLeader(cadEnt, mleader);
@@ -303,18 +290,14 @@ namespace CadSllmAgent.Extraction
             return cadEnt;
         }
 
-        // ── 타입별 기하 추출 메서드 ─────────────────────────────────────────
-
-        /// <summary>[LINE] 시작점, 끝점, 길이, 각도 추출.</summary>
         private static void FillLine(CadEntity c, Line l)
         {
             c.Start  = Pt(l.StartPoint);
             c.End    = Pt(l.EndPoint);
             c.Length = Math.Round(l.Length, 4);
-            c.Angle  = Math.Round(l.Angle * 180.0 / Math.PI, 4); // radian → degree
+            c.Angle  = Math.Round(l.Angle * 180.0 / Math.PI, 4);
         }
 
-        /// <summary>[CIRCLE] 중심, 반지름, 지름 추출.</summary>
         private static void FillCircle(CadEntity c, Circle ci)
         {
             c.Center   = Pt(ci.Center);
@@ -322,21 +305,18 @@ namespace CadSllmAgent.Extraction
             c.Diameter = Math.Round(ci.Radius * 2, 4);
         }
 
-        /// <summary>[ARC] 중심, 반지름, 시작/끝 각도, 호 길이 추출.</summary>
         private static void FillArc(CadEntity c, Arc a)
         {
             c.Center     = Pt(a.Center);
             c.Radius     = Math.Round(a.Radius, 4);
             c.StartAngle = Math.Round(a.StartAngle * 180.0 / Math.PI, 4);
             c.EndAngle   = Math.Round(a.EndAngle   * 180.0 / Math.PI, 4);
-            // 호 길이 = 반지름 × 중심각(radian)
             double centralAngle = a.EndAngle > a.StartAngle
                 ? a.EndAngle - a.StartAngle
                 : (Math.PI * 2 - a.StartAngle + a.EndAngle);
             c.ArcLength = Math.Round(a.Radius * centralAngle, 4);
         }
 
-        /// <summary>[POLYLINE] 꼭짓점 목록, 닫힘 여부, 둘레, 면적, 균일 두께 추출.</summary>
         private static void FillPolyline(CadEntity c, Polyline pl)
         {
             var verts = new List<CadVertex>();
@@ -354,12 +334,10 @@ namespace CadSllmAgent.Extraction
             c.IsClosed  = pl.Closed;
             try { c.Perimeter = Math.Round(pl.Length, 4); } catch { }
             try { if (pl.Closed) c.Area = Math.Round(pl.Area, 4); } catch { }
-            // 벽체를 두꺼운 폴리라인으로 표현할 때 두께 정보 추출
             if (pl.ConstantWidth > 0)
                 c.ConstantWidth = Math.Round(pl.ConstantWidth, 4);
         }
 
-        /// <summary>[SPLINE] 피팅점 목록, 닫힘 여부 추출.</summary>
         private static void FillSpline(CadEntity c, Spline sp)
         {
             c.IsClosed = sp.Closed;
@@ -372,7 +350,6 @@ namespace CadSllmAgent.Extraction
             }
         }
 
-        /// <summary>[ELLIPSE] 중심, 장축 벡터, 단/장축 비율, 시작/끝 각도 추출.</summary>
         private static void FillEllipse(CadEntity c, Ellipse el)
         {
             c.Center     = Pt(el.Center);
@@ -386,7 +363,6 @@ namespace CadSllmAgent.Extraction
             c.EndAngle    = Math.Round(el.EndAngle   * 180.0 / Math.PI, 4);
         }
 
-        /// <summary>[BLOCK] 블록명, 속성, 삽입점, 회전, 스케일(XYZ) 추출.</summary>
         private static void FillBlock(Transaction tr, CadEntity c, BlockReference bref)
         {
             c.BlockName  = bref.Name;
@@ -402,7 +378,6 @@ namespace CadSllmAgent.Extraction
             c.Attributes = ExtractAttributes(tr, bref);
         }
 
-        /// <summary>[MTEXT] 텍스트 내용, 삽입점, 글자 높이, 너비, 회전, 정렬 기준점 추출.</summary>
         private static void FillMText(CadEntity c, MText mt)
         {
             c.Text       = mt.Text;
@@ -414,10 +389,9 @@ namespace CadSllmAgent.Extraction
             c.TextHeight      = Math.Round(mt.TextHeight, 4);
             c.TextWidth       = Math.Round(mt.Width, 4);
             c.Rotation        = Math.Round(mt.Rotation * 180.0 / Math.PI, 4);
-            c.AttachmentPoint = mt.Attachment.ToString(); // TOP_LEFT / MIDDLE_CENTER 등
+            c.AttachmentPoint = mt.Attachment.ToString();
         }
 
-        /// <summary>[TEXT] 텍스트 내용, 삽입점, 글자 높이, 회전 추출.</summary>
         private static void FillText(CadEntity c, DBText dt)
         {
             c.Text       = dt.TextString;
@@ -430,16 +404,12 @@ namespace CadSllmAgent.Extraction
             c.Rotation   = Math.Round(dt.Rotation * 180.0 / Math.PI, 4);
         }
 
-        /// <summary>[DIMENSION] 치수값, 타입, 텍스트, 스타일, 보조선 기준점 추출.
-        /// xline1_point / xline2_point 는 '어느 두 점 사이를 재는지'를 알려줘
-        /// 위반 엔티티 특정에 필수적인 필드다.</summary>
         private static void FillDimension(CadEntity c, Dimension dim)
         {
             c.Measurement = Math.Round(dim.Measurement, 4);
             c.DimText     = string.IsNullOrEmpty(dim.DimensionText) ? null : dim.DimensionText;
             c.DimStyle    = dim.DimensionStyleName;
 
-            // 치수 텍스트 위치
             try { c.TextPosition = Pt(dim.TextPosition); } catch { }
 
             switch (dim)
@@ -450,46 +420,38 @@ namespace CadSllmAgent.Extraction
                     c.Xline2Point  = Pt(rd.XLine2Point);
                     c.DimLinePoint = Pt(rd.DimLinePoint);
                     break;
-
                 case AlignedDimension ad:
                     c.DimType      = "ALIGNED";
                     c.Xline1Point  = Pt(ad.XLine1Point);
                     c.Xline2Point  = Pt(ad.XLine2Point);
                     c.DimLinePoint = Pt(ad.DimLinePoint);
                     break;
-
                 case RadialDimension rad:
                     c.DimType      = "RADIAL";
-                    c.Xline1Point  = Pt(rad.Center);       // 원 중심
-                    c.Xline2Point  = Pt(rad.ChordPoint);   // 원주 위의 점
+                    c.Xline1Point  = Pt(rad.Center);
+                    c.Xline2Point  = Pt(rad.ChordPoint);
                     break;
-
                 case RadialDimensionLarge radl:
                     c.DimType      = "RADIAL_LARGE";
                     c.Xline1Point  = Pt(radl.Center);
                     c.Xline2Point  = Pt(radl.ChordPoint);
                     break;
-
                 case LineAngularDimension2 ang:
                     c.DimType      = "ANGULAR";
                     c.Xline1Point  = Pt(ang.XLine1Start);
                     c.Xline2Point  = Pt(ang.XLine2Start);
                     break;
-
                 case OrdinateDimension ord:
                     c.DimType      = "ORDINATE";
                     c.Xline1Point  = Pt(ord.Origin);
                     c.Xline2Point  = Pt(ord.DefiningPoint);
                     break;
-
                 default:
                     c.DimType = "UNKNOWN";
                     break;
             }
         }
 
-        /// <summary>[HATCH] 패턴명, 스케일, 각도, 면적, 경계 루프 수 추출.
-        /// SOLID 패턴이면 채워진 영역(실내 면적, 방화구획 등) 식별에 사용.</summary>
         private static void FillHatch(CadEntity c, Hatch h)
         {
             c.PatternName   = h.PatternName;
@@ -499,7 +461,6 @@ namespace CadSllmAgent.Extraction
             try { c.HatchArea = Math.Round(h.Area, 4); } catch { }
         }
 
-        /// <summary>[SOLID] 2D Solid 네 꼭짓점 추출. 채워진 삼각형/사각형.</summary>
         private static void FillSolid(CadEntity c, Solid s)
         {
             try { c.Corner1 = Pt(s.GetPointAt(0)); } catch { }
@@ -508,45 +469,28 @@ namespace CadSllmAgent.Extraction
             try { c.Corner4 = Pt(s.GetPointAt(3)); } catch { }
         }
 
-        /// <summary>[MLEADER] 화살표 위치, 텍스트 내용 추출.
-        /// 도면 주석(방 이름, 마감재, 면적 표기 등)에 자주 사용됨.</summary>
         private static void FillMLeader(CadEntity c, MLeader ml)
         {
-            // 텍스트 내용
             if (ml.ContentType == ContentType.MTextContent && ml.MText != null)
             {
                 c.Text = ml.MText.Text;
                 c.TextHeight = Math.Round(ml.MText.TextHeight, 4);
             }
-            // 첫 번째 리더의 화살표 시작점 (주석이 가리키는 위치)
             try
             {
                 if (ml.LeaderCount > 0)
                 {
-                    // 리더 인덱스 가져오기 시도 (가장 호환성이 높은 방법)
-                    int leaderIndex = 0; // 보통 첫 번째 리더를 타겟으로 함
-
-                    // 해당 리더의 첫 번째 정점 (화살표 끝부분)
+                    int leaderIndex = 0;
                     Point3d startPoint = ml.GetFirstVertex(leaderIndex);
                     c.Start = Pt(startPoint);
 
-                    // 해당 리더의 마지막 정점 (텍스트 쪽 연결 부분)
                     Point3d endPoint = ml.GetLastVertex(leaderIndex);
                     c.End = Pt(endPoint);
                 }
             }
-            catch
-            {
-                // 예외 발생 시 무시 (도면 파싱이 중단되지 않도록)
-            }
+            catch { }
         }
 
-        // ── 공통 헬퍼 ────────────────────────────────────────────────────
-
-        /// <summary>
-        /// AutoCAD db.Insunits → "mm"|"cm"|"m"|"inch"|"feet"|"unknown" 문자열 변환.
-        /// LLM·SFT가 치수를 건축법 기준(m 단위)과 비교할 때 단위 변환의 기준이 된다.
-        /// </summary>
         private static string GetDrawingUnit(Database db)
         {
             return db.Insunits switch
@@ -610,7 +554,6 @@ namespace CadSllmAgent.Extraction
             };
         }
 
-        /// <summary>Point3d → CadPoint (x, y만 사용, z 무시).</summary>
         private static CadPoint Pt(Point3d p) =>
             new() { X = Math.Round(p.X, 4), Y = Math.Round(p.Y, 4) };
 

@@ -6,16 +6,18 @@ Description : KEC 규정 기반 설비 배치 정합성 검증 에이전트 프�
 
 Modification History :
     - 2026-04-07 (김지우) : JSON 출력 스키마 및 제약 조건 강화
+    - 2026-04-18 (김지우) : llm_service 연동 및 비동기 호출 구조로 리팩터링
 """
 
 import json
+import logging
+# ✨ 수정: llm_service 모듈에서 generate_answer 함수를 직접 임포트합니다.
+from backend.services.llm_service import generate_answer
+
+logger = logging.getLogger(__name__)
 
 class LawAgent:
-    def __init__(self, llm_client):
-        self.client = llm_client
-        self.model = "qwen3.5-27b-qlora"
-        
-        # 모델의 행동을 통제하고 출력 형식을 강제하는 고도화된 시스템 프롬프트
+    def __init__(self):
         self.system_prompt = """당신은 CAD-SLLM Agent 파이프라인의 '전기설비규정 검증 서브 에이전트'입니다.
 오직 RAG를 통해 제공된 [시방서 규정]만을 근거로 [현재 도면 데이터]의 정합성을 평가하십시오. 사전 학습된 외부 지식을 개입시켜서는 안 됩니다.
 
@@ -39,7 +41,7 @@ class LawAgent:
   ]
 }"""
 
-    def check_compliance(self, target_id: str, spec_context: str, layout_data: str):
+    async def check_compliance(self, target_id: str, spec_context: str, layout_data: str):
         user_prompt = f"""
         [대상 설비 ID]: {target_id}
         [시방서 규정]: {spec_context}
@@ -48,18 +50,19 @@ class LawAgent:
         위 데이터를 분석하여 JSON 스키마에 맞게 결과를 출력하십시오.
         """
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            response_format={"type": "json_object"}
-        )
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_prompt}
+        ]
 
         try:
-            result = json.loads(response.choices[0].message.content)
-            return result.get("violations", [])
+            # ✨ 수정: 직접 임포트한 generate_answer 사용
+            response_data = await generate_answer(
+                messages=messages,
+                response_format={"type": "json_object"}
+            )
+            return response_data.get("violations", [])
+            
         except Exception as e:
-            # 로깅 등 예외 처리 로직
+            logger.error(f"[LawAgent] LLM 통신 오류: {str(e)}")
             return []

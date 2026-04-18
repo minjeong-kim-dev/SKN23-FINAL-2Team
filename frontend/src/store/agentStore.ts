@@ -2,12 +2,11 @@
 File : front/src/store/agentStore.ts
 Author : 김지우
 Create : 2026-03-31
-Modified: 2026-04-12 (Python Hub & Spoke 통신 구조로 개편)
-Description : Zustand를 사용해 에이전트 대화 내역과 AI 검토 결과를 전역으로 관리
+Modified: 2026-04-18 (객체 선택 정보 상태 추가)
+Description : Zustand를 사용해 에이전트 대화 내역, AI 검토 결과 및 현재 선택된 도면 객체를 전역으로 관리
 */
 
 import { create } from "zustand";
-
 
 export interface Message {
   id: string;
@@ -26,21 +25,25 @@ export interface AnnotatedEntity {
 }
 
 interface AgentState {
-  // 상태 (State)
   messages: Message[];
-  isAnalyzing: boolean;                // AI 분석 진행 중 여부 (로딩 스피너용)
-  reviewResults: AnnotatedEntity[];    // 파이썬에서 넘겨준 위반 사항 리스트
+  isAnalyzing: boolean;
+  reviewResults: AnnotatedEntity[];
+  activeObjectIds: string[];
 
-  // 액션 (Actions)
+  // 사용자가 선택(활성화)한 시방서 문서 ID 목록
+  selectedSpecIds: string[];
+
   addMessage: (msg: Message) => void;
   setAnalyzing: (status: boolean) => void;
   setReviewResults: (data: { annotated_entities: AnnotatedEntity[] }) => void;
-  clearResults: () => void;            // 초기화
+  setActiveObjectIds: (ids: string[]) => void;
+
+  // 시방서 ID 업데이트 세터
+  setSelectedSpecIds: (ids: string[]) => void;
+  clearResults: () => void;
 }
 
-
 export const useAgentStore = create<AgentState>((set) => ({
-  // 1. 초기 상태
   messages: [
     {
       id: "1",
@@ -50,19 +53,22 @@ export const useAgentStore = create<AgentState>((set) => ({
   ],
   isAnalyzing: false,
   reviewResults: [],
+  activeObjectIds: [],
+  selectedSpecIds: [], // ✨ 초기값
 
-  // 2. 액션 함수들
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
-  
   setAnalyzing: (status) => set({ isAnalyzing: status }),
-  
-  setReviewResults: (data) => 
-    set({ 
+  setReviewResults: (data) =>
+    set({
       reviewResults: data.annotated_entities || [],
-      isAnalyzing: false // 결과가 오면 로딩은 자동으로 꺼짐
+      isAnalyzing: false
     }),
-    
-  clearResults: () => set({ reviewResults: [], isAnalyzing: false }),
+  setActiveObjectIds: (ids) => set({ activeObjectIds: ids }),
+
+  // ✨ 시방서 ID 상태 업데이트 로직 추가
+  setSelectedSpecIds: (ids) => set({ selectedSpecIds: ids }),
+
+  clearResults: () => set({ reviewResults: [], isAnalyzing: false, activeObjectIds: [] }),
 }));
 
 export default useAgentStore;

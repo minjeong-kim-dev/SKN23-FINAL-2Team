@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.Models;
+using CadSllmAgent.Extraction; // ✨ 추가: CadDataExtractor 사용
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
@@ -35,11 +36,19 @@ namespace CadSllmAgent.Services
 
             try
             {
+                // ✨ 1. 현재 도면에서 선택된 객체들의 Handle 추출
+                var activeIds = CadDataExtractor.GetActiveSelectionHandles();
+
+                // ✨ 2. Python 백엔드 규격에 맞게 payload 뎁스 구성
                 var requestBody = new
                 {
-                    session_id = Guid.NewGuid().ToString(),
+                    session_id = Guid.NewGuid().ToString(), // 필요시 React가 발급한 Session ID 연동 고려
                     action = "CAD_DATA_EXTRACTED",
-                    payload = data
+                    payload = new 
+                    {
+                        drawing_data = data,
+                        active_object_ids = activeIds // 추출된 ID 리스트 포함
+                    }
                 };
 
                 string json = JsonSerializer.Serialize(requestBody, _jsonOptions);
@@ -51,7 +60,7 @@ namespace CadSllmAgent.Services
 
                 if (response.IsSuccessStatusCode)
                 {
-                    ed?.WriteMessage("\n[CAD-Agent] 전송 성공. AI 분석이 시작되었습니다.");
+                    ed?.WriteMessage($"\n[CAD-Agent] 전송 성공 (선택 객체: {activeIds.Count}개). AI 분석이 시작되었습니다.");
                 }
                 else
                 {

@@ -38,6 +38,7 @@ Modification History :
     - 2026-04-16 (송주엽) : 공통 다중객체 매핑 모듈 최초 작성
                             calculate_mapping_score / find_best_match /
                             llm_fallback_resolver 구현
+    - 2026-04-19 (김지우) : OpenAI API 사용으로 수정
 """
 
 from __future__ import annotations
@@ -50,31 +51,15 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-
-# =========================================================
-# 1. 레이어 보너스 설정 (도메인별로 교체해서 사용)
-# =========================================================
 @dataclass
 class LayerBonusConfig:
     """
     도메인별 레이어 보너스 설정.
-
-    - block_layer : 블록(심볼) 엔티티가 속해야 할 레이어명
-    - text_layer  : 텍스트 엔티티가 속해야 할 레이어명
-    - bonus       : 조건 충족 시 가산할 점수
-
-    예시:
-        배관 도메인 — LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
-        건축 도메인 — LayerBonusConfig(block_layer="A-WALL", text_layer="A-ANNO", bonus=15.0)
     """
     block_layer: str = ""
     text_layer: str = ""
     bonus: float = 20.0
 
-
-# =========================================================
-# 2. 매핑 점수 계산 (가중치 휴리스틱)
-# =========================================================
 def calculate_mapping_score(
     text_entity: dict[str, Any],
     block_entity: dict[str, Any],
@@ -83,32 +68,8 @@ def calculate_mapping_score(
     distance_weight: float = 0.05,
     layer_bonus_config: LayerBonusConfig | None = None,
 ) -> float:
-    """
-    텍스트 엔티티와 블록(심볼) 엔티티 사이의 매핑 적합도 점수를 계산합니다.
-
-    Args:
-        text_entity        : 텍스트 엔티티 dict
-                             필수 키: "insert_point" {"x": float, "y": float},
-                                     "rotation" (float, 도 단위)
-                             선택 키: "layer" (str)
-        block_entity       : 블록 엔티티 dict (동일 구조)
-        max_distance_mm    : 거리 점수를 적용할 최대 거리 (기본 2,000 mm)
-        distance_weight    : mm 당 거리 점수 가중치 (기본 0.05)
-        layer_bonus_config : 레이어 일치 시 부여할 보너스 설정.
-                             None 이면 레이어 보너스 없음.
-
-    Returns:
-        float — 점수가 높을수록 매핑 적합도가 높습니다.
-
-    점수 구성:
-        1. 거리 점수  : max_distance_mm 이내에서 가까울수록 가산
-        2. 회전각 점수: 두 엔티티의 rotation 이 평행(0°/180°)에 가까울수록 +100,
-                        수직(90°)에 가까울수록 -50
-        3. 레이어 점수: layer_bonus_config 설정값과 일치하면 bonus 가산
-    """
     score = 0.0
 
-    # ── 1. 거리 점수 ─────────────────────────────────────────────────────────
     t_pos = text_entity.get("insert_point") or text_entity.get("position") or {}
     b_pos = block_entity.get("insert_point") or block_entity.get("position") or {}
 
@@ -119,23 +80,20 @@ def calculate_mapping_score(
         )
         score += max(0.0, (max_distance_mm - dist) * distance_weight)
     except (TypeError, ValueError):
-        pass  # 좌표 없음 → 거리 점수 0
+        pass
 
-    # ── 2. 회전각 일치도 점수 (핵심) ─────────────────────────────────────────
     try:
         t_rot = float(text_entity.get("rotation", 0))
         b_rot = float(block_entity.get("rotation", 0))
         angle_diff = abs(t_rot - b_rot) % 180
 
-        if angle_diff < 5 or angle_diff > 175:       # 거의 평행 → 최고점
+        if angle_diff < 5 or angle_diff > 175:
             score += 100.0
-        elif 85 < angle_diff < 95:                   # 수직 → 최악
+        elif 85 < angle_diff < 95:
             score -= 50.0
-        # 그 외 중간값 → 점수 변화 없음
     except (TypeError, ValueError):
         pass
 
-    # ── 3. 레이어 보너스 ─────────────────────────────────────────────────────
     if layer_bonus_config:
         b_layer = str(block_entity.get("layer", ""))
         t_layer = str(text_entity.get("layer", ""))
@@ -147,20 +105,14 @@ def calculate_mapping_score(
 
     return score
 
-
-# =========================================================
-# 3. 최적 매핑 선택
-# =========================================================
 @dataclass
 class MappingResult:
-    """find_best_match 의 반환값."""
-    best: dict[str, Any] | None        = None   # 최고 점수 후보
+    best: dict[str, Any] | None        = None
     best_score: float                  = 0.0
-    second: dict[str, Any] | None      = None   # 2위 후보 (모호성 판단용)
+    second: dict[str, Any] | None      = None
     second_score: float                = 0.0
-    is_ambiguous: bool                 = False  # True → LLM fallback 권장
+    is_ambiguous: bool                 = False
     all_scores: list[tuple[dict, float]] = field(default_factory=list)
-
 
 def find_best_match(
     text_entity: dict[str, Any],
@@ -169,31 +121,6 @@ def find_best_match(
     ambiguity_threshold: float = 10.0,
     score_kwargs: dict | None = None,
 ) -> MappingResult:
-    """
-    텍스트 엔티티에 가장 잘 맞는 블록 엔티티를 후보 목록에서 선택합니다.
-
-    Args:
-        text_entity           : 매핑 대상 텍스트 엔티티
-        candidates            : 후보 블록 엔티티 목록
-        ambiguity_threshold   : 1·2위 점수 차이가 이 값 이하이면 is_ambiguous=True
-        score_kwargs          : calculate_mapping_score 에 전달할 추가 인수
-                                (max_distance_mm, distance_weight, layer_bonus_config 등)
-
-    Returns:
-        MappingResult
-
-    사용 예:
-        result = find_best_match(
-            text_entity,
-            block_candidates,
-            ambiguity_threshold=10.0,
-            score_kwargs={"layer_bonus_config": LayerBonusConfig("L4", "TEX", 20.0)},
-        )
-        if result.is_ambiguous:
-            winner = await llm_fallback_resolver(
-                text_entity, result.best, result.second, domain_hint="배관"
-            )
-    """
     if not candidates:
         return MappingResult()
 
@@ -219,10 +146,6 @@ def find_best_match(
 
     return result
 
-
-# =========================================================
-# 4. LLM Fallback — 모호한 경우 sLLM 이 최종 판단
-# =========================================================
 async def llm_fallback_resolver(
     text_entity: dict[str, Any],
     candidate_a: dict[str, Any],
@@ -230,22 +153,7 @@ async def llm_fallback_resolver(
     domain_hint: str = "",
 ) -> str:
     """
-    두 후보 간 점수 차이가 작아 자동 판단이 어려울 때 sLLM 에게 최종 결정을 위임합니다.
-
-    Args:
-        text_entity  : 텍스트 엔티티 (handle, text, position, rotation, layer 포함)
-        candidate_a  : 후보 A 엔티티 (handle, type, position, layer 등 포함)
-        candidate_b  : 후보 B 엔티티
-        domain_hint  : 도메인 설명 (예: "배관", "건축") — 프롬프트 품질 향상용
-
-    Returns:
-        str — 선택된 후보의 handle 값.
-              LLM 호출 실패 시 candidate_a 의 handle 을 반환합니다.
-
-    내부 동작:
-        1. 두 후보를 JSON 으로 직렬화해 프롬프트에 포함
-        2. sLLM 에게 "어느 쪽 handle 이 텍스트와 연결되는가?" 만 답하도록 요청
-        3. 응답에서 handle 값을 파싱해 반환
+    두 후보 간 점수 차이가 작아 자동 판단이 어려울 때 OpenAI를 통해 최종 결정을 위임합니다.
     """
     from langchain_core.messages import HumanMessage, SystemMessage
     from langchain_openai import ChatOpenAI
@@ -271,30 +179,25 @@ async def llm_fallback_resolver(
     )
 
     try:
+        # OpenAI 환경으로 수정
         llm = ChatOpenAI(
-            model="qwen3.5-27b-qlora",
+            model="gpt-4o",
             temperature=0,
-            base_url=settings.VLLM_SERVER_URL,
-            api_key=settings.VLLM_API_KEY,
+            api_key=settings.OPENAI_API_KEY,
         )
         response = await llm.ainvoke(
             [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
         )
         answer = response.content.strip()
 
-        # handle_a / handle_b 중 하나가 포함돼 있으면 해당 handle 반환
         if handle_b in answer and handle_a not in answer:
             return handle_b
-        return handle_a  # 기본: A (파싱 실패 시도 포함)
+        return handle_a
 
     except Exception as exc:  # noqa: BLE001
         logger.error("[llm_fallback_resolver] LLM 호출 실패, 후보 A 반환: %s", exc)
         return handle_a
 
-
-# =========================================================
-# 5. 편의 함수: 엔티티 목록 전체에 대해 매핑 수행
-# =========================================================
 async def auto_map_entities(
     text_entities: list[dict[str, Any]],
     block_entities: list[dict[str, Any]],
@@ -303,30 +206,6 @@ async def auto_map_entities(
     domain_hint: str = "",
     score_kwargs: dict | None = None,
 ) -> list[dict[str, Any]]:
-    """
-    텍스트 엔티티 목록과 블록 엔티티 목록을 자동으로 1:1 매핑합니다.
-
-    - 점수가 명확한 경우: 자동으로 최고 점수 후보와 매핑
-    - 점수가 모호한 경우: llm_fallback_resolver 를 호출해 LLM 판단
-
-    Args:
-        text_entities       : 매핑할 텍스트 엔티티 목록
-        block_entities      : 블록(심볼) 엔티티 후보 목록
-        ambiguity_threshold : 1·2위 점수 차이 임계값 (이하이면 LLM fallback)
-        domain_hint         : LLM fallback 프롬프트에 전달할 도메인 설명
-        score_kwargs        : calculate_mapping_score 추가 인수
-
-    Returns:
-        매핑 결과 목록 [
-            {
-                "text_handle"  : str,
-                "block_handle" : str,
-                "score"        : float,
-                "method"       : "auto" | "llm_fallback",
-            },
-            ...
-        ]
-    """
     results: list[dict[str, Any]] = []
 
     for text_ent in text_entities:

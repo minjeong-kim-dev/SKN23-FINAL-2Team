@@ -6,23 +6,20 @@ Description : 정제된 도면 데이터와 NFSC 기준을 비교하여 위반 �
 
 Modification History:
     - 2026-04-15 (김민정) : NFSC 기반 법규 준수 여부 진단 로직 구현 
+    - 2026-04-18 (김지우) : llm_service 연동으로 리팩터링
 """
 
 import json
 import logging
+from backend.services.llm_service import generate_answer  # ✨ 통합 LLM 서비스 임포트
 
 class ComplianceAgent:
-    def __init__(self, llm_client):
-        """
-        LLM 클라이언트를 주입받아 법규 준수 진단 에이전트를 초기화합니다.
-        """
-        self.llm_client = llm_client
-        self.model = "qwen3.5-27b-qlora"
+    def __init__(self, llm_client=None):
+        pass # 더 이상 주입된 클라이언트 사용 안함
 
     async def check_rules(self, parsed_data: dict, nfsc_context: str) -> dict:
         """
         정제된 도면 데이터와 수집된 NFSC 법규 문맥을 비교하여 위반 리스트를 생성합니다.
-        이 메서드는 WorkflowHandler의 리뷰 파이프라인 내에서 호출됩니다.
         """
         system_prompt = """
         당신은 NFSC(국가화재안전기준) 위반 진단 전문가입니다.
@@ -57,17 +54,15 @@ class ComplianceAgent:
         """
 
         try:
-            # LLM을 통한 법규 준수 진단 실행
-            response = self.llm_client.chat.completions.create(
-                model=self.model,
+            # ✨ llm_service 사용
+            result = await generate_answer(
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 response_format={"type": "json_object"}
             )
-
-            result = json.loads(response.choices[0].message.content)
+            # generate_answer가 이미 dict를 반환하므로 바로 리턴
             return result
             
         except Exception as e:
