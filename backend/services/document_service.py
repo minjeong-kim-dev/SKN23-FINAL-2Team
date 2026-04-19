@@ -15,8 +15,7 @@ Modification History :
 """
 from sqlalchemy.orm import Session
 from sqlalchemy import text
-import json
-from typing import List, Dict, Any
+from typing import List
 
 def create_temp_document(
     db: Session, 
@@ -25,12 +24,8 @@ def create_temp_document(
     file_name: str, 
     storage_url: str, 
     comment: str, 
-    retention_months: int # UI의 '파일 보관 기간'에서 선택된 개월 수 (예: 1, 3, 6)
+    retention_months: int 
 ):
-    """
-    사용자가 UI에서 입력한 코멘트와 보관 기간을 적용하여 임시 문서를 생성합니다.
-    """
-    # SQL의 INTERVAL을 동적으로 설정하여 만료일 계산 : 파일 보관기간 설정에 따른 자동삭제 기능
     query = text("""
         INSERT INTO temp_documents (
             org_id, device_id, file_name, storage_type, storage_url, 
@@ -49,47 +44,42 @@ def create_temp_document(
         "file_name": file_name,
         "storage_url": storage_url,
         "comment": comment,
-        "months": retention_months # UI에서 넘어온 숫자 (1, 3, 6 등)
+        "months": retention_months
     })
     db.commit()
     return result.fetchone()[0]
+
 
 def insert_document_chunk(
     db: Session, 
     doc_id: str, 
     content: str, 
     dense_vec: List[float], 
-    sparse_vec: Dict[str, float], 
     is_temp: bool,
     chunk_index: int = 0
 ):
     """
     하이브리드 임베딩 데이터를 저장합니다. 
-    is_temp 값에 따라 전역(document_chunks) 또는 임시(temp_document_chunks) 테이블로 분기합니다.
+    Sparse 파라미터 제거: search_vector(tsvector)는 DB에서 자동 생성됩니다.
     """
-    # 테이블 및 컬럼명 설정
     table_name = "temp_document_chunks" if is_temp else "document_chunks"
     id_column = "temp_document_id" if is_temp else "document_id"
     
-    # pgvector는 리스트를 문자열 '[0.1, 0.2...]' 형태로 받거나 캐스팅이 필요함
     query = text(f"""
-        INSERT INTO {table_name} ({id_column}, chunk_index, content, dense_embedding, sparse_embedding)
-        VALUES (:doc_id, :chunk_index, :content, :dense_vec, :sparse_vec)
+        INSERT INTO {table_name} ({id_column}, chunk_index, content, dense_embedding)
+        VALUES (:doc_id, :chunk_index, :content, :dense_vec)
     """)
     
     db.execute(query, {
         "doc_id": doc_id,
         "chunk_index": chunk_index,
         "content": content,
-        "dense_vec": str(dense_vec), 
-        "sparse_vec": json.dumps(sparse_vec)
+        "dense_vec": str(dense_vec)
     })
     db.commit()
 
+
 def update_document_status(db: Session, doc_id: str, status: str, is_temp: bool = True):
-    """
-    임베딩 완료 후 문서의 상태를 'ready' 등으로 업데이트합니다.
-    """
     table = "temp_documents" if is_temp else "documents_s3"
     query = text(f"UPDATE {table} SET status = :status WHERE id = :doc_id")
     db.execute(query, {"status": status, "doc_id": doc_id})
@@ -97,9 +87,6 @@ def update_document_status(db: Session, doc_id: str, status: str, is_temp: bool 
 
 
 def get_temp_documents_list(db: Session, org_id: str):
-    """
-    시방서 관리 탭에 표시할 해당 기업의 임시 문서 목록을 가져옵니다.
-    """
     query = text("""
         SELECT 
             file_name, 

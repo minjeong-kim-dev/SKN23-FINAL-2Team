@@ -16,7 +16,6 @@ Usage:
     python -m backend.scripts.index_dictionaries --domain arch
     python -m backend.scripts.index_dictionaries --reset  # 기존 사전 청크 삭제 후 재삽입
 """
-
 import argparse
 import asyncio
 import logging
@@ -24,14 +23,14 @@ import os
 import sys
 from pathlib import Path
 
-# 프로젝트 루트를 sys.path에 추가 (루트에서 실행 시 자동 처리)
+# 프로젝트 루트를 sys.path에 추가
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.core.database import SessionLocal
 from backend.models.schema import DocumentChunk, DocumentS3
-from backend.services.vector_service import get_embedding, get_sparse_embedding
+from backend.services.vector_service import get_embedding
 
 DICT_DIR = ROOT / "data" / "dictionaries"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -39,18 +38,15 @@ log = logging.getLogger(__name__)
 
 
 def _parse_domain_from_filename(fname: str) -> str:
-    """arch_layer_dict.txt → 'arch'"""
     return fname.split("_")[0]
 
 
 def _parse_type_from_filename(fname: str) -> str:
-    """arch_layer_dict.txt → 'layer'"""
     parts = fname.replace(".txt", "").split("_")
     return parts[1] if len(parts) > 1 else "general"
 
 
 def _make_document_id(fname: str) -> str:
-    """dict 파일 전용 가상 document_id: dict_{파일명(확장자제외})"""
     return "dict_" + fname.replace(".txt", "")
 
 
@@ -78,7 +74,7 @@ async def _index_file(db, dict_path: Path, reset: bool) -> None:
             log.info("이미 인덱싱된 사전 건너뜀: %s (--reset 으로 재인덱싱 가능)", fname)
             return
 
-    # documents_s3 가상 레코드 생성 (FK 충족용)
+    # documents_s3 가상 레코드 생성
     doc_s3 = DocumentS3(
         id=doc_id,
         file_name=fname,
@@ -88,20 +84,16 @@ async def _index_file(db, dict_path: Path, reset: bool) -> None:
     db.add(doc_s3)
     db.flush()
 
-    # 임베딩 생성
+    # Sparse 임베딩 제거: Dense 임베딩만 생성
     log.info("임베딩 생성 중: %s ...", fname)
-    dense_vec, sparse_vec = await asyncio.gather(
-        get_embedding(content),
-        get_sparse_embedding(content),
-    )
+    dense_vec = await get_embedding(content)
 
-    # document_chunks 삽입
+    # document_chunks 삽입 (search_vector는 DB가 자동 생성)
     chunk = DocumentChunk(
         document_id     = doc_id,
         chunk_index     = 0,
         content         = content,
         dense_embedding = dense_vec,
-        sparse_embedding = sparse_vec,
         domain          = domain,
         category        = "dictionary",
         doc_name        = doc_name,
