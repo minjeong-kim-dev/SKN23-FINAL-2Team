@@ -6,6 +6,7 @@ Description : 소방 도메인 서브 에이전트들의 실행 흐름 조율
 
 Modification History:
     - 2026-04-15 (김민정) : 서브 에이전트 핸들링 및 리뷰 파이프라인 조율 로직 구현
+    - 2026-04-17 (김민정) : 리뷰 파이프라인에서 규정 검색 시 user_request 활용하도록 수정
 """
 import json
 from sqlalchemy.orm import Session
@@ -20,12 +21,11 @@ from backend.services.agents.fire.sub.review.report import ReportAgent
 
 
 class FireWorkflowHandler:
-    def __init__(self, db: Session, llm_client, session: dict = None):
+    def __init__(self, db: Session, session: dict = None):
         """
         에이전트 인스턴스들을 초기화합니다.
         """
         self.db = db
-        self.llm_client = llm_client
         self.session = session or {}
         
         # 기본 서비스 에이전트
@@ -64,7 +64,8 @@ class FireWorkflowHandler:
                 
                 # Step 2: Compliance - 법규 위반 진단 (RAG 활용)
                 # 분석을 위한 기본 NFSC 문맥 확보
-                nfsc_data = await self.query_agent.execute("스프링클러 헤드 및 옥내소화전 설치 기준")
+                search_query = self.session.get("user_request", "소방 설비 설치 기준")
+                nfsc_data = await self.query_agent.execute(search_query)
                 nfsc_context = "\n".join([c["content"] for c in nfsc_data])
                 
                 compliance_result = await self.compliance.check_rules(parsed, nfsc_context)

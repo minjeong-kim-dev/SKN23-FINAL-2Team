@@ -43,6 +43,7 @@ def _build_fire_context(payload: dict[str, Any]) -> dict[str, Any]:
     has_drawing = bool(drawing_data) or (raw and raw != "{}")
 
     return {
+        "user_request": str(payload.get("message") or ""),
         "org_id": payload.get("org_id"),
         "spec_guid": payload.get("spec_guid"),
         "raw_layout_data": raw,
