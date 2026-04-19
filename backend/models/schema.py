@@ -15,23 +15,18 @@ Modification History :
                             payments.payment_type — 'plan_upgrade' 값 추가
                             api_usage_logs — (org_id, date_dt) 복합 인덱스 추가
     - 2026-04-16 (김지우) : review_results 테이블 수정
+    - 2026-04-19 (김지우) : cad_entities 삭제, sparse_embedding 제거, search_vector(tsvector) 및 pg_trgm 인덱스 추가
 """
 
 import enum
 import uuid
 from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text, Enum
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.sql import func
-from sqlalchemy.types import UserDefinedType
 
 from pgvector.sqlalchemy import Vector
 
 from backend.core.database import Base
-
-
-class BoxType(UserDefinedType):
-    def get_col_spec(self, **kw):
-        return "BOX"
 
 
 class SubscriptionPlan(Base):
@@ -188,7 +183,7 @@ class DocumentChunk(Base):
     document_id = Column(String, ForeignKey("documents_s3.id", ondelete="CASCADE"))
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
-    sparse_embedding = Column(JSONB, nullable=True)
+    search_vector = Column(TSVECTOR, nullable=True)  # sparse_embedding 대체 (GENERATED ALWAYS AS ... STORED 로 DB 생성됨)
     dense_embedding = Column(Vector(1024))
     domain = Column(String, nullable=True)
     category = Column(String, nullable=True)
@@ -197,7 +192,8 @@ class DocumentChunk(Base):
     section_id = Column(String, nullable=True)
     chunk_type = Column(String, nullable=True)
     __table_args__ = (
-        Index("ix_perm_chunks_sparse_gin", sparse_embedding, postgresql_using="gin"),
+        Index("idx_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
+        Index("idx_document_chunks_section_trgm", "section_id", postgresql_using="gin", postgresql_ops={"section_id": "gin_trgm_ops"}),
         Index(
             "ix_perm_chunks_embedding_hnsw",
             dense_embedding,
@@ -228,7 +224,7 @@ class TempDocumentChunk(Base):
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
-    sparse_embedding = Column(JSONB, nullable=True)
+    search_vector = Column(TSVECTOR, nullable=True)  # sparse_embedding 대체 (GENERATED ALWAYS AS ... STORED 로 DB 생성됨)
     dense_embedding = Column(Vector(1024))
     domain = Column(String, nullable=True)
     category = Column(String, nullable=True)
@@ -237,7 +233,8 @@ class TempDocumentChunk(Base):
     section_id = Column(String, nullable=True)
     chunk_type = Column(String, nullable=True)
     __table_args__ = (
-        Index("ix_temp_chunks_sparse_gin", sparse_embedding, postgresql_using="gin"),
+        Index("idx_temp_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
+        Index("idx_temp_document_chunks_section_trgm", "section_id", postgresql_using="gin", postgresql_ops={"section_id": "gin_trgm_ops"}),
         Index(
             "ix_temp_chunks_embedding_hnsw",
             dense_embedding,
@@ -275,23 +272,24 @@ class MappingRule(Base):
     is_active = Column(Boolean, default=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
+
 class FixStatus(str, enum.Enum):
     PENDING = "PENDING"       # AI 검토 완료, 사용자 대기 중
     CONFIRMED = "CONFIRMED"   # 사용자가 승인함 (C# 실행 대기)
     APPLIED = "APPLIED"       # C#에서 실제 도면 수정 완료
     REJECTED = "REJECTED"     # 사용자가 거절함
 
+
 class ReviewResult(Base):
     __tablename__ = "review_results"
     id = Column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
     session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False)
-    target_handle = Column(String, index=True, nullable=False) 
-    equipment_id = Column(String, nullable=True)               
+    target_handle = Column(String, index=True, nullable=False)
     violation_type = Column(String, nullable=False)
     violation_level = Column(String, default="WARNING", index=True)
     action = Column(String, nullable=True, default="")         
     description = Column(Text, nullable=True)
-    reference_chunk_id = Column(String, nullable=True, index=True)
+    reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True, index=True)
     proposed_fix = Column(Text, nullable=True)  
     status = Column(Enum(FixStatus), default=FixStatus.PENDING, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
