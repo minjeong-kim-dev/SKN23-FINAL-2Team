@@ -132,12 +132,15 @@ namespace CadSllmAgent.Review
             tr.AddNewlyCreatedDBObject(cloud, true);
             cloud.XData = MakeXData(viol.Id);   // ← DB 등록 후
 
-            // RES-04: MText 주석 — 동일하게 DB 등록 후 XData 설정
+            // RES-04: MText 주석 — DB 등록 후 Width를 명시적으로 재설정
+            // (일부 AutoCAD 버전에서 초기화자의 Width가 등록 전에 무시되는 경우 방어)
             double cloudWidth = x2 - x1;
+            double textWidth  = Math.Max(cloudWidth, 500.0);
             var mtext = BuildAnnotation(db, x1, y2 + margin, viol, colorIdx, cloudWidth);
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
-            mtext.XData = MakeXData(viol.Id);   // ← DB 등록 후
+            mtext.Width = textWidth;            // ← DB 등록 후 Width 재설정
+            mtext.XData = MakeXData(viol.Id);  // ← DB 등록 후
         }
 
         /// <summary>

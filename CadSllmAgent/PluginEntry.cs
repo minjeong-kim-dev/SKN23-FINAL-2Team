@@ -12,13 +12,40 @@ namespace CadSllmAgent
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class PluginEntry : IExtensionApplication
     {
+        /// <summary>
+        /// Windows Registry의 MachineGuid — 노트북 고유 식별자.
+        /// API 등록 시 백엔드에 전달되어 devices 테이블에 자동 기록됩니다.
+        /// </summary>
+        public static string MachineId { get; private set; } = "";
+        public static string Hostname  { get; private set; } = Environment.MachineName;
+        public static string OsUser    { get; private set; } = Environment.UserName;
 
         public void Initialize()
         {
+            MachineId = ReadMachineGuid();
             AcApp.Idle += Application_Idle;
         }
 
         public void Terminate() { }
+
+        /// <summary>
+        /// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid 에서
+        /// Windows 설치 시 생성된 고유 UUID를 읽습니다.
+        /// 읽기 실패 시 "MachineName-UserName" 문자열로 대체합니다.
+        /// </summary>
+        private static string ReadMachineGuid()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Cryptography", writable: false);
+                var guid = key?.GetValue("MachineGuid") as string;
+                if (!string.IsNullOrWhiteSpace(guid))
+                    return guid.Trim().ToLowerInvariant();
+            }
+            catch { }
+            return $"{Environment.MachineName}-{Environment.UserName}".ToLowerInvariant();
+        }
 
         private void Application_Idle(object? sender, EventArgs e)
         {

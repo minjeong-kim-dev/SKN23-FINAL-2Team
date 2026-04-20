@@ -118,6 +118,10 @@ class ArchitectureAgent(BaseAgent):
             tool_choice="auto",
         )
 
+        # LLM이 도구 없이 텍스트로 직접 응답한 경우 → 일반 대화로 처리
+        if isinstance(tool_calls, str) and tool_calls.strip():
+            return self._format_direct_response(payload, tool_calls.strip())
+
         if not isinstance(tool_calls, list) or not tool_calls:
             logging.warning("[ArchitectureAgent] LLM tool 미선택, query fallback 적용")
             tool_calls = [_make_fallback_call(message)]
@@ -131,6 +135,22 @@ class ArchitectureAgent(BaseAgent):
         workflow = ArchWorkflowHandler(session=context, db=db)
         workflow_results = await workflow.handle_tool_calls(tool_calls, context)
         return self._format_agent_response(payload, workflow_results)
+
+    def _format_direct_response(self, payload: dict[str, Any], message: str) -> dict[str, Any]:
+        """LLM 직접 텍스트 응답 (일반 대화) 처리"""
+        return {
+            "domain": self.domain,
+            "drawing_data": payload.get("drawing_data") or {},
+            "retrieved_laws": payload.get("retrieved_laws") or [],
+            "review_result": {
+                "is_violation": False, "violations": [], "suggestions": [],
+                "referenced_laws": [], "final_message": message,
+            },
+            "current_step": "agent_completed",
+            "assistant_response": message,
+            "active_object_ids": list(payload.get("active_object_ids") or []),
+            "pending_fixes": [],
+        }
 
     async def handle_message(
         self,

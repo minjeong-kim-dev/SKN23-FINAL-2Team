@@ -72,13 +72,19 @@ namespace CadSllmAgent.Services
         {
             try
             {
-                ed?.WriteMessage("\n[CAD-Agent] 도면 데이터 추출을 시작합니다...\n");
-                // 1. 도면 데이터 추출 (Extraction)
-                var data = CadDataExtractor.Extract();
-
-                // 2. 파이썬으로 전송 (ApiClient)
-                // 추출 데이터는 용량이 크므로 WebSocket보다는 REST API(POST)로 보냄
-                _ = ApiClient.SendCadDataAsync(data);
+                // 선택된 객체가 있으면 부분 추출, 없으면 전체 추출
+                var selected = CadDataExtractor.ExtractSelected();
+                if (selected != null && selected.EntityCount > 0)
+                {
+                    ed?.WriteMessage($"\n[CAD-Agent] 선택된 {selected.EntityCount}개 객체만 추출합니다...\n");
+                    _ = ApiClient.SendCadDataAsync(selected);
+                }
+                else
+                {
+                    ed?.WriteMessage("\n[CAD-Agent] 도면 전체 데이터 추출을 시작합니다...\n");
+                    var data = CadDataExtractor.Extract();
+                    _ = ApiClient.SendCadDataAsync(data);
+                }
             }
             catch (Exception ex)
             {
@@ -97,6 +103,18 @@ namespace CadSllmAgent.Services
             ed?.WriteMessage($"\n[CAD-Agent] AI 검토 결과 반영 완료 ({_pendingEntities.Count}건)");
         }
 
+        // ── [ActionAgent 연동 방향 결정] ──────────────────────────────────────────
+        // APPROVE_FIX 수신 시 C# DrawingPatcher가 도면을 직접 수정합니다.
+        // (Python ActionAgent 경유 없이 C# 직접 수정 방식으로 확정)
+        //
+        // 흐름:
+        //   React UI → APPROVE_FIX (WebSocket) → Python relay
+        //     → CAD WebSocket → SocketMessageHandler.HandleApproveFix
+        //     → DrawingPatcher.ApplyFix (handle 기반 AutoCAD entity 수정)
+        //     → RevCloudDrawer.RemoveCloud (RevCloud 마크 제거)
+        //
+        // Python ActionAgent(call_action_agent)는 도면 수정 "명령 생성" 단계에서
+        // JSON pending_fix를 구성하는 역할이며, 실제 CAD 적용은 C#이 담당합니다.
         private static void HandleApproveFix(JsonElement root, Editor? ed)
         {
             string violationId = root.GetProperty("payload").GetProperty("violation_id").GetString() ?? "";

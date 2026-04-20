@@ -10,29 +10,57 @@ Modification History :
     - 2026-04-19 (김지우) : 비동기 연결(AsyncSession) 대응에 따른 await 추가
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+from typing import List
 
-from backend.api.schemas.session import SessionCreateRequest, SessionResponse
+from backend.api.schemas.session import (
+    SessionCreateRequest, SessionResponse,
+    FrontendSessionCreateRequest, SessionSummaryResponse, ChatMessageResponse,
+)
 from backend.core.database import get_db
-from backend.services.session_service import create_chat_session, get_chat_session
+from backend.services.session_service import (
+    create_chat_session, get_chat_session,
+    create_session_for_frontend, list_sessions_by_domain,
+    get_session_messages, AGENT_TYPE_TO_DOMAIN,
+)
 
 router = APIRouter()
 
 
-@router.post("/sessions", response_model=SessionResponse)
-async def create_session(body: SessionCreateRequest, db: AsyncSession = Depends(get_db)):
-    try:
-        return await create_chat_session(
-            db=db,
-            device_id=str(body.device_id),
-            domain_type=body.domain_type,
-            session_title=body.session_title,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+# ── 프론트엔드 채팅 UI 전용 엔드포인트 ───────────────────────────────────
 
+@router.get("/sessions", response_model=List[SessionSummaryResponse])
+async def list_sessions(
+    agent_type: str = Query(default="", description="Korean name or domain code"),
+    domain_type: str = Query(default="", description="domain code (pipe/elec/arch/fire)"),
+    db: AsyncSession = Depends(get_db),
+):
+    """도메인별 세션 목록 조회 (프론트엔드 채팅 UI용)."""
+    raw = agent_type or domain_type
+    domain = AGENT_TYPE_TO_DOMAIN.get(raw, raw)
+    if not domain:
+        raise HTTPException(status_code=400, detail="agent_type 또는 domain_type 파라미터가 필요합니다.")
+    return await list_sessions_by_domain(db, domain)
+
+
+@router.post("/sessions", response_model=SessionSummaryResponse)
+async def create_session(body: FrontendSessionCreateRequest, db: AsyncSession = Depends(get_db)):
+    """세션 생성 (프론트엔드 채팅 UI용 — device_id 불필요)."""
+    try:
+        return await create_session_for_frontend(db, body.agent_type, body.dwg_filename)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@router.get("/sessions/{session_id}/messages", response_model=List[ChatMessageResponse])
+async def get_messages(session_id: str, db: AsyncSession = Depends(get_db)):
+    """세션 메시지 목록 조회."""
+    return await get_session_messages(db, session_id)
+
+
+# ── 기존 C# 플러그인 호환 엔드포인트 ─────────────────────────────────────
 
 @router.get("/sessions/{session_id}", response_model=SessionResponse)
 async def get_session(session_id: str, db: AsyncSession = Depends(get_db)):
@@ -45,7 +73,6 @@ async def get_session(session_id: str, db: AsyncSession = Depends(get_db)):
 @router.delete("/sessions/{session_id}", status_code=204)
 async def delete_session(session_id: str, db: AsyncSession = Depends(get_db)):
     """세션과 관련 데이터(메시지, 검토 결과)를 모두 삭제합니다."""
-    # FK CASCADE가 없을 경우를 대비해 순서대로 삭제
     await db.execute(text("DELETE FROM chat_messages   WHERE session_id = :sid"), {"sid": session_id})
     await db.execute(text("DELETE FROM review_results  WHERE session_id = :sid"), {"sid": session_id})
     result = await db.execute(text("DELETE FROM chat_sessions WHERE id = :sid"), {"sid": session_id})

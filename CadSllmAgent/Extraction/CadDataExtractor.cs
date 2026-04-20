@@ -93,6 +93,64 @@ namespace CadSllmAgent.Extraction
             return handles;
         }
 
+        /// <summary>
+        /// 현재 선택된 객체만 추출합니다. 선택이 없으면 null을 반환합니다.
+        /// </summary>
+        public static CadDrawingData? ExtractSelected()
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return null;
+
+            var db = doc.Database;
+            var ed = doc.Editor;
+
+            PromptSelectionResult selResult = ed.SelectImplied();
+            if (selResult.Status != PromptStatus.OK || selResult.Value.Count == 0)
+                return null;
+
+            var selectedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ObjectId id in selResult.Value.GetObjectIds())
+                selectedHandles.Add(id.Handle.ToString());
+
+            var result = new CadDrawingData { DrawingUnit = GetDrawingUnit(db) };
+
+            using var tr = db.TransactionManager.StartTransaction();
+
+            var layerTable = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            var layerState = new Dictionary<string, bool[]>();
+            foreach (ObjectId layerId in layerTable)
+            {
+                var lr = (LayerTableRecord)tr.GetObject(layerId, OpenMode.ForRead);
+                layerState[lr.Name] = new[] { lr.IsOff, lr.IsFrozen };
+            }
+
+            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
+
+            foreach (ObjectId id in btr)
+            {
+                if (!selectedHandles.Contains(id.Handle.ToString())) continue;
+
+                var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                if (ent == null) continue;
+
+                if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1])) continue;
+
+                var cadEnt = BuildCadEntity(tr, ent);
+                if (cadEnt == null) continue;
+
+                result.Entities.Add(cadEnt);
+            }
+
+            tr.Commit();
+
+            result.EntityCount = result.Entities.Count;
+            result.LayerCount  = result.Layers.Count;
+
+            ed.WriteMessage($"\n[EXT-SEL] 선택 추출 완료: {result.EntityCount}개 entity\n");
+            return result;
+        }
+
         public static CadDrawingData Extract()
         {
             var sw  = Stopwatch.StartNew();

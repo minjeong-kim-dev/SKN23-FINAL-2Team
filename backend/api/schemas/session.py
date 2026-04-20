@@ -11,12 +11,14 @@ Modification History :
 """
 
 from uuid import UUID
+from typing import Optional
 
 from pydantic import BaseModel
 
 from backend.api.schemas.agent import AgentDomain
 
 
+# 기존 C# 플러그인 호환용 (device_id 기반)
 class SessionCreateRequest(BaseModel):
     device_id: UUID
     domain_type: AgentDomain
@@ -30,3 +32,26 @@ class SessionResponse(BaseModel):
     session_title: str
     summary_text: str
     recent_chat: str
+
+
+# 프론트엔드 채팅 UI용
+class FrontendSessionCreateRequest(BaseModel):
+    agent_type: str          # "배관" | "전기" | "건축" | "소방" | domain code
+    dwg_filename: str = ""
+
+
+class SessionSummaryResponse(BaseModel):
+    id: str
+    agent_type: str          # domain code ("pipe", "elec", ...)
+    title: str
+    dwg_filename: str
+    created_at: str
+    message_count: int
+
+
+class ChatMessageResponse(BaseModel):
+    id: str
+    session_id: str
+    role: str                # "user" | "agent"
+    content: str
+    created_at: str

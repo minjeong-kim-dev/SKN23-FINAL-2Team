@@ -20,6 +20,7 @@ Modification History :
 from __future__ import annotations
 from typing import Any
 
+from sqlalchemy import text as _sa_text
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
 from backend.services.graph.review_graph import (
     review_graph,
@@ -64,14 +65,18 @@ class AgentService:
         payload: dict[str, Any],
         db=None,
     ):
-        """웹소켓 실시간 중계(Streaming)를 위한 비동기 제너레이터"""
+        """웹소켓 실시간 중계(Streaming)를 위한 비동기 제너레이터.
+
+        완료 시 검토 요약 메시지를 chat_messages에 저장하여
+        같은 세션에서 재검토 시에도 이전 내역이 누적됩니다.
+        """
         if domain not in AGENT_DOMAINS:
             raise ValueError("Invalid domain")
 
         graph_state: AgentState = self._build_initial_state(domain, state, payload)
         graph = self._get_domain_graph(domain)
 
-        final_state = graph_state
+        final_state = dict(graph_state)
 
         async for event in graph.astream(graph_state):
             for node_name, state_values in event.items():
@@ -82,6 +87,29 @@ class AgentService:
                     "step": state_values.get("current_step", "")
                 }
 
+        # ── 검토 완료 후 chat_messages DB 저장 ──────────────────────────────
+        # 같은 세션 내 재검토 시 기존 채팅 내역 위에 결과가 누적됩니다.
+        session_id = (state.get("session_meta") or {}).get("session_id") or payload.get("session_id")
+        if session_id:
+            review_result = final_state.get("review_result") or {}
+            final_message = (
+                review_result.get("final_message")
+                or final_state.get("assistant_response")
+                or ""
+            )
+            user_request = str(payload.get("message") or payload.get("user_request") or "")
+            try:
+                async with SessionLocal() as save_db:
+                    row = await save_db.execute(
+                        _sa_text("SELECT id FROM chat_sessions WHERE id = :sid"),
+                        {"sid": session_id},
+                    )
+                    if row.scalar_one_or_none() is not None:
+                        await append_chat_message(save_db, session_id, "user", user_request)
+                        await append_chat_message(save_db, session_id, "assistant", final_message)
+            except Exception as e:
+                print(f"[run_stream DB 저장 실패] {e}")
+
         yield {
             "status": "complete",
             "final_state": final_state
@@ -89,25 +117,12 @@ class AgentService:
 
 
     async def chat(self, domain: AgentDomain, session_id: str, user_text: str) -> str:
-        """사용자의 일반 질문을 sLLM에 직접 전달하고 텍스트 답변만 반환합니다."""
+        """사용자의 일반 질문을 도메인 그래프로 전달하고 텍스트 답변만 반환합니다."""
         if domain not in AGENT_DOMAINS:
             return "알 수 없는 도메인입니다."
 
         try:
-            domain_label = {
-                "pipe": "배관&용접",
-                "elec": "전기설비",
-                "fire": "소방설비",
-                "arch": "건축",
-            }.get(domain, domain)
-
-            llm = ChatOpenAI(
-                model=settings.OPENAI_MODEL_NAME,
-                api_key=settings.OPENAI_API_KEY,
-                temperature=0.3,
-            )
-
-            # 이전 대화 메모리 로드 + DB 저장을 하나의 세션에서 처리
+            # 이전 대화 메모리 로드
             summary_text = ""
             recent_chat  = ""
             if session_id:
@@ -119,29 +134,27 @@ class AgentService:
                 except Exception:
                     pass
 
-            from backend.services.graph.nodes.memory_summary_node import build_combined_memory
-            memory_context = build_combined_memory(summary_text, recent_chat)
+            graph = self._get_domain_graph(domain)
+            chat_state = {
+                "messages": [("user", user_text)],
+                "retry_count": 0,
+                "session_meta": {"session_id": session_id, "domain_type": domain},
+                "user_request": user_text,
+                "drawing_data": {},
+                "retrieved_laws": [],
+                "retrieved_specs": [],
+                "pending_fixes": [],
+                "summary_text": summary_text,
+                "recent_chat": recent_chat,
+            }
 
-            system_content = (
-                f"당신은 {domain_label} 분야 전문 AI 어시스턴트입니다. "
-                "사용자의 질문에 친절하고 전문적으로 답변하세요.\n\n"
-                "[시스템 워크플로우 안내]\n"
-                "- 도면 규격 검토(위반 사항 확인, 수정 제안)는 화면 하단의 '도면 규격 검토(AI)' 버튼으로 실행합니다.\n"
-                "- 버튼 클릭 시 AI가 CAD 도면을 분석하고 위반 사항을 '위반 사항' 탭에 표시합니다.\n"
-                "- 수정 승인/거부는 위반 사항 탭의 각 항목에서 선택합니다.\n"
-                "- 이 채팅창은 도면 관련 질문, 규정 문의, 일반 상담에 사용합니다.\n"
-                "사용자가 '수정할 것 확인', '검토해줘', '위반 사항 확인' 등을 요청하면 "
-                "'도면 규격 검토(AI) 버튼을 눌러주세요'라고 안내하세요."
+            result = await graph.ainvoke(chat_state)
+            review_result = result.get("review_result") or {}
+            ai_response = (
+                review_result.get("final_message")
+                or result.get("assistant_response")
+                or "죄송합니다. 답변을 생성하지 못했습니다."
             )
-            if memory_context:
-                system_content += f"\n\n[이전 대화 맥락]\n{memory_context}"
-
-            messages = [
-                {"role": "system", "content": system_content},
-                {"role": "user",   "content": user_text},
-            ]
-            response = await llm.ainvoke(messages)
-            ai_response = response.content if hasattr(response, "content") else str(response)
 
             # DB에 대화 내역 + 롤링 메모리 저장 (세션이 이미 DB에 있을 때만)
             if session_id and (summary_text or recent_chat or True):

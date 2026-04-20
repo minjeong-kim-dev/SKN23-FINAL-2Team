@@ -127,7 +127,8 @@ async def finalize_node(state: AgentState) -> Dict[str, Any]:
                 *state.get("messages", []),
             ]
         )
-        return {"review_result": result.model_dump(), "current_step": "review_completed"}
+        result_dict = result.model_dump() if hasattr(result, "model_dump") else dict(result)
+        return {"review_result": result_dict, "current_step": "review_completed"}
     except ValidationError as exc:
         next_retry = state.get("retry_count", 0) + 1
         if next_retry >= 3:
