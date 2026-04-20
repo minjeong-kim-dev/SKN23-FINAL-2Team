@@ -136,6 +136,11 @@ class AgentService:
 
             graph = self._get_domain_graph(domain)
             chat_state = {
+                "session_id": session_id or "unknown",
+                "org_id": "unknown",
+                "device_id": "unknown",
+                "user_query": user_text,
+                "chat_history": [{"role": "user", "content": user_text}],
                 "messages": [("user", user_text)],
                 "retry_count": 0,
                 "session_meta": {"session_id": session_id, "domain_type": domain},
@@ -149,10 +154,14 @@ class AgentService:
             }
 
             result = await graph.ainvoke(chat_state)
-            review_result = result.get("review_result") or {}
+            
+            result_dict = result.dict() if hasattr(result, "dict") else result
+            review_result = result_dict.get("review_result") or {}
             ai_response = (
                 review_result.get("final_message")
-                or result.get("assistant_response")
+                or result_dict.get("assistant_response")
+                or result_dict.get("ai_response")
+                or getattr(result, "ai_response", None)
                 or "죄송합니다. 답변을 생성하지 못했습니다."
             )
 
