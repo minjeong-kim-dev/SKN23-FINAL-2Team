@@ -169,6 +169,11 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         tool_choice="auto",
     )
 
+    # LLM이 도구 없이 텍스트로 직접 응답한 경우 → 그대로 반환 (일반 대화)
+    if isinstance(tool_calls, str) and tool_calls.strip():
+        logging.info("[PipingNode] LLM 텍스트 직접 응답 — 도구 호출 없음")
+        return _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
+
     if not isinstance(tool_calls, list) or not tool_calls:
         logging.warning("[PipingNode] LLM tool 미선택, fallback 적용 (drawing=%s)", has_drawing)
         tool_calls = [_make_fallback_call(message, has_drawing)]
@@ -304,6 +309,11 @@ def _format_state(state: AgentState, workflow_results: list) -> AgentState:
         # ── cad_info 결과 ─────────────────────────────────────────────────
         elif agent == "cad_info":
             final_message = f"CAD 객체 정보 조회 결과:\n{result}"
+            current_step = "agent_completed"
+
+        # ── 직접 텍스트 응답 (일반 대화) ──────────────────────────────────
+        elif agent == "direct" and isinstance(result, str):
+            final_message = result
             current_step = "agent_completed"
 
     if not final_message:

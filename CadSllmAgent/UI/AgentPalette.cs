@@ -152,18 +152,35 @@ namespace CadSllmAgent.UI
 
         /// <summary>
         /// React 마운트 완료(REACT_READY) 수신 시 호출.
-        /// 대기 중인 에이전트가 있으면 OPEN_AGENT 메시지를 전송한다.
+        /// 1) 노트북 고유 식별자(MACHINE_INFO)를 먼저 전송한다.
+        ///    → React API 등록 창에서 machine_id를 백엔드로 함께 보내어
+        ///      devices 테이블에 자동 기록할 수 있게 한다.
+        /// 2) 대기 중인 에이전트가 있으면 OPEN_AGENT 메시지를 전송한다.
         /// </summary>
         public static void OnReactReady()
         {
+            // ── 1) 노트북 식별 정보 전달 ─────────────────────────────────────────
+            var machineJson = JsonSerializer.Serialize(new
+            {
+                action  = "MACHINE_INFO",
+                payload = new
+                {
+                    machine_id = PluginEntry.MachineId,
+                    hostname   = PluginEntry.Hostname,
+                    os_user    = PluginEntry.OsUser,
+                }
+            });
+            PostMessage(machineJson);
+
+            // ── 2) 에이전트 복원 ──────────────────────────────────────────────────
             if (string.IsNullOrEmpty(_lastAgent)) return;
             string dwgName = GetCurrentDwgName();
-            string json = JsonSerializer.Serialize(new
+            string agentJson = JsonSerializer.Serialize(new
             {
                 action  = "OPEN_AGENT",
                 payload = new { agent = _lastAgent, dwg = dwgName }
             });
-            PostMessage(json);
+            PostMessage(agentJson);
         }
 
         private static void SetOn()  => _isOn = true;

@@ -12,9 +12,15 @@
  */
 
 // ── 설정 ─────────────────────────────────────────────────────────────
-const USE_LOCAL_STORAGE = true; // true = 데모 모드 (localStorage), false = 백엔드 API
+const USE_LOCAL_STORAGE = false; // true = 데모 모드 (localStorage), false = 백엔드 API
 const API_BASE = "http://localhost:8000/api/v1";
 const LS_KEY = "cad-agent-sessions";
+
+// 한글 에이전트명 → 도메인 코드 매핑
+const AGENT_TO_DOMAIN: Record<string, string> = {
+  "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire",
+  "elec": "elec", "pipe": "pipe", "arch": "arch", "fire": "fire",
+};
 
 // ── 타입 ─────────────────────────────────────────────────────────────
 
@@ -95,9 +101,9 @@ export async function fetchSessionList(
       }));
   }
 
-  // 백엔드 연동
+  const domain = AGENT_TO_DOMAIN[agentType] ?? agentType;
   const res = await fetch(
-    `${API_BASE}/sessions?agent_type=${encodeURIComponent(agentType)}`,
+    `${API_BASE}/sessions?agent_type=${encodeURIComponent(domain)}`,
   );
   if (!res.ok) throw new Error(`세션 목록 조회 실패: ${res.status}`);
   return res.json();
@@ -114,7 +120,10 @@ export async function fetchSessionMessages(
   }
 
   const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`);
-  if (!res.ok) throw new Error(`메시지 조회 실패: ${res.status}`);
+  if (!res.ok) {
+    if (res.status === 404) return [];
+    throw new Error(`메시지 조회 실패: ${res.status}`);
+  }
   return res.json();
 }
 
@@ -148,16 +157,17 @@ export async function createSession(
     };
   }
 
+  const domain = AGENT_TO_DOMAIN[agentType] ?? agentType;
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ agent_type: agentType, dwg_filename: dwgFilename }),
+    body: JSON.stringify({ agent_type: domain, dwg_filename: dwgFilename }),
   });
   if (!res.ok) throw new Error(`세션 생성 실패: ${res.status}`);
   return res.json();
 }
 
-/** 세션에 메시지 추가 (로컬 저장) */
+/** 세션에 메시지 추가 */
 export async function addMessage(
   sessionId: string,
   role: "user" | "agent",
@@ -186,14 +196,9 @@ export async function addMessage(
     return msg;
   }
 
-  // 백엔드 연동 시 POST /sessions/{sessionId}/messages
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ role, content }),
-  });
-  if (!res.ok) throw new Error(`메시지 저장 실패: ${res.status}`);
-  return res.json();
+  // 백엔드 모드: 메시지 저장은 WebSocket 핸들러(agent_service.chat)가 담당하므로
+  // UI 상태용 객체만 반환 (중복 저장 방지)
+  return msg;
 }
 
 /** 세션 삭제 (localStorage + 백엔드 DB 동시 삭제) */

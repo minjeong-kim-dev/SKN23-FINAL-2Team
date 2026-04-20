@@ -68,6 +68,104 @@ async def create_chat_session(
     }
 
 
+AGENT_TYPE_TO_DOMAIN = {
+    "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire",
+    "elec": "elec", "pipe": "pipe", "arch": "arch", "fire": "fire",
+}
+
+
+async def create_session_for_frontend(
+    db: AsyncSession,
+    agent_type: str,
+    dwg_filename: str = "",
+) -> dict:
+    """프론트엔드 채팅 UI에서 호출하는 간소화된 세션 생성 (device_id 불필요)."""
+    domain_type = AGENT_TYPE_TO_DOMAIN.get(agent_type, agent_type)
+    title = "새 대화"
+
+    result = await db.execute(
+        text(
+            """
+            INSERT INTO chat_sessions (domain_type, session_title, summary_text, recent_chat)
+            VALUES (:domain_type, :session_title, '', '')
+            RETURNING id, domain_type, session_title, created_at
+            """
+        ),
+        {"domain_type": domain_type, "session_title": title},
+    )
+    await db.commit()
+    row = result.mappings().one()
+    created_at = row["created_at"]
+    return {
+        "id": str(row["id"]),
+        "agent_type": str(row["domain_type"]),
+        "title": str(row["session_title"]),
+        "dwg_filename": dwg_filename,
+        "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at or ""),
+        "message_count": 0,
+    }
+
+
+async def list_sessions_by_domain(db: AsyncSession, domain_type: str) -> list[dict]:
+    """도메인별 세션 목록 조회 (메시지 수 포함)."""
+    result = await db.execute(
+        text(
+            """
+            SELECT cs.id, cs.domain_type, cs.session_title, cs.created_at,
+                   COUNT(cm.id) AS message_count
+            FROM chat_sessions cs
+            LEFT JOIN chat_messages cm ON cm.session_id = cs.id
+            WHERE cs.domain_type = :domain_type
+            GROUP BY cs.id, cs.domain_type, cs.session_title, cs.created_at
+            ORDER BY cs.created_at DESC
+            """
+        ),
+        {"domain_type": domain_type},
+    )
+    rows = result.mappings().all()
+    out = []
+    for row in rows:
+        created_at = row["created_at"]
+        out.append({
+            "id": str(row["id"]),
+            "agent_type": str(row["domain_type"]),
+            "title": str(row["session_title"] or "새 대화"),
+            "dwg_filename": "",
+            "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at or ""),
+            "message_count": int(row["message_count"]),
+        })
+    return out
+
+
+async def get_session_messages(db: AsyncSession, session_id: str) -> list[dict]:
+    """세션의 채팅 메시지 목록 조회."""
+    result = await db.execute(
+        text(
+            """
+            SELECT id, session_id, role, content, created_at
+            FROM chat_messages
+            WHERE session_id = :session_id
+            ORDER BY created_at ASC
+            """
+        ),
+        {"session_id": session_id},
+    )
+    rows = result.mappings().all()
+    out = []
+    for row in rows:
+        created_at = row["created_at"]
+        # DB의 "assistant" → 프론트의 "agent" 로 변환
+        role = "agent" if row["role"] == "assistant" else str(row["role"])
+        out.append({
+            "id": str(row["id"]),
+            "session_id": str(row["session_id"]),
+            "role": role,
+            "content": str(row["content"] or ""),
+            "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at or ""),
+        })
+    return out
+
+
 async def get_chat_session(db: AsyncSession, session_id: str) -> dict:
     query = text(
         """

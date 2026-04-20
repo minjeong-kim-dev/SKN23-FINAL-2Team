@@ -97,6 +97,11 @@ function ChatApp() {
       try {
         const msg = JSON.parse((event as any).data);
         if (msg.action === "OPEN_AGENT") openAgent(msg.payload.agent, msg.payload.dwg);
+        if (msg.action === "MACHINE_INFO" && msg.payload) {
+          localStorage.setItem("skn23_machine_id", msg.payload.machine_id || "");
+          localStorage.setItem("skn23_hostname", msg.payload.hostname || "");
+          localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
+        }
       } catch { }
     };
     if (window.chrome?.webview) {

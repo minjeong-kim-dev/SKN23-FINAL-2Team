@@ -136,6 +136,10 @@ class FireAgent(BaseAgent):
             tool_choice="auto",
         )
 
+        # LLM이 도구 없이 텍스트로 직접 응답한 경우 → 일반 대화로 처리
+        if isinstance(tool_calls, str) and tool_calls.strip():
+            return self._format_direct_response(payload, tool_calls.strip())
+
         if not isinstance(tool_calls, list) or not tool_calls:
             tool_calls = [{"function": {"name": "call_query_agent", "arguments": json.dumps({"query": user_request}, ensure_ascii=False)}}]
 
@@ -145,6 +149,21 @@ class FireAgent(BaseAgent):
         
         # 4. 필수 규격 반환
         return self._format_agent_response(payload, workflow_results)
+
+    def _format_direct_response(self, payload: dict[str, Any], message: str) -> dict[str, Any]:
+        """LLM 직접 텍스트 응답 (일반 대화) 처리"""
+        return {
+            "drawing_data": payload.get("drawing_data") or {},
+            "retrieved_laws": payload.get("retrieved_laws") or [],
+            "review_result": {
+                "is_violation": False, "violations": [], "suggestions": [],
+                "referenced_laws": [], "final_message": message,
+            },
+            "current_step": "agent_completed",
+            "assistant_response": message,
+            "active_object_ids": list(payload.get("active_object_ids") or []),
+            "pending_fixes": [],
+        }
 
     def _format_agent_response(self, payload: dict[str, Any], workflow_results: list) -> dict[str, Any]:
         """

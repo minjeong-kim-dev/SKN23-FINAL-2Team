@@ -32,14 +32,35 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 async def _run_migrations():
     """앱 시작 시 필요한 DB 스키마 패치를 적용합니다."""
-    try:
-        async with engine.begin() as conn:
-            # chat_sessions.device_id NOT NULL 제약 해제
-            await conn.execute(text(
-                "ALTER TABLE chat_sessions ALTER COLUMN device_id DROP NOT NULL"
-            ))
-    except Exception:
-        pass  # 이미 nullable이거나 컬럼이 없는 경우 무시
+    schema_migrations = [
+        "ALTER TABLE chat_sessions ALTER COLUMN device_id DROP NOT NULL",
+        "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
+    ]
+    # skn23 시드: api_key='1234' → org(skn23) + license 보장
+    # device는 API 등록 시 machine_id 기반 자동 생성
+    demo_seed = [
+        "DELETE FROM devices WHERE machine_id LIKE 'browser-%'",
+        "DELETE FROM licenses WHERE api_key = '1234'",
+        """
+        INSERT INTO organizations (id, company_name, admin_email, password_hash, plan, max_seats, is_active)
+        VALUES ('00000000-0000-0000-0000-000000000001', 'skn23', 'admin@skn23.local', '', 'pro', 10, true)
+        ON CONFLICT (id) DO UPDATE SET company_name = EXCLUDED.company_name, plan = 'pro', max_seats = 10
+        """,
+        """
+        INSERT INTO licenses (id, org_id, api_key, status)
+        VALUES ('00000000-0000-0000-0000-000000000002',
+                '00000000-0000-0000-0000-000000000001',
+                '1234', 'active')
+        """,
+    ]
+    # 각 SQL을 독립 트랜잭션으로 실행 (하나 실패해도 나머지 진행)
+    for sql in schema_migrations + demo_seed:
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text(sql))
+        except Exception as e:
+            print(f"[Migration] 무시: {e}")
 
 
 @asynccontextmanager
