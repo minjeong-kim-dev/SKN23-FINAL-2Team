@@ -66,11 +66,13 @@ agent_service = AgentService()
 
 class AgentReviewRequest(BaseModel):
     session_id: str
+    cad_cache_id: Optional[str] = None
     domain: str
     active_object_ids: List[str]
     spec_document_ids: Optional[List[str]] = None
     review_mode: str = "KEC_ONLY"
     user_prompt: Optional[str] = None
+    org_id: Optional[str] = None
 
 class AgentReviewResponse(BaseModel):
     status: str
@@ -171,6 +173,7 @@ async def start_agent_review(
             "message": body.user_prompt,
             "retrieved_specs": retrieved_specs,
             "review_mode": body.review_mode,
+            "org_id": body.org_id or "",
         }
 
         # 세션이 DB에 있을 때만 상태 저장
@@ -180,13 +183,15 @@ async def start_agent_review(
             pass
 
         job_id = f"job_{body.session_id}_{int(time.time())}"
+        cad_cache_id = body.cad_cache_id or body.session_id
         
         background_tasks.add_task(
             run_agent_background_task,
             session_id=body.session_id,
             domain=body.domain,
             payload=payload,
-            job_id=job_id
+            job_id=job_id,
+            cad_cache_id=cad_cache_id,
         )
 
         return AgentReviewResponse(
@@ -200,7 +205,7 @@ async def start_agent_review(
         logging.exception("[/agent/start] 예기치 않은 오류")
         raise HTTPException(status_code=500, detail=str(exc))
 
-async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str):
+async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str, cad_cache_id: str | None = None):
     async with SessionLocal() as db:
         try:
             # 세션이 DB에 없으면(C# GUID 등) 자동 생성 후 DB에 영구 저장
@@ -222,6 +227,15 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             normalized_payload = normalize_agent_payload(payload)
             normalized_payload = merge_agent_payload_with_state(state, normalized_payload)
 
+            # org_id를 runtime_meta에 주입 (매핑 룰 DB 조회에 필요)
+            org_id = payload.get("org_id") or ""
+            print(f"[Agent DEBUG] org_id 수신값='{org_id}' (payload key존재={('org_id' in payload)})")
+            if org_id:
+                state["runtime_meta"] = {**(state.get("runtime_meta") or {}), "org_id": org_id}
+                print(f"[Agent DEBUG] org_id={org_id} → runtime_meta에 주입됨")
+            else:
+                print(f"[Agent DEBUG] ⚠ org_id 비어있음 — 프론트엔드 localStorage(skn23_org_id) 확인 필요")
+
             user_request = str(normalized_payload.get("message") or "")
             active_object_ids = list(normalized_payload.get("active_object_ids") or [])
 
@@ -229,12 +243,23 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
             # /agent/start는 drawing_data를 payload에 포함하지 않으므로 Redis 캐시에서 복원
+            # cad_cache_id: C#이 /cad/analyze에 보낸 키 (기존 세션과 다를 수 있음)
+            cache_key = cad_cache_id or session_id
             if not runtime_drawing_data:
-                runtime_drawing_data = await cad_service.get_drawing_data(session_id)
+                runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
             runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
             state["drawing_data"] = runtime_drawing_data
             state["retrieved_laws"] = runtime_retrieved_laws
             state["retrieved_specs"] = payload.get("retrieved_specs", [])
+
+            # 디버그: 에이전트에 전달되는 데이터 요약
+            entities = (runtime_drawing_data.get("entities") or runtime_drawing_data.get("elements") or [])
+            print(f"[Agent DEBUG] cache_key={cache_key}, entities={len(entities)}, "
+                  f"active_ids={len(active_object_ids)}, specs={len(state['retrieved_specs'])}, "
+                  f"laws={len(runtime_retrieved_laws)}")
+            if entities:
+                sample = entities[0]
+                print(f"[Agent DEBUG] entity sample: type={sample.get('type')}, layer={sample.get('layer')}, keys={list(sample.keys())[:8]}")
 
             if user_request and _persist:
                 message_id = await append_chat_message(
@@ -307,10 +332,17 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
                 await save_agent_state(db, session_id, state)
 
             # WebSocket으로 결과 전송 (C# RevCloud + React UI)
+            review_result = state.get("review_result") or {}
+            violations_count = len(review_result.get("violations") or [])
+            final_msg = (review_result.get("final_message") or "")[:200]
+            print(f"[Agent OK] session={session_id}, violations={violations_count}")
+            print(f"[Agent OK] final_message: {final_msg}")
             await _send_review_websocket(session_id, state, assistant_message)
 
         except Exception as e:
-            logging.error(f"Agent Graph Execution Failed [{job_id}]: {str(e)}")
+            import traceback
+            print(f"[Agent ERROR] [{job_id}]: {e}")
+            traceback.print_exc()
             await manager.send_to_group(
                 {"action": "ERROR", "session_id": session_id, "message": str(e)}, "ui"
             )

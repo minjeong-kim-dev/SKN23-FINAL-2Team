@@ -34,6 +34,7 @@ interface AgentState {
   cadEvent: { sessionId: string; ts: number } | null;
 
   addMessage: (msg: Message) => void;
+  setMessages: (msgs: Message[]) => void;
   setAnalyzing: (status: boolean) => void;
   setReviewResults: (data: { annotated_entities: AnnotatedEntity[] }) => void;
   setActiveObjectIds: (ids: string[]) => void;
@@ -57,6 +58,7 @@ export const useAgentStore = create<AgentState>((set) => ({
   cadEvent: null,
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
+  setMessages: (msgs) => set({ messages: msgs }),
   setAnalyzing: (status) => set({ isAnalyzing: status }),
   setReviewResults: (data) =>
     set({ reviewResults: data.annotated_entities || [], isAnalyzing: false }),

@@ -5,6 +5,7 @@ using Autodesk.AutoCAD.Interop;
 using Autodesk.AutoCAD.Interop.Common;
 using CadSllmAgent.UI;
 using CadSllmAgent.Services;
+using CadSllmAgent.Extraction;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent
@@ -19,6 +20,8 @@ namespace CadSllmAgent
         public static string MachineId { get; private set; } = "";
         public static string Hostname  { get; private set; } = Environment.MachineName;
         public static string OsUser    { get; private set; } = Environment.UserName;
+        public static string OrgId     { get; set; } = "";
+        public static string DeviceId  { get; set; } = "";
 
         public void Initialize()
         {
@@ -51,6 +54,9 @@ namespace CadSllmAgent
         {
             AcApp.Idle -= Application_Idle;
             CreateTopMenuBar();
+
+            // AutoCAD 선택 이벤트 캐싱 (WebView2 포커스 이동 시 선택 보존)
+            CadDataExtractor.HookSelectionEvents();
 
             // 플러그인 로드 시 자동 에이전트 창 열기
             AgentPalette.Show();

@@ -6,7 +6,6 @@ Description : API Key(License) 검증 및 디바이스 자동 등록 라우터
 import os
 import platform
 import socket
-import subprocess
 import uuid as _uuid
 import logging
 
@@ -21,24 +20,34 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# ── 서버 시작 시 1회만 읽어서 캐싱 ────────────────────────────────────
+_CACHED_MACHINE_GUID: str | None = None
+
 
 def _get_local_machine_guid() -> str:
-    """현재 서버(로컬) 머신의 Windows MachineGuid를 읽는다."""
-    if platform.system() != "Windows":
-        return f"linux-{_uuid.getnode()}"
-    try:
-        result = subprocess.run(
-            ["reg", "query",
-             r"HKLM\SOFTWARE\Microsoft\Cryptography",
-             "/v", "MachineGuid"],
-            capture_output=True, text=True, timeout=5,
-        )
-        for line in result.stdout.splitlines():
-            if "MachineGuid" in line:
-                return line.split()[-1].strip()
-    except Exception:
-        pass
-    return str(_uuid.getnode())
+    """Windows 레지스트리에서 MachineGuid를 읽는다 (winreg 직접 사용)."""
+    global _CACHED_MACHINE_GUID
+    if _CACHED_MACHINE_GUID:
+        return _CACHED_MACHINE_GUID
+
+    if platform.system() == "Windows":
+        try:
+            import winreg
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Cryptography",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            )
+            value, _ = winreg.QueryValueEx(key, "MachineGuid")
+            winreg.CloseKey(key)
+            _CACHED_MACHINE_GUID = str(value)
+            return _CACHED_MACHINE_GUID
+        except Exception as e:
+            print(f"[License] winreg 실패: {e}")
+    # Linux / Mac 폴백
+    _CACHED_MACHINE_GUID = f"{_uuid.getnode():012x}"
+    return _CACHED_MACHINE_GUID
 
 
 def _get_local_hostname() -> str:
@@ -46,7 +55,10 @@ def _get_local_hostname() -> str:
 
 
 def _get_local_os_user() -> str:
-    return os.getlogin()
+    try:
+        return os.getlogin()
+    except OSError:
+        return os.environ.get("USERNAME", os.environ.get("USER", "unknown"))
 
 
 async def _upsert_device(
@@ -97,6 +109,16 @@ async def _upsert_device(
 
     await db.commit()
     return device_id
+
+
+@router.get("/machine-info")
+async def get_machine_info():
+    """현재 서버(로컬) 머신의 식별 정보를 반환한다."""
+    guid = _get_local_machine_guid()
+    host = _get_local_hostname()
+    user = _get_local_os_user()
+    print(f"[License] machine-info → guid={guid}, host={host}, user={user}")
+    return {"machine_id": guid, "hostname": host, "os_user": user}
 
 
 @router.post("/verify")

@@ -20,26 +20,35 @@ def get_s3_client():
     )
 
 async def cleanup_expired_s3_objects():
-    """만료된 임시 시방서 파기 로직"""
-    s3 = get_s3_client()
+    """만료된 CAD 원본·분석 결과 파기 로직 (3일 TTL).
 
-    prefix = settings.S3_PREFIX_TEMP 
-    
-    response = s3.list_objects_v2(Bucket=settings.AWS_S3_BUCKET_NAME, Prefix=prefix)
-    objects = response.get("Contents", [])
-    
-    # 24시간 기준 계산 (UTC 기준) : 데이터 정합성 떄문에 한국시간으로 사용 안하는거임.
-    threshold = datetime.now(timezone.utc) - timedelta(hours=24)
-    
-    expired = [
-        {"Key": obj["Key"]} for obj in objects
-        if obj["LastModified"] < threshold
-    ]
-    
+    대상 경로 패턴:
+      - {org_id}/{device_id}/cad/raw/…
+      - {org_id}/{device_id}/cad/analyzed/…
+
+    S3는 prefix 단위 listing만 지원하므로 전체 목록을 스캔 후
+    경로에 '/cad/' 가 포함된 객체만 필터링합니다.
+    """
+    s3 = get_s3_client()
+    bucket = settings.AWS_S3_BUCKET_NAME
+    threshold = datetime.now(timezone.utc) - timedelta(days=3)
+
+    expired = []
+    paginator = s3.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket):
+        for obj in page.get("Contents", []):
+            key: str = obj["Key"]
+            # /cad/raw/ 또는 /cad/analyzed/ 경로만 삭제 대상
+            if "/cad/raw/" in key or "/cad/analyzed/" in key:
+                if obj["LastModified"] < threshold:
+                    expired.append({"Key": key})
+
     if expired:
-        s3.delete_objects(
-            Bucket=settings.AWS_S3_BUCKET_NAME,
-            Delete={"Objects": expired}
-        )
+        # delete_objects 는 최대 1000개씩 처리
+        for i in range(0, len(expired), 1000):
+            s3.delete_objects(
+                Bucket=bucket,
+                Delete={"Objects": expired[i:i + 1000]},
+            )
         return len(expired)
     return 0

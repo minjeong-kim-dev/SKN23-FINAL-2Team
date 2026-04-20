@@ -300,3 +300,4 @@ class ArchitectureAgent(BaseAgent):
                 "required_value": str(item.get("required_value") or ""),
             })
         return out
+

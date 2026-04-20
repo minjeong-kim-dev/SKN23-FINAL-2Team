@@ -49,14 +49,32 @@ class AgentService:
         db=None,
     ) -> dict[str, Any]:
         """기존 동기적(한 번에 반환) 실행 메서드"""
+        import time as _time
+
         if domain not in AGENT_DOMAINS:
             raise ValueError("Invalid domain")
 
         graph_state: AgentState = self._build_initial_state(domain, state, payload)
         graph = self._get_domain_graph(domain)
-        result_state = await graph.ainvoke(graph_state)
 
-        return self._format_result(domain, result_state, payload)
+        t0 = _time.time()
+        last_t = t0
+        final_state = dict(graph_state)
+
+        print(f"[Agent TRACK] ▶ {domain} 그래프 실행 시작")
+        async for event in graph.astream(graph_state):
+            for node_name, state_values in event.items():
+                now = _time.time()
+                node_sec = now - last_t
+                total_sec = now - t0
+                final_state.update(state_values)
+                step = state_values.get("current_step", "")
+                print(f"[Agent TRACK]  {node_name:<25} {node_sec:5.1f}s  (누적 {total_sec:5.1f}s)  step={step}")
+                last_t = now
+
+        print(f"[Agent TRACK] ■ 완료 — 총 {_time.time() - t0:.1f}s")
+
+        return self._format_result(domain, final_state, payload)
 
     async def run_stream(
         self,
@@ -134,6 +152,17 @@ class AgentService:
                 except Exception:
                     pass
 
+            # Redis에 캐시된 도면 데이터가 있으면 자동 로드
+            drawing_data: dict = {}
+            if session_id:
+                try:
+                    from backend.services.cad_service import cad_service
+                    drawing_data = await cad_service.get_drawing_data(session_id) or {}
+                    if drawing_data:
+                        print(f"[Chat] Redis 캐시 도면 로드: session={session_id}, entities={len(drawing_data.get('entities', []))}")
+                except Exception:
+                    pass
+
             graph = self._get_domain_graph(domain)
             chat_state = {
                 "session_id": session_id or "unknown",
@@ -145,7 +174,7 @@ class AgentService:
                 "retry_count": 0,
                 "session_meta": {"session_id": session_id, "domain_type": domain},
                 "user_request": user_text,
-                "drawing_data": {},
+                "drawing_data": drawing_data,
                 "retrieved_laws": [],
                 "retrieved_specs": [],
                 "pending_fixes": [],

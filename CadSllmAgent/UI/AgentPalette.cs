@@ -107,6 +107,12 @@ namespace CadSllmAgent.UI
                                     .GetProperty("action").GetString() ?? "";
                                 if (action == "REACT_READY")
                                     OnReactReady();
+                                else if (action == "SESSION_INFO")
+                                {
+                                    var p = doc.RootElement.GetProperty("payload");
+                                    PluginEntry.OrgId    = p.TryGetProperty("org_id",    out var o) ? (o.GetString() ?? "") : "";
+                                    PluginEntry.DeviceId = p.TryGetProperty("device_id", out var d) ? (d.GetString() ?? "") : "";
+                                }
                             }
                             catch { }
                         };

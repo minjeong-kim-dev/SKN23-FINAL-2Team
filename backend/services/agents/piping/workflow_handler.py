@@ -144,24 +144,7 @@ class PipingWorkflowHandler:
 
             # ── call_action_agent ─────────────────────────────────────────
             elif func_name == "call_action_agent":
-                raw = args.get("modifications")
-                if raw:
-                    try:
-                        modifications = json.loads(raw) if isinstance(raw, str) else raw
-                    except json.JSONDecodeError:
-                        modifications = []
-                else:
-                    # LLM이 modifications를 제공하지 않으면 context의 pending_fixes 사용
-                    modifications = [
-                        {
-                            "equipment_id": f["equipment_id"],
-                            "proposed_fix": f["proposed_fix"],
-                        }
-                        for f in (context.get("pending_fixes") or [])
-                        if f.get("proposed_fix")
-                    ]
-
-                result = self.action_agent.generate_command(modifications)
+                result = await self.action_agent.analyze_and_fix(context, domain="pipe")
                 final_actions.append({"agent": "action", "result": result})
 
             # ── get_cad_entity_info ───────────────────────────────────────
