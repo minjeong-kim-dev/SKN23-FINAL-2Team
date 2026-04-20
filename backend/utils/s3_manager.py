@@ -29,12 +29,12 @@ class S3Manager:
     # backend/utils/s3_manager.py
 
     def get_s3_key(
-        self, 
-        data_type: Literal['raw', 'analyzed', 'spec'], 
-        org_id: str, 
-        device_id: Optional[str], 
-        uuid: str, 
-        domain: str,
+        self,
+        data_type: Literal['raw', 'analyzed', 'spec'],
+        org_id: str,
+        device_id: Optional[str],
+        uuid: str,
+        domain: str = "",
         extension: str = "json"
     ) -> str:
         """

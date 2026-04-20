@@ -35,21 +35,22 @@ router = APIRouter()
 async def list_sessions(
     agent_type: str = Query(default="", description="Korean name or domain code"),
     domain_type: str = Query(default="", description="domain code (pipe/elec/arch/fire)"),
+    device_id: str = Query(default="", description="기기 UUID — 있으면 해당 기기 세션만 반환"),
     db: AsyncSession = Depends(get_db),
 ):
-    """도메인별 세션 목록 조회 (프론트엔드 채팅 UI용)."""
+    """도메인 + 기기별 세션 목록 조회 (프론트엔드 채팅 UI용)."""
     raw = agent_type or domain_type
     domain = AGENT_TYPE_TO_DOMAIN.get(raw, raw)
     if not domain:
         raise HTTPException(status_code=400, detail="agent_type 또는 domain_type 파라미터가 필요합니다.")
-    return await list_sessions_by_domain(db, domain)
+    return await list_sessions_by_domain(db, domain, device_id)
 
 
 @router.post("/sessions", response_model=SessionSummaryResponse)
 async def create_session(body: FrontendSessionCreateRequest, db: AsyncSession = Depends(get_db)):
-    """세션 생성 (프론트엔드 채팅 UI용 — device_id 불필요)."""
+    """세션 생성 (프론트엔드 채팅 UI용). device_id가 있으면 기기에 귀속."""
     try:
-        return await create_session_for_frontend(db, body.agent_type, body.dwg_filename)
+        return await create_session_for_frontend(db, body.agent_type, body.dwg_filename, body.device_id)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

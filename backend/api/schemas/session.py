@@ -38,6 +38,7 @@ class SessionResponse(BaseModel):
 class FrontendSessionCreateRequest(BaseModel):
     agent_type: str          # "배관" | "전기" | "건축" | "소방" | domain code
     dwg_filename: str = ""
+    device_id: str = ""      # localStorage skn23_device_id — 없으면 device 미인증 상태
 
 
 class SessionSummaryResponse(BaseModel):

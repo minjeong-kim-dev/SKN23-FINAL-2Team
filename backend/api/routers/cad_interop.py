@@ -50,10 +50,16 @@ async def analyze_cad(payload: dict, background_tasks: BackgroundTasks):
         entity_count = drawing_data.get("entity_count", 0)
 
         # 3. Redis 캐시는 즉시 저장 (agent/start가 drawing_data를 즉시 읽을 수 있도록)
-        await cad_service.cache_drawing(session_id, drawing_data)
-        # S3 영구 저장은 백그라운드 — org_id / device_id 포함하여 신규 경로로 저장
         org_id    = raw_payload.get("org_id", "")
         device_id = raw_payload.get("device_id", "")
+        # S3 경로를 미리 계산해서 핫캐시와 함께 포인터도 저장
+        s3_path = (
+            f"{org_id}/{device_id}/cad/raw/{session_id}.json"
+            if org_id and device_id
+            else f"raw/{session_id}.json"
+        )
+        await cad_service.cache_drawing(session_id, drawing_data, s3_path=s3_path)
+        # S3 실제 업로드는 백그라운드
         background_tasks.add_task(
             cad_service.save_to_s3, session_id, drawing_data, org_id, device_id
         )
