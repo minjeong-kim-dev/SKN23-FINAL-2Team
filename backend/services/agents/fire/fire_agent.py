@@ -10,6 +10,7 @@ Modification History :
     - 2026-04-13 (양창일) : 도메인별 기본 검토 라벨 추가
     - 2026-04-13 (양창일) : 도메인별 review 설정 연동용 라벨 정리
     - 2026-04-15 (김민정) : RAG 기반 도면 매핑 및 용어 해석 체계 도입 (QueryAgent 연동)
+    - 2026-04-19 (김민정) : workflow_handler 호출 로직 최적화 및 llm_client 제거
 """
 
 import json
@@ -43,6 +44,7 @@ def _build_fire_context(payload: dict[str, Any]) -> dict[str, Any]:
     has_drawing = bool(drawing_data) or (raw and raw != "{}")
 
     return {
+        "user_request": str(payload.get("message") or ""),
         "org_id": payload.get("org_id"),
         "spec_guid": payload.get("spec_guid"),
         "raw_layout_data": raw,
@@ -106,10 +108,9 @@ class FireAgent(BaseAgent):
 
         # 1. 도면 로드 시 지능형 RAG 매핑 (기존 로직 유지)
         if context.get("drawing_loaded") and not context.get("is_mapped", False):
-            from backend.services.llm_service import llm_client
             mapping_agent = MappingAgent()
             scan_result = mapping_agent.execute(context.get("raw_layout_data", "{}"))
-            query_agent = QueryAgent(db=db, llm_client=llm_client)
+            query_agent = QueryAgent(db=db)
             term_map = await query_agent.resolve_terms(scan_result.get("unique_terms", []))
             
             context["mapping_table"] = term_map
@@ -139,8 +140,7 @@ class FireAgent(BaseAgent):
             tool_calls = [{"function": {"name": "call_query_agent", "arguments": json.dumps({"query": user_request}, ensure_ascii=False)}}]
 
         # 3. 워크플로우 실행
-        from backend.services.llm_service import llm_client
-        workflow = FireWorkflowHandler(db=db, llm_client=llm_client, session=context)
+        workflow = FireWorkflowHandler(db=db, session=context)
         workflow_results = await workflow.handle_tool_calls(tool_calls, context)
         
         # 4. 필수 규격 반환
