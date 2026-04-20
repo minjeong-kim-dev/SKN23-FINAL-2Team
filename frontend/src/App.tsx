@@ -72,7 +72,7 @@ function ChatApp() {
 
   const endRef = useRef<HTMLDivElement>(null);
   // CAD_DATA_READY 수신 후 /agent/start 호출에 필요한 파라미터 임시 저장
-  const pendingReviewRef = useRef<{ domain: string; mode: string; prompt: string } | null>(null);
+  const pendingReviewRef = useRef<{ domain: string; mode: 'KEC_ONLY' | 'HYBRID'; prompt: string } | null>(null);
 
   // 위반 결과가 도착하면 위반사항 탭으로 자동 전환
   useEffect(() => {
@@ -95,6 +95,20 @@ function ChatApp() {
   }, [clearResults, setMessages]);
 
   useEffect(() => {
+    const sendSessionInfoToCSharp = () => {
+      const orgId = localStorage.getItem("skn23_org_id") || "";
+      const deviceId = localStorage.getItem("skn23_device_id") || "";
+      if (orgId && deviceId && window.chrome?.webview) {
+        window.chrome.webview.postMessage(JSON.stringify({
+          action: "SESSION_INFO",
+          payload: { org_id: orgId, device_id: deviceId },
+        }));
+        console.log("[App] SESSION_INFO 전송 완료:", orgId, deviceId);
+      } else {
+        console.warn("[App] SESSION_INFO 전송 불가 — org_id:", orgId, "device_id:", deviceId);
+      }
+    };
+
     const handleCSharpMessage = (event: Event) => {
       try {
         const msg = JSON.parse((event as any).data);
@@ -103,21 +117,16 @@ function ChatApp() {
           localStorage.setItem("skn23_machine_id", msg.payload.machine_id || "");
           localStorage.setItem("skn23_hostname", msg.payload.hostname || "");
           localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
-          // 이미 등록된 org_id/device_id가 있으면 C#에 즉시 전달
-          const orgId    = localStorage.getItem("skn23_org_id")    || "";
-          const deviceId = localStorage.getItem("skn23_device_id") || "";
-          if (orgId && deviceId && window.chrome?.webview) {
-            window.chrome.webview.postMessage(JSON.stringify({
-              action: "SESSION_INFO",
-              payload: { org_id: orgId, device_id: deviceId },
-            }));
-          }
+          sendSessionInfoToCSharp();
         }
       } catch { }
     };
     if (window.chrome?.webview) {
       window.chrome.webview.addEventListener("message", handleCSharpMessage);
       window.chrome.webview.postMessage(JSON.stringify({ action: "REACT_READY" }));
+
+      // REACT_READY 직후 localStorage에 이미 저장된 org_id/device_id를 즉시 C#에 전달
+      sendSessionInfoToCSharp();
     }
     return () => window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
   }, [openAgent]);
@@ -174,6 +183,7 @@ function ChatApp() {
       reviewMode: mode,
       userPrompt: prompt,
       specDocumentIds: selectedSpecIds,
+      orgId: localStorage.getItem("skn23_org_id") || "",
     }).catch(() => {
       pushAgent("분석 요청 중 오류가 발생했습니다.");
       setAnalyzing(false);
@@ -197,10 +207,10 @@ function ChatApp() {
   /** ✨ 수정: 수정 승인 시 DB 영구 저장 후 C#에 명령 전달 */
   const approve = async (vid: string) => {
     if (!sessionId) return;
-    
+
     try {
       // 1. 대상 위반 사항 ID 리스트 추출 (전체 승인 대응)
-      const fixIds = vid === "ALL" 
+      const fixIds = vid === "ALL"
         ? violations.map((v: any) => v.violation?.id).filter(Boolean)
         : [vid];
 
@@ -255,7 +265,7 @@ function ChatApp() {
                 onClick={async () => {
                   const id = deleteTarget;
                   setDeleteTarget(null);
-                  await deleteSession(id).catch(() => {});
+                  await deleteSession(id).catch(() => { });
                   setSessions((prev) => prev.filter((x) => x.id !== id));
                 }}
                 className="px-3 py-1 rounded text-[12px] font-medium transition-colors"

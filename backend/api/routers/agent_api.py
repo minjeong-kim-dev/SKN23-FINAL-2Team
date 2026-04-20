@@ -73,6 +73,7 @@ class AgentReviewRequest(BaseModel):
     review_mode: str = "KEC_ONLY"
     user_prompt: Optional[str] = None
     org_id: Optional[str] = None
+    machine_id: Optional[str] = None
 
 class AgentReviewResponse(BaseModel):
     status: str
@@ -168,12 +169,20 @@ async def start_agent_review(
                     for chunk in chunks
                 ])
 
+        # org_id가 비어있으면 machine_id로 DB에서 직접 조회
+        org_id = body.org_id or ""
+        if not org_id and body.machine_id:
+            from backend.api.routers.cad_interop import _resolve_org_device
+            resolved_org, _ = await _resolve_org_device(db, body.machine_id)
+            org_id = resolved_org
+            logging.info(f"[agent/start] org_id 누락 → machine_id='{body.machine_id}'로 DB 조회 → org_id='{org_id}'")
+
         payload = {
             "active_object_ids": body.active_object_ids,
             "message": body.user_prompt,
             "retrieved_specs": retrieved_specs,
             "review_mode": body.review_mode,
-            "org_id": body.org_id or "",
+            "org_id": org_id,
         }
 
         # 세션이 DB에 있을 때만 상태 저장
