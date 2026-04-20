@@ -7,91 +7,99 @@ Description : ELECTRIC_SUB_AGENT_TOOLS 스키마 기반 툴 호출 처리 및 �
 Modification History :
     - 2026-04-07 (김지우) : 초기 워크플로우 핸들러 작성
     - 2026-04-14 (김지우) : 서브 에이전트 파라미터 불일치 해결 및 상태(State) 주입 로직 고도화
+    - 2026-04-20 (김지우) : WorkflowPhase(상태) 기반 전기 에이전트 워크플로우 제어기
 """
 
 import json
+import logging
+from typing import Any, Dict
+
+from backend.services.agents.electric.state_manager import RedisStateManager
+from backend.services.agents.electric.audit_logger import SystemAuditLogger
+from backend.services.agents.electric.schemas import WorkflowPhase
+
+# ✨ 수정된 임포트 경로 반영 확인 완료
 from backend.services.agents.electric.sub.mapping import MappingAgent
-from backend.services.agents.electric.sub.search import SearchAgent
-from backend.services.agents.electric.sub.law import LawAgent
-from backend.services.agents.electric.sub.modification import ModificationAgent
+from backend.services.agents.electric.sub.retrieval.search import SearchAgent
+from backend.services.agents.electric.sub.law.interpreter import InterpreterAgent
+from backend.services.agents.electric.sub.law.evaluator import EvaluatorAgent
+from backend.services.agents.electric.sub.modification.planner import PlannerAgent
+from backend.services.agents.electric.sub.modification.solver import SolverAgent
 from backend.services.agents.electric.sub.drawing import DrawingAgent
 
+logger = logging.getLogger(__name__)
+
 class ElectricWorkflowHandler:
-    def __init__(self, db_conn, llm_client, current_layout_state: dict):
-        """
-        :param db_conn: DB 연결 객체 (AsyncSession — SearchAgent용)
-        :param llm_client: OpenAI/vLLM 클라이언트 (Law/Modification Agent용)
-        :param current_layout_state: 도면의 현재 설비 상태 (예: {"TR-01": {"x": 100, "y": 200, ...}})
-        """
-        # 1. 서브 에이전트 인스턴스 초기화 (필요한 의존성 주입)
+    def __init__(self, db_conn, llm_client, session_id: str):
+        self.session_id = session_id
+        self.state_manager = RedisStateManager()
+        self.audit_logger = SystemAuditLogger()
+        
+        # 에이전트 인스턴스 초기화
         self.mapping_agent = MappingAgent()
         self.search_agent = SearchAgent(db_conn)
-        self.law_agent = LawAgent()
-        self.modification_agent = ModificationAgent(llm_client)
+        self.interpreter_agent = InterpreterAgent() 
+        self.evaluator_agent = EvaluatorAgent()     
+        self.planner_agent = PlannerAgent()         
+        self.solver_agent = SolverAgent()           # ✨ 정확히 등록됨
         self.drawing_agent = DrawingAgent()
+
+    async def execute_phase(self, phase: WorkflowPhase, **kwargs) -> Dict[str, Any]:
+        state = await self.state_manager.get_state(self.session_id)
         
-        # 2. 핸들러가 현재 도면의 '상태'를 기억하도록 설정
-        self.current_layout_state = current_layout_state
+        try:
+            if phase == WorkflowPhase.MAPPED:
+                mapped_data = await self.mapping_agent.execute(state.raw_drawing_data)
+                state = await self.state_manager.transition_state(self.session_id, phase, mapped_entities=mapped_data)
+                self.audit_logger.record_transition(state, phase, "Entities mapped.")
 
-    async def handle_tool_calls(self, tool_calls):
-        final_actions = []
+            elif phase == WorkflowPhase.RETRIEVED:
+                query = kwargs.get('query', '전기설비 이격거리 규정')
+                retrieved_docs = await self.search_agent.execute(query, org_id=state.org_id)
+                state = await self.state_manager.transition_state(self.session_id, phase, retrieved_docs=retrieved_docs)
 
-        for call in tool_calls:
-            func_name = call.function.name
+            elif phase == WorkflowPhase.INTERPRETED:
+                regulations_context = json.dumps(state.retrieved_docs, ensure_ascii=False)
+                interpreted_rules = await self.interpreter_agent.analyze(regulations_context)
+                state = await self.state_manager.transition_state(self.session_id, phase, interpreted_rules=interpreted_rules)
 
-            # OpenAI에서 넘어온 arguments는 JSON 문자열이므로 파싱
-            try:
-                args = json.loads(call.function.arguments)
-            except json.JSONDecodeError:
-                continue
-
-            if func_name == "call_mapping_agent":
-                layout_data = args.get('layout_data', '{}')
-                result = self.mapping_agent.execute(layout_data)
-                final_actions.append({"agent": "mapping", "result": result})
-
-            elif func_name == "call_search_agent":
-                query = args.get('query', '')
-                result = await self.search_agent.execute(query)
-                final_actions.append({"agent": "search", "result": result})
-
-            elif func_name == "call_law_agent":
-                target_id = args.get('target_id')
-
-                if target_id:
-                    search_results = await self.search_agent.execute(f"{target_id} 설치 이격거리 및 규정")
-                    spec_context = "\n".join([r.get("content", "") for r in search_results]) if search_results else "관련 규정 없음"
-
-                    layout_data_dict = self.current_layout_state.get(target_id, {})
-                    layout_data_str = json.dumps(layout_data_dict, ensure_ascii=False)
-
-                    result = await self.law_agent.check_compliance(target_id, spec_context, layout_data_str)
-                    final_actions.append({"agent": "law", "result": result})
-
-            elif func_name == "call_modification_agent":
-                violation_context_raw = args.get('violation_context', '[]')
-                if isinstance(violation_context_raw, str):
-                    try:
-                        violations = json.loads(violation_context_raw)
-                    except json.JSONDecodeError:
-                        violations = []
-                else:
-                    violations = violation_context_raw
-
-                result = self.modification_agent.calculate_fix(violations, self.current_layout_state)
-                final_actions.append({"agent": "modification", "result": result})
-
-            elif func_name == "call_drawing_agent":
-                command_raw = args.get('command', '[]')
-                if isinstance(command_raw, str):
-                    try:
-                        modifications = json.loads(command_raw)
-                    except json.JSONDecodeError:
-                        modifications = [{"proposed_fix": {"action": "MANUAL_REVIEW"}, "equipment_id": "UNKNOWN"}]
-                else:
-                    modifications = command_raw
-                    
-                result = self.drawing_agent.generate_command(modifications)
-                final_actions.append({"agent": "drawing", "result": result})
+            elif phase == WorkflowPhase.EVALUATED:
+                violations = self.evaluator_agent.check(state.mapped_entities, getattr(state, 'interpreted_rules', []))
+                state = await self.state_manager.transition_state(self.session_id, phase, violations=violations)
                 
-        return final_actions
+            elif phase == WorkflowPhase.PLANNED:
+                plans = await self.planner_agent.plan(state.violations, state.mapped_entities)
+                state = await self.state_manager.transition_state(self.session_id, phase, proposed_fixes=plans)
+
+            elif phase == WorkflowPhase.PENDING_APPROVAL:
+                state = await self.state_manager.transition_state(self.session_id, phase)
+                self.audit_logger.record_transition(state, phase, "Waiting for user approval.")
+
+            elif phase == WorkflowPhase.SOLVED:
+                # ✨ 수정: self.modification_agent -> self.solver_agent
+                # ✨ 수정: solve_coordinates -> solve (SolverAgent 스펙 준수)
+                approved_fixes = kwargs.get('approved_fixes', state.proposed_fixes)
+                
+                # Solver는 '승인된 계획', '위반 내역', '기존 설비 데이터'가 모두 필요합니다.
+                equipments = state.mapped_entities[0].get("equipments", {}) if state.mapped_entities else {}
+                solved_data = self.solver_agent.solve(approved_fixes, state.violations, equipments)
+                
+                state = await self.state_manager.transition_state(
+                    self.session_id, phase, final_coordinates=solved_data
+                )
+                self.audit_logger.record_transition(state, phase, "Final coordinates calculated.")
+
+            elif phase == WorkflowPhase.COMPLETED:
+                # 최종 CAD 명령어 생성
+                commands = self.drawing_agent.generate_command(getattr(state, 'final_coordinates', []))
+                state = await self.state_manager.transition_state(self.session_id, phase)
+                self.audit_logger.record_transition(state, phase, "Analysis and modification completed.")
+                
+                return {"status": "success", "commands": commands}
+
+            return {"status": "progressing", "current_phase": state.current_phase.value}
+
+        except Exception as e:
+            logger.error(f"Error in {phase.value}: {str(e)}")
+            self.audit_logger.record_transition(state, phase, f"FAILED: {str(e)}")
+            raise

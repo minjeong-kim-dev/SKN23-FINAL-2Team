@@ -7,187 +7,199 @@ Description : 전기 도메인 워크플로우 각 노드 및 sLLM 추론 로직
 Modification History :
     - 2026-04-17 (김지우) : 초기 구조 생성
     - 2026-04-19 (김지우) : sLLM 전환 지원 및 RevisionAgent 연동을 위한 노드 구조 최적화
+    - 2026-04-20 (김지우) : ElectricAgentState(Pydantic) 기반 결정론적 전기 도메인 노드 모음
+              - 팀의 공통 state.py를 배제하고, 독자적인 S3/Redis 상태 관리와 좌/우뇌 분리 모델을 적용합니다.
+              - ElectricAgentState(Pydantic) 기반 결정론적 전기 도메인 노드 모음
+              - RAG 시스템(Search + Reranker) 통합 및 org_id 기반 테넌트 격리 적용
 """
 
-from typing import Any, Dict
 import json
 import logging
+from typing import Any, Dict
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
-from pydantic import ValidationError
 
 from backend.core.config import settings
-from backend.services.graph.state import AgentState, ReviewResult
-from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
+from backend.services.agents.electric.schemas import ElectricAgentState, WorkflowPhase
+from backend.services.agents.electric.state_manager import RedisStateManager
+from backend.services.agents.electric.audit_logger import SystemAuditLogger
 
 from backend.services.agents.electric.sub.mapping import MappingAgent
-from backend.services.agents.electric.sub.search import SearchAgent
-from backend.services.agents.electric.sub.law import LawAgent
-from backend.services.agents.electric.sub.modification import ModificationAgent
+from backend.services.agents.electric.sub.topology import TopologyBuilder
+from backend.services.agents.electric.sub.law.interpreter import InterpreterAgent
+from backend.services.agents.electric.sub.law.evaluator import EvaluatorAgent
 from backend.services.agents.electric.sub.drawing import DrawingAgent
+
+from backend.services.agents.electric.sub.retrieval.search import SearchAgent
+from backend.services.agents.electric.sub.retrieval.reranker import RerankerAgent
+from backend.services.agents.electric.sub.modification.planner import PlannerAgent
+from backend.services.agents.electric.sub.modification.solver import SolverAgent
 
 logger = logging.getLogger(__name__)
 
-# ==========================================
-# 1. LLM 및 시스템 프롬프트 초기화
-# ==========================================
-# USE_SLLM 환경변수 기반 로컬(OpenAI)/런팟(vLLM) 통신 전환
+state_manager = RedisStateManager()
+audit_logger = SystemAuditLogger()
+
+mapping_agent = MappingAgent()
+topology_builder = TopologyBuilder()
+search_agent = SearchAgent(db=None)
+reranker_agent = RerankerAgent()
+interpreter_agent = InterpreterAgent()
+evaluator_agent = EvaluatorAgent()
+planner_agent = PlannerAgent()
+drawing_agent = DrawingAgent()
+
 use_sllm = getattr(settings, "USE_SLLM", False)
 model_name = settings.LLM_MODEL_NAME if use_sllm else "gpt-4o-mini"
 api_val = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
 base_url_val = settings.LLM_ENDPOINT_URL if use_sllm else None
 
-tool_enabled_llm = (
-    ChatOpenAI(
-        model=model_name,
-        temperature=0,
-        api_key=api_val,
-        base_url=base_url_val,
-    )
-    .bind_tools(ELECTRIC_TOOLS)
-    .with_retry(stop_after_attempt=3)
+llm = ChatOpenAI(
+    model=model_name,
+    temperature=0,
+    api_key=api_val,
+    base_url=base_url_val,
 )
 
-structured_llm = (
-    ChatOpenAI(
-        model=model_name,
-        temperature=0,
-        api_key=api_val,
-        base_url=base_url_val,
-    )
-    .with_structured_output(ReviewResult)
-    .with_retry(stop_after_attempt=3)
-)
-
-SYSTEM_PROMPT = """
-너는 전기 도면 법규 검토 전문가다.
-도면의 전력망 토폴로지와 부하 데이터를 기반으로 KEC 규정과 사용자 시방서를 검토한다.
-필요 시 도구를 호출하여 전압강하, 이격거리, 허용전류를 계산하라.
-"""
-
-def build_context_prompt(state: AgentState) -> str:
-    drawing_data = json.dumps(state.get("drawing_data", {}), ensure_ascii=False)
+async def query_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """감사 결과 및 도면 상태를 기반으로 사용자의 자유 질의에 답변하는 노드"""
+    logger.info(f"[{state.session_id}] Node: QUERY")
     
-    # ✨ 추가: 앞서 RAG에서 찾아온 시방서 데이터를 텍스트로 합쳐서 프롬프트에 주입
-    retrieved_specs = state.get("retrieved_specs", [])
-    spec_text = "\n".join([f"- {spec.get('content')}" for spec in retrieved_specs]) if retrieved_specs else "적용된 시방서 없음 (기본 법규만 적용)"
+    context = f"""
+    [발견된 위반 사항]: {state.violations}
+    [제안된 수정안]: {state.proposed_fixes}
+    [참조된 법규 요약]: {[d.get('content')[:200] for d in state.retrieved_docs]}
+    """
     
-    return f"[사용자 요청]\n{state.get('user_request', '')}\n\n[시방서 및 규정]\n{spec_text}\n\n[도면 데이터]\n{drawing_data}"
+    system_prompt = f"""너는 KEC 및 현장 시방서를 기반으로 전기 도면 감사 결과를 설명하는 전문 가이드다. 
+아래 컨텍스트를 바탕으로 사용자의 질문에 답변하라.
+[Context]
+{context}"""
+    
+    history_messages = []
+    for chat in state.chat_history:
+        if chat.get("role") == "user":
+            history_messages.append(HumanMessage(content=chat.get("content", "")))
+        elif chat.get("role") == "assistant":
+            history_messages.append(SystemMessage(content=chat.get("content", "")))
+
+    response = await llm.ainvoke([
+        SystemMessage(content=system_prompt),
+        *history_messages,
+        HumanMessage(content=state.user_query)
+    ])
+    
+    return {"ai_response": response.content}
 
 # ==========================================
-# 2. 서브 에이전트 인스턴스화
+# 2. LangGraph 노드 함수들
 # ==========================================
-mapping_agent = MappingAgent()
-search_agent = SearchAgent(db=None)
-# ✨ 수정: llm_client 인자 제거 (시그니처 불일치 해결)
-law_agent = LawAgent()    
-mod_agent = ModificationAgent(llm_client=None)
-drawing_agent = DrawingAgent()
 
-
-# ==========================================
-# 3. LangGraph 노드 함수들
-# ==========================================
-async def mapping_node(state: AgentState) -> Dict[str, Any]:
-    """도면 데이터 매핑 및 토폴로지 분석"""
-    raw_data = state.get("raw_drawing_data", {})
-    logger.info("Executing Mapping Node...")
+async def mapping_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 1] 좌뇌: 물리적 매핑 및 전력 계통도 구축"""
+    raw_data = state.raw_drawing_data
     
-    result = await mapping_agent.execute(raw_data)
+    # 1. 매핑 및 토폴로지 분석
+    mapping_result = await mapping_agent.execute(raw_data)
+    equipments_dict = mapping_result.get("equipments", {})
     
-    return {
-        "drawing_data": {
-            "topology": result.get("topology", {}),
-            "equipments": result.get("raw_mapped_state", {}),
-            "load_analysis": result.get("load_analysis", {})
-        }
+    lines = raw_data.get("lines", []) + raw_data.get("polylines", [])
+    topology_result = topology_builder.execute(equipments_dict, lines)
+    
+    final_mapped_data = {
+        "equipments": equipments_dict,
+        "topology_tree": topology_result.get("topology_tree", {}),
+        "load_analysis": topology_result.get("load_analysis", {})
     }
-
-async def agent_node(state: AgentState) -> Dict[str, Any]:
-    """도구를 활용한 주 추론 노드"""
-    context_prompt = build_context_prompt(state)
-    response = await tool_enabled_llm.ainvoke(
-        [
-            SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=f"{context_prompt}\n\n필요한 툴을 호출하거나 검토를 마무리하라."),
-            *state.get("messages", []),
-        ]
+    
+    # 2. Redis 상태 저장
+    await state_manager.transition_state(
+        state.session_id, WorkflowPhase.MAPPED, mapped_entities=[final_mapped_data]
     )
-    return {"messages": [response], "current_step": "cross_checked"}
+    return {"current_phase": WorkflowPhase.MAPPED, "mapped_entities": [final_mapped_data]}
 
-async def finalize_node(state: AgentState) -> Dict[str, Any]:
-    """최종 결과를 ReviewResult 형식으로 정형화하는 노드"""
-    context_prompt = build_context_prompt(state)
-    try:
-        result = await structured_llm.ainvoke(
-            [
-                SystemMessage(content=SYSTEM_PROMPT + "\n최종 검토 결과를 ReviewResult 형식으로 반환하라."),
-                HumanMessage(content=context_prompt),
-                *state.get("messages", []),
-            ]
-        )
-        result_dict = result.model_dump() if hasattr(result, "model_dump") else dict(result)
-        return {"review_result": result_dict, "current_step": "review_completed"}
-    except ValidationError as exc:
-        next_retry = state.get("retry_count", 0) + 1
-        if next_retry >= 3:
-            return {"current_step": "error", "retry_count": next_retry}
-        return {
-            "messages": [HumanMessage(content=f"형식 오류: {str(exc)} 다시 생성하라.")],
-            "current_step": "finalize_retry",
-            "retry_count": next_retry,
-        }
-
-async def modification_node(state: AgentState) -> Dict[str, Any]:
-    """위반 사항을 분석하여 PendingFix 규격으로 대안 생성"""
-    review_result = state.get("review_result", {})
+async def retrieval_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 2] 좌뇌: 하이브리드 검색 및 리랭킹 (보안 및 최적화)"""
+    logger.info(f"[{state.session_id}] Node: RETRIEVAL")
     
-    pending_fixes = []
-    for idx, violation in enumerate(review_result.get("violations", [])):
-        fix_calc = {"action": "MOVE", "new_coordinates": {}}
-        
-        pending_fixes.append({
-            "fix_id": f"ELEC-FIX-{idx}",
-            "equipment_id": violation.get("object_id", ""),
-            "violation_type": violation.get("violation_type", ""),
-            "action": fix_calc.get("action", "MOVE"),
-            "description": violation.get("suggestion", ""),
-            "proposed_fix": fix_calc.get("new_coordinates", {}),
-            "handle": violation.get("object_id", "") 
-        })
-        
-    return {"pending_fixes": pending_fixes, "current_step": "pending_fix_review"}
-
-async def search_node(state: AgentState) -> Dict[str, Any]:
-    """관련된 KEC 규정 검색 (현재 그래프에는 미연결, 확장용)"""
-    equipments = state.get("drawing_data", {}).get("equipments", {})
-    eq_types = list(set([eq.get("name") for eq in equipments.values()]))
-    query = f"전기설비규정 KEC 이격거리 및 허용전류: {' '.join(eq_types)}"
+    # 1. 검색 쿼리 생성 (매핑된 설비 기반)
+    equipments = state.mapped_entities[0].get("equipments", {}) if state.mapped_entities else {}
+    eq_names = list(set([eq.get("name") for eq in equipments.values()]))
+    query = f"전기설비규정 KEC 이격거리 허용전류: {' '.join(eq_names)}"
     
-    search_results = await search_agent.execute(query)
-    spec_context = "\n".join([r.get("content", "") for r in search_results]) if search_results else "관련 규정 없음"
-    return {"spec_context": spec_context}
+    # 2. Search: org_id를 사용하여 테넌트 격리 검색
+    raw_docs = await search_agent.execute(query, org_id=state.org_id, limit=10)
+    
+    # 3. Rerank: 도면 데이터와 관련 없는 규정 제거 및 압축
+    refined_docs = await reranker_agent.execute(
+        retrieved_docs=raw_docs, 
+        mapped_entities=state.mapped_entities,
+        top_k=3
+    )
+    
+    await state_manager.transition_state(
+        state.session_id, WorkflowPhase.RETRIEVED, retrieved_docs=refined_docs
+    )
+    return {"current_phase": WorkflowPhase.RETRIEVED, "retrieved_docs": refined_docs}
 
-async def law_check_node(state: AgentState) -> Dict[str, Any]:
-    """수집된 법규와 툴을 활용한 정합성 검토 (현재 그래프에는 미연결, 확장용)"""
-    equipments = state.get("drawing_data", {}).get("equipments", {})
-    spec_context = state.get("spec_context", "")
-    all_violations = []
+async def interpretation_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 3] 우뇌: 검색된 텍스트를 수치 규칙으로 변환"""
+    logger.info(f"[{state.session_id}] Node: INTERPRETATION")
+    
+    spec_context = "\n".join([d.get("content", "") for d in state.retrieved_docs])
+    
+    # 1. InterpreterAgent를 통한 수치 추출
+    interpreted_rules = await interpreter_agent.analyze(spec_context)
+    
+    # 2. 추출된 규칙을 State에 저장 (transition_state 활용)
+    await state_manager.transition_state(
+        state.session_id, WorkflowPhase.INTERPRETED, interpreted_rules=interpreted_rules
+    )
+    return {"current_phase": WorkflowPhase.INTERPRETED, "interpreted_rules": interpreted_rules}
 
-    for target_id, eq_data in equipments.items():
-        layout_str = json.dumps(eq_data, ensure_ascii=False)
-        violations = await law_agent.check_compliance(target_id, spec_context, layout_str)
-        if violations:
-            all_violations.extend(violations)
-
-    return {"violations": all_violations}
-
-async def drawing_node(state: AgentState) -> Dict[str, Any]:
-    """최종 C# 제어용 JSON 명령 생성"""
-    fixes = state.get("pending_fixes", [])
-    if not fixes:
-        return {"drawing_commands": json.dumps({"actions": []})}
+async def evaluation_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 4] 좌뇌: 해석된 규칙과 도면 좌표 정밀 비교 (Python)"""
+    logger.info(f"[{state.session_id}] Node: EVALUATION")
+    
+    # 1. EvaluatorAgent(Python) 실행
+    violations = evaluator_agent.check(
+        mapped_entities=state.mapped_entities, 
+        interpreted_rules=getattr(state, 'interpreted_rules', [])
+    )
+    
+    await state_manager.transition_state(
+        state.session_id, WorkflowPhase.EVALUATED, violations=violations
+    )
+    
+    # 감사 로그 기록
+    for v in violations:
+        audit_logger.record_violation(state, v.get("object_id"), v.get("violation_type"), v.get("reason"))
         
-    commands_json = drawing_agent.generate_command(fixes)
-    return {"drawing_commands": commands_json}
+    return {"current_phase": WorkflowPhase.EVALUATED, "violations": violations}
+
+async def planning_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 5] 우뇌: 위반 해결을 위한 전략 수립"""
+    logger.info(f"[{state.session_id}] Node: PLANNING")
+    
+    # 1. PlannerAgent(LLM) 실행
+    plans = await planner_agent.plan(state.violations, state.mapped_entities)
+    
+    await state_manager.transition_state(
+        state.session_id, WorkflowPhase.PLANNED, proposed_fixes=plans
+    )
+    return {"current_phase": WorkflowPhase.PLANNED, "proposed_fixes": plans}
+
+async def approval_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 6] HITL: 사용자 승인 대기 및 S3 KMS 백업"""
+    # 상태 전이 시 RedisStateManager가 S3 KMS 업로드를 자동 수행함
+    await state_manager.transition_state(state.session_id, WorkflowPhase.PENDING_APPROVAL)
+    return {"current_phase": WorkflowPhase.PENDING_APPROVAL}
+
+async def solver_drawing_node(state: ElectricAgentState) -> Dict[str, Any]:
+    """[Phase 7] 좌뇌: 최종 좌표 계산 및 CAD 명령 생성"""
+    # 1. DrawingAgent 명령 생성
+    commands = drawing_agent.generate_command(state.proposed_fixes)
+    
+    await state_manager.transition_state(state.session_id, WorkflowPhase.COMPLETED)
+    return {"current_phase": WorkflowPhase.COMPLETED}

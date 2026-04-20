@@ -1,38 +1,77 @@
 """
-File    : backend/agents/schemas.py
+File    : backend/services/agents/electric/schemas.py
 Author  : 김지우
-Create  : 2026-04-07
-Description : 서브 에이전트(매핑, 검색, 수정, 도면, 법률) 호출을 위한 OpenAI Tool 스키마 정의
+Description : 전기 에이전트 워크플로우의 상태(State) 스키마 및 OpenAI Tool 규격 정의
 
 Modification History :
     - 2026-04-06 (김지우) : 초기 에이전트 인터페이스 설계
     - 2026-04-07 (김지우) : 5개 서브 에이전트별 상세 파라미터 규격화
+    - 2026-04-20 (김지우) : LangGraph 기반 워크플로우 상태(State) 모델 및 Phase Enum 통합
 """
+
+from enum import Enum
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field
+from datetime import datetime
+
+class WorkflowPhase(str, Enum):
+    INIT = "INIT"                               # 초기화
+    MAPPED = "MAPPED"                           # 좌표 매핑 완료
+    TOPOLOGY_BUILT = "TOPOLOGY_BUILT"           # 연결 구조(위계) 파악 완료
+    RETRIEVED = "RETRIEVED"                     # KEC/시방서 검색 완료
+    INTERPRETED = "INTERPRETED"                 # 규정 해석 완료 (LLM)
+    EVALUATED = "EVALUATED"                     # 규정-도면 수치 비교 완료 (Python)
+    PLANNED = "PLANNED"                         # 수정 방향 수립 완료 (LLM)
+    PENDING_APPROVAL = "PENDING_APPROVAL"       # 사용자 승인 대기 ⭐ (HITL)
+    SOLVED = "SOLVED"                           # 정밀 좌표 계산 완료 (Python)
+    VALIDATED = "VALIDATED"                     # 도면 간섭/정합성 최종 검증 완료
+    COMPLETED = "COMPLETED"                     # CAD 전송 및 S3 KMS 저장 완료
+
+class AuditLogEntry(BaseModel):
+    timestamp: str = Field(default_factory=lambda: datetime.now().isoformat())
+    phase: str
+    action: str
+    details: str
+
+class ElectricAgentState(BaseModel):
+    """LangGraph 및 Redis를 관통하는 단일 세션 상태(State) 페이로드"""
+    session_id: str
+    org_id: str
+    device_id: str
+    current_phase: WorkflowPhase = WorkflowPhase.INIT
+    user_query: Optional[str] = None      # 사용자의 자유 질문
+    ai_response: Optional[str] = None     # AI의 답변
+    chat_history: List[Dict[str, str]] = Field(default_factory=list) # 대화 이력
+    
+    # 데이터 파이프라인
+    raw_drawing_data: Dict[str, Any] = Field(default_factory=dict)
+    mapped_entities: List[Dict[str, Any]] = Field(default_factory=list)
+    topology_graph: Dict[str, Any] = Field(default_factory=dict)
+    
+    # RAG 및 분석 결과
+    retrieved_docs: List[Dict[str, Any]] = Field(default_factory=list)
+    violations: List[Dict[str, Any]] = Field(default_factory=list)
+    proposed_fixes: List[Dict[str, Any]] = Field(default_factory=list)
+    
+    # 추적 로그
+    audit_logs: List[AuditLogEntry] = Field(default_factory=list)
+
+
+# ==========================================
+# 2. LLM Sub-Agent Tools (Interpreter & Planner 위주로 재편)
+# ==========================================
 
 ELECTRIC_SUB_AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "call_mapping_agent",
-            "description": "도면 내 설비 좌표와 전력망 토폴로지를 매핑하고 부하 상태를 동기화합니다.",
+            "name": "search_kec_and_specs",
+            "description": "[Search 레이어] AWS RDS(PGVector)에서 KEC 규정 및 조직의 임시 시방서를 검색합니다.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "layout_data": {"type": "string", "description": "JSON 형태의 도면 배치 데이터"}
-                },
-                "required": ["layout_data"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "call_search_agent",
-            "description": "AWS RDS에서 시방서 및 설비 스펙 데이터를 하이브리드 RAG로 검색합니다.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "검색할 규정이나 스펙 쿼리"}
+                    "query": {"type": "string", "description": "검색할 규정 키워드 (예: 차단기 이격거리)"},
+                    "domain": {"type": "string", "default": "electric"}
                 },
                 "required": ["query"]
             }
@@ -41,42 +80,29 @@ ELECTRIC_SUB_AGENT_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "call_law_agent",
-            "description": "배치된 설비가 KEC 전기설비규정 등 법적 시방서를 준수하는지 검증합니다.",
+            "name": "interpret_regulations",
+            "description": "[Law 레이어] 검색된 법규를 바탕으로 현재 매핑된 설비의 기준 수치(이격거리, 허용전류 등)를 해석합니다.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "target_id": {"type": "string", "description": "검증 대상 설비 고유 ID"}
+                    "regulation_text": {"type": "string", "description": "검색된 법규 원문"}
                 },
-                "required": ["target_id"]
+                "required": ["regulation_text"]
             }
         }
     },
     {
         "type": "function",
         "function": {
-            "name": "call_modification_agent",
-            "description": "규정 위반 시 설비 재배치 좌표 계산 및 전력 제어 대안을 생성합니다.",
+            "name": "plan_modification",
+            "description": "[Modification 레이어] 파이썬(Evaluator)이 찾아낸 위반 항목을 해결하기 위한 논리적 수정 방향을 기획합니다. (예: X축 이동)",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "violation_context": {"type": "string", "description": "위반 내용 및 현재 환경 정보"}
+                    "violation_id": {"type": "string", "description": "위반 항목 ID"},
+                    "strategy": {"type": "string", "description": "제안하는 수정 논리 (절대 수치 계산 제외)"}
                 },
-                "required": ["violation_context"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "call_drawing_agent",
-            "description": "C# 클라이언트로 최종 제어 명령을 전송하거나 도면 상태를 업데이트합니다.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "실행할 CAD/VR 제어 명령 JSON"}
-                },
-                "required": ["command"]
+                "required": ["violation_id", "strategy"]
             }
         }
     }

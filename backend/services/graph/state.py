@@ -7,15 +7,22 @@ Description : AutoCAD 도면 법규 검토 AI 에이전트를 위한 LangGraph �
 Modification History :
     - 2026-04-13 (양창일) : AgentState TypedDict 초기 구조 작성
     - 2026-04-15 (양창일) : summary_text recent_chat 기반 텍스트 메모리 필드 추가
+    - 2026-04-20 (김지우) : S3/Redis 테넌트 관리(org_id, device_id) 및 
+                            전기 도메인 워크플로우를 위한 중간 상태(Phase) 필드 추가
 """
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
+from langchain_core.messages import AnyMessage # 메시지 관리를 위해 추가
 
+# 전기 에이전트 단계(mapped, interpreted, finalize_retry) 추가
 CurrentStep = Literal[
     "request_received",
+    "mapped",               # [추가] 물리적 매핑 완료
     "drawing_parsed",
     "laws_retrieved",
+    "interpreted",          # [추가] 규정 해석 완료
     "cross_checked",
+    "finalize_retry",       # [추가] ReviewResult 포맷 오류 재시도
     "review_completed",
     "query_completed",
     "pending_fix_review",
@@ -26,12 +33,13 @@ CurrentStep = Literal[
 
 DomainType = Literal["arch", "elec", "fire", "pipe"]
 
-
 class SessionMeta(TypedDict):
     session_id: str
     domain_type: DomainType
     session_title: str
-
+    # ✨ S3/Redis 관리를 위한 멀티 테넌트 식별자 (타 도메인 호환성을 위해 NotRequired 처리)
+    org_id: NotRequired[str]
+    device_id: NotRequired[str]
 
 class ChatMessageRef(TypedDict):
     message_id: str
@@ -40,7 +48,6 @@ class ChatMessageRef(TypedDict):
     active_object_ids: list[str]
     tool_calls: list[str]
 
-
 class LawReference(TypedDict):
     chunk_id: str
     document_id: str
@@ -48,7 +55,6 @@ class LawReference(TypedDict):
     snippet: str
     score: float
     source_type: str
-
 
 class ViolationItem(TypedDict):
     object_id: str
@@ -59,14 +65,12 @@ class ViolationItem(TypedDict):
     current_value: str
     required_value: str
 
-
 class ReviewResult(TypedDict):
     is_violation: bool
     violations: list[ViolationItem]
     suggestions: list[str]
     referenced_laws: list[str]
     final_message: str
-
 
 class TurnSummary(TypedDict):
     turn_index: int
@@ -77,16 +81,14 @@ class TurnSummary(TypedDict):
     suggested_actions: list[str]
     step_after_turn: CurrentStep
 
-
 class PendingFix(TypedDict):
     fix_id: str
-    equipment_id: str          # piping/elec/fire: 설비 ID / arch: handle 값과 동일
+    equipment_id: str          
     violation_type: str
     action: str
     description: str
     proposed_fix: dict
-    handle: NotRequired[str]   # arch 전용: CAD 엔티티 handle (C# DrawingPatcher용)
-
+    handle: NotRequired[str]   
 
 class AgentState(TypedDict):
     session_meta: SessionMeta
@@ -103,6 +105,22 @@ class AgentState(TypedDict):
     turn_summaries: list[TurnSummary]
     active_object_ids: list[str]
     recent_message_ids: list[str]
+    
+    # --- LangGraph 및 S3 워크플로우를 위한 메타 필드 ---
+    # 1. 도구(Tool) 호출과 노드 간 대화를 기록하기 위한 표준 메시지 배열
+    messages: NotRequired[list[AnyMessage]]
+    
+    # 2. 파이썬 매핑 모듈을 돌리기 전 CAD 플러그인에서 올라온 날것의 JSON
+    raw_drawing_data: NotRequired[dict]
+    
+    # 3. 우뇌(LLM)가 해석한 수치 기준을 좌뇌(Python)로 넘겨주기 위한 중간 저장소
+    interpreted_rules: NotRequired[list[dict]]
+    
+    # 4. LLM 포맷팅 에러 시 재시도 루프 제한을 위한 카운터
+    retry_count: NotRequired[int]
+    
+    # -----------------------------------------------------------
+    
     session_extra: NotRequired[dict]
     runtime_meta: NotRequired[dict]
     pending_fixes: NotRequired[list[PendingFix]]
