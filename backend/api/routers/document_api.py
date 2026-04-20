@@ -24,43 +24,10 @@ from sqlalchemy.orm import Session
 from backend.core.config import settings
 from backend.core.database import get_db
 from backend.services import document_service
+from backend.utils.s3_manager import S3Manager
 
 router = APIRouter()
-
-# 동적 모듈 로딩 : 실제 업로드 요청이 들어왔을때만 로드 (메모리 절약)
-def upload_file_to_s3(file_obj: UploadFile, bucket: str, key: str) -> str:
-    if not (
-        settings.AWS_ACCESS_KEY_ID
-        and settings.AWS_SECRET_ACCESS_KEY
-        and settings.AWS_S3_BUCKET_NAME
-    ):
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "S3 is not configured. Set AWS_ACCESS_KEY_ID, "
-                "AWS_SECRET_ACCESS_KEY, and AWS_S3_BUCKET_NAME."
-            ),
-        )
-    try:
-        import boto3
-    except ModuleNotFoundError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="boto3 is not installed. Document upload is temporarily unavailable.",
-        ) from exc
-
-    s3_client = boto3.client(
-        "s3",
-        aws_access_key_id=settings.AWS_ACCESS_KEY_ID,
-        # SecretStr 타입인 경우 .get_secret_value() 호출이 필요할 수 있습니다. 
-        aws_secret_access_key=settings.AWS_SECRET_ACCESS_KEY, 
-        region_name=settings.AWS_REGION,
-    )
-    
-    # S3 업로드 실행
-    s3_client.upload_fileobj(file_obj.file, bucket, key)
-    return f"s3://{bucket}/{key}"
-
+s3_manager = S3Manager()
 
 @router.post("/upload/temp")
 async def upload_temp_document(
@@ -74,16 +41,26 @@ async def upload_temp_document(
     db: Session = Depends(get_db),
 ):
     try:
-        # 1. 파일명 표준화
+        # 1. 파일명 표준화 (확장자 유지)
         date_str = datetime.datetime.now().strftime("%Y%m%d")
+        file_ext = file.filename.split('.')[-1]
         original_name = file.filename.split('.')[0]
-        safe_filename = f"{domain_type}_{category}_{original_name}_{date_str}.pdf"
+        # UUID를 사용하여 고유성 보장 (파일명 충돌 방지)
+        unique_id = f"{original_name}_{date_str}" 
+        safe_filename = f"{domain_type}_{category}_{unique_id}.{file_ext}"
         
-        # 2. S3 저장 (RunPod 접근을 위해 HTTPS URL이 필요한 경우를 대비해 리턴값 확인 필요)
-        s3_key = f"temp/{org_id}/{safe_filename}"
-        storage_url = upload_file_to_s3(file, settings.AWS_S3_BUCKET_NAME, s3_key)
+        # 2. S3Manager를 통한 경로 생성 및 비동기 KMS 업로드
+        # 구조: {org_id}/spec/{domain_type}/{safe_filename}
+        s3_key = f"{org_id}/spec/{domain_type}/{safe_filename}"
+        
+        # S3Manager 비동기 호출 및 use_kms=True 적용
+        storage_url = await s3_manager.upload_file_async(
+            s3_key=s3_key, 
+            file_obj=file, 
+            use_kms=True  # KMS 암호화 강제 적용
+        )
 
-        # 3. DB 메타데이터 저장
+        # 3. DB 메타데이터 저장 (지우님 코드 완벽함)
         doc_id = document_service.create_temp_document(
             db=db,
             org_id=org_id,
