@@ -6,6 +6,7 @@ Description : 소방 도면 엔티티를 전수 조사하여 도면의 기구 �
 
 Modification History :
     - 2026-04-15 (김민정) : 도면 전수조사(Scanning) 중심으로 개편 및 용어 매핑 로직 분리
+    - 2026-04-19 (김민정) : DB 매핑 룰 로드 로직 최적화 및 코드 정리
 """
 import json
 import logging

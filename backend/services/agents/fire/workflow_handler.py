@@ -7,6 +7,7 @@ Description : 소방 도메인 서브 에이전트들의 실행 흐름 조율
 Modification History:
     - 2026-04-15 (김민정) : 서브 에이전트 핸들링 및 리뷰 파이프라인 조율 로직 구현
     - 2026-04-17 (김민정) : 리뷰 파이프라인에서 규정 검색 시 user_request 활용하도록 수정
+    - 2026-04-19 (김민정) : llm_client 제거 및 서브 에이전트 초기화 로직 수정
 """
 import json
 from sqlalchemy.orm import Session
@@ -21,7 +22,7 @@ from backend.services.agents.fire.sub.review.report import ReportAgent
 
 
 class FireWorkflowHandler:
-    def __init__(self, db: Session, session: dict = None):
+    def __init__(self, db: Session, session: dict = None, **kwargs):
         """
         에이전트 인스턴스들을 초기화합니다.
         """
@@ -35,8 +36,8 @@ class FireWorkflowHandler:
         
         # 상세 리뷰 파이프라인 에이전트
         self.parser = ParserAgent()
-        self.compliance = ComplianceAgent(llm_client)
-        self.revision = RevisionAgent(llm_client)
+        self.compliance = ComplianceAgent()
+        self.revision = RevisionAgent()
         self.report = ReportAgent()
 
     async def handle_tool_calls(self, tool_calls: list, context: dict) -> list:

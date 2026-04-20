@@ -7,14 +7,18 @@ Description : 소방 법규 및 기준을 위한 하이브리드 RAG 검색 에�
 Modification History:
     - 2026-04-15 (김민정) : 하이브리드 RAG 기반 법규 검색 로직 구현
     - 2026-04-18 (김지우) : llm_service 연동으로 리팩터링
+    - 2026-04-19 (김민정) : 누락된 임포트 추가 및 하이브리드 RAG 런타임 오류 수정
 """
 
+import json
 import logging
 import re
 from functools import lru_cache
 from sqlalchemy import select, text
+from langchain.tools import tool
 from backend.core.database import SessionLocal
-from backend.services.vector_service import hybrid_search_permanent_chunks
+from backend.models.schema import DocumentChunk, MappingRule, StandardTerm
+from backend.services.vector_service import get_embedding, rerank_chunks, hybrid_search_permanent_chunks
 from backend.services.llm_service import generate_answer  # ✨ 통합 LLM 서비스 임포트
 
 @tool
@@ -31,7 +35,7 @@ async def call_query_agent(query: str) -> str:
     return json.dumps(results, ensure_ascii=False)
 
 class QueryAgent:
-    def __init__(self, db, llm_client=None):
+    def __init__(self, db):
         self.db = db
         self.doc_id = "NFSC_FIRE_SAFETY"
 
