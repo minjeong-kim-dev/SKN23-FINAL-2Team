@@ -21,17 +21,31 @@ class CadDataService:
         cache_key = f"drawing:{session_id}"
         await self.redis.setex(cache_key, self.ttl, json.dumps(drawing_data))
 
-    def save_to_s3(self, session_id: str, drawing_data: dict):
-        """S3에 도면 데이터를 영구 저장합니다 (백그라운드 호출용)."""
+    def save_to_s3(
+        self,
+        session_id: str,
+        drawing_data: dict,
+        org_id: str = "",
+        device_id: str = "",
+    ):
+        """S3에 도면 원본 데이터를 저장합니다 (백그라운드 호출용).
+
+        경로: {org_id}/{device_id}/cad/raw/{session_id}.json
+        org_id / device_id 가 없으면 legacy 경로(raw/{session_id}.json)로 폴백.
+        """
         try:
-            s3_path = f"raw/{session_id}.json"
+            if org_id and device_id:
+                s3_path = f"{org_id}/{device_id}/cad/raw/{session_id}.json"
+            else:
+                s3_path = f"raw/{session_id}.json"
+
             self.s3.put_object(
                 Bucket=settings.AWS_S3_BUCKET_NAME,
                 Key=s3_path,
                 Body=json.dumps(drawing_data, ensure_ascii=False),
-                ContentType='application/json'
+                ContentType="application/json",
             )
-            print(f"[S3] 도면 데이터 저장 완료: {s3_path}")
+            print(f"[S3] 도면 원본 저장 완료: {s3_path}")
         except Exception as e:
             print(f"[S3] 저장 실패: {str(e)}")
 

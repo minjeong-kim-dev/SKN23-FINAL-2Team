@@ -146,6 +146,43 @@ _DEFAULT_ENTITY_TYPE_MAP: dict[str, str] = {
 # 설비류 접두어 (번호 접미사 형식으로 표시)
 _EQUIPMENT_PREFIXES = {"PMP", "HX", "STR"}
 
+# CAD 제도 보조용 레이어 — 설비가 아니므로 매핑 대상에서 제외
+# 주의: "0"(기본 레이어)은 실제 설비 엔티티가 배치될 수 있으므로 제외하지 않음
+_IGNORE_LAYERS: set[str] = {
+    "DEFPOINTS",
+    "DIM", "DIMENSION", "DIMS",
+    "CEN", "CENTER", "CENTRE",
+    "HAT", "HATCH",
+    "ANNO", "ANNOTATION",
+    "TITLE", "TITLEBLOCK", "FRAME", "BORDER",
+    "GRID",
+    "FINISH",
+    "VIEWPORT", "VPORT",
+    "XREF", "X-REF",
+    "HIDDEN", "PHANTOM", "DASHED",
+    "NOTE", "NOTES", "LABEL",
+    "AI_REVIEW", "AI_RESULT", "AI_CLOUD",
+    "SECTION", "DETAIL",
+    "CURTAIN", "MULLION",
+}
+
+_IGNORE_LAYER_RE = re.compile(
+    r"^(?:"
+    r"Z_\w+|"              # Z_ 접두어 (Z_DOT, Z_LINE ...)
+    r"AI_\w+|"             # AI_ 접두어 (AI_REVIEW, AI_RESULT ...)
+    r"\$\d+\$\w+|"         # $0$로 시작하는 xref 레이어
+    r"\w+\$\d*\$\w+|"      # XREF 의존 레이어 (A$C63EB58DB 등)
+    r"A-\w+|"              # AIA 건축 레이어 (A-WALL, A-DOOR ...)
+    r"S-\w+"               # 구조 레이어 (S-BEAM, S-SLAB ...)
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_ignored_layer(name: str) -> bool:
+    upper = name.upper()
+    return upper in _IGNORE_LAYERS or bool(_IGNORE_LAYER_RE.match(upper))
+
 
 class MappingAgent:
     """
@@ -265,7 +302,11 @@ class MappingAgent:
                 if e.get("type") in ("INSERT", "BLOCK")
             ]
         all_names = [_to_name(x) for x in raw_layers + raw_blocks if x]
+        skipped: list[str] = []
         for name in all_names:
+            if _is_ignored_layer(name):
+                skipped.append(name)
+                continue
             label, style = self._resolve(name)
             if label:
                 resolved[name] = label
@@ -273,6 +314,8 @@ class MappingAgent:
                     style_map[name] = style
             else:
                 unmapped.append(name)
+        if skipped:
+            logging.info("[MappingAgent] 보조 레이어 %d건 스킵: %s", len(skipped), skipped[:10])
 
         # 엔티티 타입 매핑 (entity_types 키가 있을 때)
         entity_resolved: dict[str, str] = {}

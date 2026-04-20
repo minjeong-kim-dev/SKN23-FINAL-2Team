@@ -72,12 +72,14 @@ namespace CadSllmAgent.Services
         {
             try
             {
-                // 선택된 객체가 있으면 부분 추출, 없으면 전체 추출
+                // 선택된 객체가 있으면(implied 또는 캐시) 부분 추출, 없으면 전체 추출
                 var selected = CadDataExtractor.ExtractSelected();
                 if (selected != null && selected.EntityCount > 0)
                 {
                     ed?.WriteMessage($"\n[CAD-Agent] 선택된 {selected.EntityCount}개 객체만 추출합니다...\n");
                     _ = ApiClient.SendCadDataAsync(selected);
+                    // 추출 완료 후 캐시 초기화 (중복 사용 방지)
+                    CadDataExtractor.ClearCachedSelection();
                 }
                 else
                 {

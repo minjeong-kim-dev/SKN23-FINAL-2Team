@@ -42,12 +42,14 @@ namespace CadSllmAgent.Services
                 // ✨ 2. Python 백엔드 규격에 맞게 payload 뎁스 구성
                 var requestBody = new
                 {
-                    session_id = Guid.NewGuid().ToString(), // 필요시 React가 발급한 Session ID 연동 고려
+                    session_id = Guid.NewGuid().ToString(),
                     action = "CAD_DATA_EXTRACTED",
-                    payload = new 
+                    payload = new
                     {
                         drawing_data = data,
-                        active_object_ids = activeIds // 추출된 ID 리스트 포함
+                        active_object_ids = activeIds,
+                        org_id    = PluginEntry.OrgId,
+                        device_id = PluginEntry.DeviceId,
                     }
                 };
 

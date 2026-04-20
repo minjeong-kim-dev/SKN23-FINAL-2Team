@@ -60,6 +60,33 @@ class LayerBonusConfig:
     text_layer: str = ""
     bonus: float = 20.0
 
+def _get_pos(entity: dict[str, Any]) -> tuple[float, float] | None:
+    """엔티티의 위치 좌표를 추출합니다."""
+    pos = entity.get("insert_point") or entity.get("position") or entity.get("center") or {}
+    try:
+        return float(pos.get("x", 0)), float(pos.get("y", 0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _bbox_overlap(a: dict, b: dict) -> bool:
+    """두 엔티티의 bbox가 겹치거나 근접한지 확인합니다."""
+    a_bbox = a.get("bbox") or {}
+    b_bbox = b.get("bbox") or {}
+    if not a_bbox or not b_bbox:
+        return False
+    try:
+        margin = 50.0
+        return not (
+            float(a_bbox.get("max_x", 0)) + margin < float(b_bbox.get("min_x", 0)) or
+            float(b_bbox.get("max_x", 0)) + margin < float(a_bbox.get("min_x", 0)) or
+            float(a_bbox.get("max_y", 0)) + margin < float(b_bbox.get("min_y", 0)) or
+            float(b_bbox.get("max_y", 0)) + margin < float(a_bbox.get("min_y", 0))
+        )
+    except (TypeError, ValueError):
+        return False
+
+
 def calculate_mapping_score(
     text_entity: dict[str, Any],
     block_entity: dict[str, Any],
@@ -70,17 +97,22 @@ def calculate_mapping_score(
 ) -> float:
     score = 0.0
 
-    t_pos = text_entity.get("insert_point") or text_entity.get("position") or {}
-    b_pos = block_entity.get("insert_point") or block_entity.get("position") or {}
+    t_pos = _get_pos(text_entity)
+    b_pos = _get_pos(block_entity)
 
-    try:
-        dist = math.hypot(
-            float(t_pos.get("x", 0)) - float(b_pos.get("x", 0)),
-            float(t_pos.get("y", 0)) - float(b_pos.get("y", 0)),
-        )
-        score += max(0.0, (max_distance_mm - dist) * distance_weight)
-    except (TypeError, ValueError):
-        pass
+    dist = float("inf")
+    if t_pos and b_pos:
+        dist = math.hypot(t_pos[0] - b_pos[0], t_pos[1] - b_pos[1])
+
+        if dist < 100:
+            score += 500.0
+        elif dist < 500:
+            score += 300.0
+        elif dist < max_distance_mm:
+            score += max(0.0, (max_distance_mm - dist) * distance_weight)
+
+    if _bbox_overlap(text_entity, block_entity):
+        score += 200.0
 
     try:
         t_rot = float(text_entity.get("rotation", 0))
@@ -88,9 +120,9 @@ def calculate_mapping_score(
         angle_diff = abs(t_rot - b_rot) % 180
 
         if angle_diff < 5 or angle_diff > 175:
-            score += 100.0
+            score += 50.0
         elif 85 < angle_diff < 95:
-            score -= 50.0
+            score -= 30.0
     except (TypeError, ValueError):
         pass
 
@@ -205,8 +237,12 @@ async def auto_map_entities(
     ambiguity_threshold: float = 10.0,
     domain_hint: str = "",
     score_kwargs: dict | None = None,
+    llm_concurrency: int = 8,
 ) -> list[dict[str, Any]]:
-    results: list[dict[str, Any]] = []
+    import asyncio
+
+    auto_results: list[dict[str, Any]] = []
+    ambiguous_tasks: list[tuple[dict, dict, dict]] = []
 
     for text_ent in text_entities:
         mapping_result = find_best_match(
@@ -220,28 +256,39 @@ async def auto_map_entities(
             continue
 
         if mapping_result.is_ambiguous and mapping_result.second is not None:
-            winner_handle = await llm_fallback_resolver(
-                text_ent,
-                mapping_result.best,
-                mapping_result.second,
-                domain_hint=domain_hint,
-            )
-            method = "llm_fallback"
-            score = (
-                mapping_result.best_score
-                if winner_handle == str(mapping_result.best.get("handle", ""))
-                else mapping_result.second_score
-            )
+            ambiguous_tasks.append((text_ent, mapping_result.best, mapping_result.second))
         else:
-            winner_handle = str(mapping_result.best.get("handle", ""))
-            method = "auto"
-            score = mapping_result.best_score
+            auto_results.append({
+                "text_handle":  str(text_ent.get("handle", "")),
+                "block_handle": str(mapping_result.best.get("handle", "")),
+                "score":        mapping_result.best_score,
+                "method":       "auto",
+            })
 
-        results.append({
-            "text_handle":  str(text_ent.get("handle", "")),
-            "block_handle": winner_handle,
-            "score":        score,
-            "method":       method,
-        })
+    llm_results: list[dict[str, Any]] = []
+    if ambiguous_tasks:
+        sem = asyncio.Semaphore(llm_concurrency)
 
-    return results
+        async def _resolve(t: dict, a: dict, b: dict) -> dict | None:
+            async with sem:
+                try:
+                    winner = await llm_fallback_resolver(t, a, b, domain_hint=domain_hint)
+                    score = (
+                        find_best_match(t, [a, b], score_kwargs=score_kwargs).best_score
+                    )
+                    return {
+                        "text_handle":  str(t.get("handle", "")),
+                        "block_handle": winner,
+                        "score":        score,
+                        "method":       "llm_fallback",
+                    }
+                except Exception as exc:
+                    logger.error("[auto_map_entities] LLM fallback 실패: %s", exc)
+                    return None
+
+        resolved = await asyncio.gather(
+            *(_resolve(t, a, b) for t, a, b in ambiguous_tasks)
+        )
+        llm_results = [r for r in resolved if r is not None]
+
+    return auto_results + llm_results

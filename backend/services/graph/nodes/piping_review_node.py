@@ -48,7 +48,7 @@ _PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus
 
 # 다중객체 매핑 파라미터
 _MAPPING_MAX_DIST_MM    = 10_000.0  # 도면 스케일 고려 (mm)
-_MAPPING_AMBIG_THRESHOLD = 10.0     # 1·2위 점수 차이 ≤ 이 값이면 sLLM에 위임
+_MAPPING_AMBIG_THRESHOLD = 30.0     # 강화된 스코어링에 맞춰 조정 (기존 10 → 30)
 
 
 # ── LangGraph 노드 진입점 ─────────────────────────────────────────────────────
@@ -90,6 +90,13 @@ async def piping_review_node(state: AgentState) -> AgentState:
 # ── 내부 로직 ────────────────────────────────────────────────────────────────
 
 async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
+    import time as _time
+    t0 = _time.time()
+    def _lap(label: str, since: float) -> float:
+        now = _time.time()
+        print(f"[PipingNode TRACK]  {label:<30} {now - since:5.1f}s  (누적 {now - t0:5.1f}s)")
+        return now
+
     # 1. AgentState에서 필요 데이터 추출
     message         = str(state.get("user_request") or "")
     drawing_data    = state.get("drawing_data") or {}
@@ -97,17 +104,15 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
     session_extra   = state.get("session_extra") or {}
     runtime_meta    = state.get("runtime_meta") or {}
 
-    # org_id / spec_guid : session_extra 또는 runtime_meta 에서 조회
     org_id   = session_extra.get("org_id")   or runtime_meta.get("org_id")
     spec_guid= session_extra.get("spec_guid") or runtime_meta.get("spec_guid")
 
     current_drawing_id = str(drawing_data.get("drawing_id") or "")
     has_drawing        = bool(drawing_data)
 
-    # drawing_data dict 를 JSON 문자열로 변환 (WorkflowHandler → ParserAgent 에 전달)
     raw_layout = json.dumps(drawing_data, ensure_ascii=False) if has_drawing else "{}"
 
-    # 2. 대화 메모리 (summary_text + recent_chat → 한 덩어리 텍스트)
+    # 2. 대화 메모리
     memory_text = build_memory_prompt_from_state(state)
 
     # 3. 내부 컨텍스트 초기화
@@ -115,6 +120,9 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         "org_id":             org_id,
         "spec_guid":          spec_guid,
         "raw_layout_data":    raw_layout,
+        "drawing_data":       drawing_data,
+        "active_object_ids":  list(state.get("active_object_ids") or []),
+        "retrieved_laws":     list(state.get("retrieved_laws") or []),
         "current_drawing_id": current_drawing_id,
         "mapping_table":      None,
         "style_map":          {},
@@ -124,38 +132,69 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         "pending_fixes":      pending_fixes_in,
     }
 
+    lap_t = _lap("1~3. 초기화", t0)
+
     # 4a. 이름 기반 매핑 (레이어·블록명 → 배관 전문 용어)
     if has_drawing:
-        logging.info("[PipingNode] 4a. 규칙 기반 이름 매핑 시작...")
-        mapper         = MappingAgent(org_id=org_id, db=db)
+        mapper = MappingAgent(org_id=org_id, db=db)
+
+        # DB 룰 로드 상태 디버그
+        db_rule_count = len(mapper._db_rules)
+        prefix_count = len(mapper._prefix_map)
+        exact_count = len(mapper._exact_map)
+        etype_count = len(mapper._entity_type_map)
+        print(f"[PipingNode MAP]  DB 매핑 룰: org_id={org_id}, "
+              f"총={db_rule_count}건 (PREFIX={prefix_count}, EXACT/LAYER/BLOCK={exact_count}, ENTITY_TYPE={etype_count})")
+        if db_rule_count == 0:
+            print(f"[PipingNode MAP]  ⚠ DB 룰 없음 → 내장 기본 사전({len(mapper.term_map)}개)만 사용")
+        else:
+            for rule in mapper._db_rules[:5]:
+                print(f"[PipingNode MAP]    DB룰: {rule.source_key} → {rule.standard_name} ({rule.rule_type})")
+
         mapping_result = mapper.execute(drawing_data)
+        lap_t = _lap("4a. 규칙 기반 이름 매핑", lap_t)
 
         unmapped = mapping_result.get("unmapped", [])
         if unmapped:
-            logging.info("[PipingNode] LLM 2차 이름 매핑 시작 (%d건)...", len(unmapped))
+            print(f"[PipingNode TRACK]  4a-LLM 2차 매핑 대상: {len(unmapped)}건")
             llm_mapped = await _llm_map_unmapped(unmapped)
             if llm_mapped:
                 mapping_result["term_map"].update(llm_mapped)
                 mapping_result["unmapped"] = [k for k in unmapped if k not in llm_mapped]
+            lap_t = _lap("4a-LLM. 2차 이름 매핑", lap_t)
 
         context["mapping_table"]   = mapping_result
         context["style_map"]       = mapping_result.get("style_map", {})
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
-        logging.info(
-            "[PipingNode] 4a 완료 — term:%d, style:%d, unmapped:%d",
-            len(mapping_result.get("term_map", {})),
-            len(mapping_result.get("style_map", {})),
-            len(mapping_result.get("unmapped", [])),
-        )
+
+        term_map = mapping_result.get("term_map", {})
+        unmapped_final = mapping_result.get("unmapped", [])
+        print(f"[PipingNode MAP]  이름 매핑 결과: 성공={len(term_map)}건, 실패={len(unmapped_final)}건")
+        if term_map:
+            for k, v in list(term_map.items())[:5]:
+                print(f"[PipingNode MAP]    ✓ {k} → {v}")
+        if unmapped_final:
+            print(f"[PipingNode MAP]    ✗ 미매핑: {unmapped_final[:10]}")
 
         # 4b. 다중 객체 위치 매핑 (TEXT↔BLOCK 공간 매핑)
-        #     1차: 거리·각도·레이어 점수 → 자동 확정
-        #     2차: 모호 케이스 → sLLM 최종 판단 → cad_entities.properties 에 저장
-        session_id = str(state.get("session_id") or "")
+        raw_entities = drawing_data.get("entities") or drawing_data.get("elements") or []
+        text_count = sum(1 for e in raw_entities if e.get("type") in ("TEXT", "MTEXT"))
+        block_count = sum(1 for e in raw_entities if e.get("type") == "BLOCK")
+        print(f"[PipingNode MAP]  도면 엔티티: 전체={len(raw_entities)}, TEXT/MTEXT={text_count}, BLOCK={block_count}")
+
+        session_id = (state.get("session_meta") or {}).get("session_id") or str(state.get("session_id") or "")
         context["object_mapping"] = await _run_object_mapping(
             drawing_data, session_id, db
         )
+        lap_t = _lap("4b. 다중객체 위치 매핑", lap_t)
+
+        obj_mappings = context["object_mapping"]
+        auto_cnt = sum(1 for m in obj_mappings if m.get("method") == "auto")
+        llm_cnt = sum(1 for m in obj_mappings if m.get("method") == "llm_fallback")
+        print(f"[PipingNode MAP]  객체 매핑 결과: 총={len(obj_mappings)}쌍 (자동={auto_cnt}, LLM={llm_cnt})")
+        for pair in obj_mappings[:3]:
+            print(f"[PipingNode MAP]    {pair.get('label','?')}: text={pair.get('text_handle')} → block={pair.get('block_handle')} ({pair.get('method')}, score={pair.get('score',0):.1f})")
 
     # 5. LLM tool 선택 (메모리 포함 시스템 프롬프트)
     system_prompt = _build_system_prompt(context, memory_text)
@@ -168,6 +207,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         tools=PIPING_SUB_AGENT_TOOLS,
         tool_choice="auto",
     )
+    lap_t = _lap("5. LLM 도구 선택", lap_t)
 
     # LLM이 도구 없이 텍스트로 직접 응답한 경우 → 그대로 반환 (일반 대화)
     if isinstance(tool_calls, str) and tool_calls.strip():
@@ -178,17 +218,18 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         logging.warning("[PipingNode] LLM tool 미선택, fallback 적용 (drawing=%s)", has_drawing)
         tool_calls = [_make_fallback_call(message, has_drawing)]
 
-    logging.info(
-        "[PipingNode] 선택된 tool: %s",
-        [c["function"]["name"] for c in tool_calls],
-    )
+    tool_names = [c["function"]["name"] for c in tool_calls]
+    print(f"[PipingNode TRACK]  선택된 tool: {tool_names}")
 
     # 6. Tool 실행 (WorkflowHandler)
     workflow        = PipingWorkflowHandler(session=context, db=db)
     workflow_results= await workflow.handle_tool_calls(tool_calls, context)
+    lap_t = _lap(f"6. Tool 실행 ({','.join(tool_names)})", lap_t)
 
     # 7. 결과 → AgentState 변환 후 반환
-    return _format_state(state, workflow_results)
+    result = _format_state(state, workflow_results)
+    print(f"[PipingNode TRACK] ■ piping_review_node 총 {_time.time() - t0:.1f}s")
+    return result
 
 
 # ── 시스템 프롬프트 ──────────────────────────────────────────────────────────
@@ -298,13 +339,15 @@ def _format_state(state: AgentState, workflow_results: list) -> AgentState:
             )
             current_step  = "pending_fix_review"
 
-        # ── action 결과 ───────────────────────────────────────────────────
-        elif agent == "action":
-            final_message = (
-                json.dumps(result, ensure_ascii=False)
-                if not isinstance(result, str) else result
-            )
-            current_step = "action_ready"
+        # ── action 결과 (LLM 선택 객체 분석) ────────────────────────────────
+        elif agent == "action" and isinstance(result, dict):
+            action_fixes  = result.get("fixes") or []
+            violations    = _violations_from_action_fixes(action_fixes)
+            pending_fixes = _pending_from_action_fixes(action_fixes)
+            suggestions   = [f["description"] for f in pending_fixes if f.get("description")]
+            referenced_laws = []
+            final_message = result.get("message", "선택 객체 수정 분석이 완료되었습니다.")
+            current_step  = "pending_fix_review"
             
         # ── cad_info 결과 ─────────────────────────────────────────────────
         elif agent == "cad_info":
@@ -475,22 +518,28 @@ async def _run_object_mapping(
     결과를 cad_entities.properties 에 저장하고
     매핑 목록 [{"text_handle", "block_handle", "label", "score", "method"}, ...] 를 반환합니다.
     """
+    from backend.services.agents.piping.sub.mapping import _is_ignored_layer
+
     raw_entities: list = (
         drawing_data.get("entities") or drawing_data.get("elements") or []
     )
     text_entities = [
-        e for e in raw_entities if e.get("type") in ("TEXT", "MTEXT")
+        e for e in raw_entities
+        if e.get("type") in ("TEXT", "MTEXT")
+        and not _is_ignored_layer(str(e.get("layer", "")))
     ]
     block_entities = [
-        e for e in raw_entities if e.get("type") == "BLOCK"
+        e for e in raw_entities
+        if e.get("type") == "BLOCK"
+        and not _is_ignored_layer(str(e.get("layer", "")))
     ]
 
     if not text_entities or not block_entities:
-        logging.info("[PipingNode] 4b 스킵 — 텍스트 또는 블록 없음")
+        logging.info("[PipingNode] 4b 스킵 — 설비 텍스트 또는 블록 없음 (보조 레이어 제외 후)")
         return []
 
     logging.info(
-        "[PipingNode] 4b. 다중객체 위치 매핑 시작 — TEXT:%d, BLOCK:%d",
+        "[PipingNode] 4b. 다중객체 위치 매핑 시작 — TEXT:%d, BLOCK:%d (보조 레이어 제외)",
         len(text_entities), len(block_entities),
     )
 
@@ -529,34 +578,47 @@ async def _run_object_mapping(
         len(auto_results), len(ambiguous_tasks),
     )
 
-    # ── 2차: sLLM fallback (모호 케이스) ─────────────────────────────────────
+    # ── 2차: sLLM fallback (모호 케이스) — 병렬 호출 ────────────────────────
+    import asyncio
+
+    _LLM_CONCURRENCY = 8
+
+    async def _resolve_one(
+        sem: asyncio.Semaphore,
+        text_ent: dict,
+        best: dict,
+        second: dict,
+    ) -> dict | None:
+        async with sem:
+            try:
+                winner_handle = await llm_fallback_resolver(
+                    text_ent, best, second, domain_hint="배관"
+                )
+                return {
+                    "text_handle":  str(text_ent.get("handle", "")),
+                    "block_handle": winner_handle,
+                    "label":        _clean_text(text_ent.get("text", "")),
+                    "score":        _MAPPING_AMBIG_THRESHOLD,
+                    "method":       "llm_fallback",
+                }
+            except Exception as exc:
+                logging.warning(
+                    "[PipingNode] sLLM fallback 실패 (text=%s): %s",
+                    text_ent.get("handle"), exc,
+                )
+                return None
+
     llm_results: list[dict] = []
-    for text_ent, best, second in ambiguous_tasks:
-        try:
-            winner_handle = await llm_fallback_resolver(
-                text_ent, best, second, domain_hint="배관"
-            )
-            score = (
-                _MAPPING_AMBIG_THRESHOLD  # 차이가 모호했으므로 근사값 사용
-            )
-            llm_results.append({
-                "text_handle":  str(text_ent.get("handle", "")),
-                "block_handle": winner_handle,
-                "label":        _clean_text(text_ent.get("text", "")),
-                "score":        score,
-                "method":       "llm_fallback",
-            })
-        except Exception as exc:
-            logging.warning(
-                "[PipingNode] sLLM fallback 실패 (text=%s): %s",
-                text_ent.get("handle"), exc,
-            )
+    if ambiguous_tasks:
+        sem = asyncio.Semaphore(_LLM_CONCURRENCY)
+        coros = [
+            _resolve_one(sem, t, b, s) for t, b, s in ambiguous_tasks
+        ]
+        print(f"[PipingNode] 4b sLLM 병렬 호출: {len(coros)}건 (동시 최대 {_LLM_CONCURRENCY})")
+        resolved = await asyncio.gather(*coros)
+        llm_results = [r for r in resolved if r is not None]
 
     all_mappings = auto_results + llm_results
-
-    # ── DB 저장: cad_entities.properties 에 매핑 결과 기록 ───────────────────
-    if session_id and all_mappings:
-        _save_mapping_to_db(all_mappings, session_id, db)
 
     logging.info(
         "[PipingNode] 4b 완료 — 총 %d쌍 (자동:%d, sLLM:%d)",
@@ -570,58 +632,35 @@ def _clean_text(raw: str) -> str:
     return re.sub(r"\\[A-Za-z0-9]+;", "", raw).strip()
 
 
-def _save_mapping_to_db(
-    mappings: list[dict],
-    session_id: str,
-    db,
-) -> None:
-    """
-    매핑 결과를 cad_entities.properties 에 upsert 합니다.
 
-    - text 엔티티 행: properties["mapped_block"] = block_handle
-    - block 엔티티 행: properties["mapped_label"] = 텍스트 내용 + method
-    session_id + handle 기준으로 이미 있으면 update, 없으면 insert.
-    """
-    from backend.models.schema import CadEntity  # 지연 임포트 (순환 참조 방지)
+# ── ActionAgent 결과 변환 헬퍼 ───────────────────────────────────────────────
 
-    try:
-        for pair in mappings:
-            text_h  = pair["text_handle"]
-            block_h = pair["block_handle"]
-            label   = pair["label"]
-            method  = pair["method"]
+def _violations_from_action_fixes(fixes: list) -> list[ViolationItem]:
+    """ActionAgent LLM 분석 결과 → ViolationItem 형식 변환"""
+    return [
+        {
+            "object_id":       f.get("handle", ""),
+            "violation_type":  f.get("action", "ACTION_REQUIRED"),
+            "reason":          f.get("reason", ""),
+            "legal_reference": "",
+            "suggestion":      f.get("reason", ""),
+            "current_value":   f.get("layer", ""),
+            "required_value":  (f.get("auto_fix") or {}).get("new_layer") or "",
+        }
+        for f in fixes
+    ]
 
-            for handle, props_patch in [
-                (text_h,  {"mapped_block": block_h, "mapping_method": method}),
-                (block_h, {"mapped_label": label,   "mapping_method": method}),
-            ]:
-                row = (
-                    db.query(CadEntity)
-                    .filter(
-                        CadEntity.session_id == session_id,
-                        CadEntity.handle     == handle,
-                    )
-                    .first()
-                )
-                if row:
-                    existing = row.properties or {}
-                    existing.update(props_patch)
-                    row.properties = existing
-                else:
-                    # 아직 cad_entities 에 없으면 신규 삽입
-                    import uuid as _uuid
-                    db.add(CadEntity(
-                        id=str(_uuid.uuid4()),
-                        session_id=session_id,
-                        handle=handle,
-                        entity_type="MAPPING",
-                        properties=props_patch,
-                    ))
 
-        db.commit()
-        logging.info(
-            "[PipingNode] 매핑 결과 DB 저장 완료 (%d쌍)", len(mappings)
-        )
-    except Exception as exc:
-        db.rollback()
-        logging.warning("[PipingNode] 매핑 DB 저장 실패 (무시): %s", exc)
+def _pending_from_action_fixes(fixes: list) -> list[PendingFix]:
+    """ActionAgent LLM 분석 결과 → PendingFix 형식 변환"""
+    return [
+        {
+            "fix_id":         str(uuid.uuid4()),
+            "equipment_id":   f.get("handle", ""),
+            "violation_type": f.get("action", "ACTION_REQUIRED"),
+            "action":         f.get("action", ""),
+            "description":    f.get("reason", ""),
+            "proposed_fix":   f.get("auto_fix") or {},
+        }
+        for f in fixes
+    ]

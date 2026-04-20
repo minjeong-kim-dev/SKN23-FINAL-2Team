@@ -37,6 +37,7 @@ async def call_query_agent(query: str) -> str:
 class QueryAgent:
     def __init__(self, db):
         self.db = db
+        self.doc_id = None
 
     @staticmethod
     @lru_cache(maxsize=100)

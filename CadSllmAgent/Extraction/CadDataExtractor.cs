@@ -60,7 +60,7 @@ namespace CadSllmAgent.Extraction
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class CadDataExtractor
     {
-        private const double MinBBoxArea = 0.01;
+        private const double MinBBoxDimension = 0.001;
         private const int MaxEntityCount = 1500;
 
         private static readonly HashSet<string> SupportedTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -70,31 +70,99 @@ namespace CadSllmAgent.Extraction
             "SPLINE", "ELLIPSE", "SOLID", "HATCH", "MLEADER"
         };
 
-        // 선택된 객체의 Handle 목록을 추출합니다. (추가된 메서드)
+        // WebView2로 포커스 이동 시 SelectImplied가 비워지므로, 마지막 선택을 캐시
+        private static HashSet<string> _cachedSelectionHandles = new(StringComparer.OrdinalIgnoreCase);
+        private static bool _eventHooked = false;
+
+        /// <summary>
+        /// AutoCAD의 ImpliedSelectionChanged 이벤트에 연결하여 선택을 캐시합니다.
+        /// PluginEntry 또는 AgentPalette 초기화 시 한 번 호출하세요.
+        /// </summary>
+        public static void HookSelectionEvents()
+        {
+            if (_eventHooked) return;
+            try
+            {
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc != null)
+                {
+                    doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
+                    _eventHooked = true;
+                }
+            }
+            catch { }
+        }
+
+        private static void OnImpliedSelectionChanged(object sender, EventArgs e)
+        {
+            try
+            {
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc == null) return;
+
+                var ed = doc.Editor;
+                PromptSelectionResult res = ed.SelectImplied();
+
+                if (res.Status == PromptStatus.OK && res.Value.Count > 0)
+                {
+                    _cachedSelectionHandles.Clear();
+                    foreach (ObjectId id in res.Value.GetObjectIds())
+                    {
+                        _cachedSelectionHandles.Add(id.Handle.ToString());
+                    }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 캐시된 선택을 초기화합니다. 추출 완료 후 호출하여 중복 사용을 방지합니다.
+        /// </summary>
+        public static void ClearCachedSelection()
+        {
+            _cachedSelectionHandles.Clear();
+        }
+
+        /// <summary>
+        /// 현재 선택 또는 캐시된 선택의 Handle 목록을 반환합니다.
+        /// </summary>
         public static List<string> GetActiveSelectionHandles()
         {
             var doc = AcApp.DocumentManager.MdiActiveDocument;
             if (doc == null) return new List<string>();
 
             var ed = doc.Editor;
-            PromptSelectionResult selectionResult = ed.SelectImplied();
-            var handles = new List<string>();
 
-            if (selectionResult.Status == PromptStatus.OK)
+            // 1차: 현재 implied selection
+            PromptSelectionResult selectionResult = ed.SelectImplied();
+            if (selectionResult.Status == PromptStatus.OK && selectionResult.Value.Count > 0)
             {
+                var handles = new List<string>();
                 using var tr = doc.Database.TransactionManager.StartTransaction();
                 foreach (ObjectId id in selectionResult.Value.GetObjectIds())
                 {
                     handles.Add(id.Handle.ToString());
                 }
                 tr.Commit();
+
+                // 캐시도 갱신
+                _cachedSelectionHandles = new HashSet<string>(handles, StringComparer.OrdinalIgnoreCase);
+                return handles;
             }
 
-            return handles;
+            // 2차: 캐시된 선택 사용 (WebView2 포커스 이동으로 implied가 사라진 경우)
+            if (_cachedSelectionHandles.Count > 0)
+            {
+                ed.WriteMessage($"\n[CAD-Agent] 캐시된 선택 사용: {_cachedSelectionHandles.Count}개 객체\n");
+                return new List<string>(_cachedSelectionHandles);
+            }
+
+            return new List<string>();
         }
 
         /// <summary>
         /// 현재 선택된 객체만 추출합니다. 선택이 없으면 null을 반환합니다.
+        /// implied selection이 비어있으면 캐시된 선택을 사용합니다.
         /// </summary>
         public static CadDrawingData? ExtractSelected()
         {
@@ -104,13 +172,24 @@ namespace CadSllmAgent.Extraction
             var db = doc.Database;
             var ed = doc.Editor;
 
-            PromptSelectionResult selResult = ed.SelectImplied();
-            if (selResult.Status != PromptStatus.OK || selResult.Value.Count == 0)
-                return null;
-
             var selectedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ObjectId id in selResult.Value.GetObjectIds())
-                selectedHandles.Add(id.Handle.ToString());
+
+            // 1차: 현재 implied selection
+            PromptSelectionResult selResult = ed.SelectImplied();
+            if (selResult.Status == PromptStatus.OK && selResult.Value.Count > 0)
+            {
+                foreach (ObjectId id in selResult.Value.GetObjectIds())
+                    selectedHandles.Add(id.Handle.ToString());
+                _cachedSelectionHandles = new HashSet<string>(selectedHandles, StringComparer.OrdinalIgnoreCase);
+            }
+            // 2차: 캐시된 선택 사용
+            else if (_cachedSelectionHandles.Count > 0)
+            {
+                selectedHandles = new HashSet<string>(_cachedSelectionHandles, StringComparer.OrdinalIgnoreCase);
+                ed.WriteMessage($"\n[CAD-Agent] 캐시된 선택 사용: {selectedHandles.Count}개 객체\n");
+            }
+
+            if (selectedHandles.Count == 0) return null;
 
             var result = new CadDrawingData { DrawingUnit = GetDrawingUnit(db) };
 
@@ -193,12 +272,15 @@ namespace CadSllmAgent.Extraction
                 var cadEnt = BuildCadEntity(tr, ent);
                 if (cadEnt == null) continue;
 
-                double area = 0;
+                double bboxW = 0, bboxH = 0;
                 if (cadEnt.BBox != null)
                 {
-                    area = (cadEnt.BBox.X2 - cadEnt.BBox.X1) * (cadEnt.BBox.Y2 - cadEnt.BBox.Y1);
-                    if (area < MinBBoxArea) { skippedArea++; continue; }
+                    bboxW = Math.Abs(cadEnt.BBox.X2 - cadEnt.BBox.X1);
+                    bboxH = Math.Abs(cadEnt.BBox.Y2 - cadEnt.BBox.Y1);
+                    if (bboxW < MinBBoxDimension && bboxH < MinBBoxDimension)
+                    { skippedArea++; continue; }
                 }
+                double area = Math.Max(bboxW, bboxH);
 
                 rawEntities.Add((cadEnt, area));
                 layerCountMap.TryGetValue(ent.Layer, out int cnt);
