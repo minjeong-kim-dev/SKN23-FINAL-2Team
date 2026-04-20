@@ -10,13 +10,16 @@ Modification History :
     - 2026-04-14 (송주엽) : vector_service 기반으로 리팩터링 (SQLAlchemy Session, RRF Hybrid RAG)
 """
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 from backend.services import vector_service
 
 
 class QueryAgent:
-    def __init__(self, db: Session):
+    def __init__(self, db: AsyncSession):
         self.db = db
+
+    # DB에 저장된 배관 관련 도메인 값 목록
+    PIPING_DOMAINS = ("배관&용접", "배관&용접 시방서")
 
     async def execute(
         self,
@@ -35,14 +38,24 @@ class QueryAgent:
         """
         results: list[dict] = []
 
-        # 1. 영구 시방서 검색 (domain 기반 전체 또는 특정 문서)
-        perm_chunks = await vector_service.hybrid_search_permanent_chunks(
-            self.db,
-            query,
-            document_id=spec_guid,
-            domain=domain,
-            limit=limit,
-        )
+        # 1. 영구 시방서 검색 — 배관 관련 도메인 순차 검색 후 병합
+        # (AsyncSession은 동시 쿼리 불가 — asyncio.gather 사용 불가)
+        search_domains = self.PIPING_DOMAINS if domain in ("piping", "pipe") else (domain,)
+        perm_chunks_all = []
+        for d in search_domains:
+            chunks = await vector_service.hybrid_search_permanent_chunks(
+                self.db, query, document_id=spec_guid, domain=d, limit=limit,
+            )
+            perm_chunks_all.extend(chunks)
+        # 중복 제거 (chunk_index + document_id 기준) 후 limit 적용
+        seen = set()
+        perm_chunks = []
+        for c in perm_chunks_all:
+            key = (c.document_id, c.chunk_index)
+            if key not in seen:
+                seen.add(key)
+                perm_chunks.append(c)
+        perm_chunks = perm_chunks[:limit]
         for chunk in perm_chunks:
             results.append({
                 "source": "permanent",

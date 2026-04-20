@@ -3,6 +3,10 @@ File    : backend/services/graph/nodes/electric_review_node.py
 Author  : 김지우
 Create  : 2026-04-17
 Description : 전기 도메인 워크플로우 각 노드 및 sLLM 추론 로직 실행 함수
+
+Modification History :
+    - 2026-04-17 (김지우) : 초기 구조 생성
+    - 2026-04-19 (김지우) : sLLM 전환 지원 및 RevisionAgent 연동을 위한 노드 구조 최적화
 """
 
 from typing import Any, Dict
@@ -28,13 +32,18 @@ logger = logging.getLogger(__name__)
 # ==========================================
 # 1. LLM 및 시스템 프롬프트 초기화
 # ==========================================
-# ✨ 수정: vLLM URL 제거하고 로컬 테스트용 OpenAI 세팅으로 변경
+# USE_SLLM 환경변수 기반 로컬(OpenAI)/런팟(vLLM) 통신 전환
+use_sllm = getattr(settings, "USE_SLLM", False)
+model_name = settings.LLM_MODEL_NAME if use_sllm else "gpt-4o-mini"
+api_val = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
+base_url_val = settings.LLM_ENDPOINT_URL if use_sllm else None
+
 tool_enabled_llm = (
     ChatOpenAI(
-        model="gpt-4o-mini",  # 로컬 테스트용 OpenAI 모델
+        model=model_name,
         temperature=0,
-        api_key=settings.OPENAI_API_KEY, # 로컬 테스트용 키 사용
-        # base_url=settings.VLLM_SERVER_URL, # 주석 처리
+        api_key=api_val,
+        base_url=base_url_val,
     )
     .bind_tools(ELECTRIC_TOOLS)
     .with_retry(stop_after_attempt=3)
@@ -42,9 +51,10 @@ tool_enabled_llm = (
 
 structured_llm = (
     ChatOpenAI(
-        model="gpt-4o-mini",
+        model=model_name,
         temperature=0,
-        api_key=settings.OPENAI_API_KEY,
+        api_key=api_val,
+        base_url=base_url_val,
     )
     .with_structured_output(ReviewResult)
     .with_retry(stop_after_attempt=3)
@@ -69,7 +79,7 @@ def build_context_prompt(state: AgentState) -> str:
 # 2. 서브 에이전트 인스턴스화
 # ==========================================
 mapping_agent = MappingAgent()
-search_agent = SearchAgent(db_conn=None) 
+search_agent = SearchAgent(db=None)
 # ✨ 수정: llm_client 인자 제거 (시그니처 불일치 해결)
 law_agent = LawAgent()    
 mod_agent = ModificationAgent(llm_client=None)
@@ -154,8 +164,8 @@ async def search_node(state: AgentState) -> Dict[str, Any]:
     eq_types = list(set([eq.get("name") for eq in equipments.values()]))
     query = f"전기설비규정 KEC 이격거리 및 허용전류: {' '.join(eq_types)}"
     
-    search_results = search_agent.execute(query)
-    spec_context = "\n".join([row[0] for row in search_results]) if search_results else "관련 규정 없음"
+    search_results = await search_agent.execute(query)
+    spec_context = "\n".join([r.get("content", "") for r in search_results]) if search_results else "관련 규정 없음"
     return {"spec_context": spec_context}
 
 async def law_check_node(state: AgentState) -> Dict[str, Any]:

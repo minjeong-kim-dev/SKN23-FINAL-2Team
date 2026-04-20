@@ -247,8 +247,24 @@ class MappingAgent:
         style_map: dict[str, dict] = {}
         unmapped: list[str] = []
 
-        # 레이어·블록명 처리
-        all_names = data.get("layers", []) + data.get("blocks", [])
+        # 레이어·블록명 처리 — str이면 그대로, dict이면 name/layer_name 키에서 추출
+        def _to_name(item) -> str:
+            if isinstance(item, str):
+                return item
+            if isinstance(item, dict):
+                return str(item.get("name") or item.get("layer_name") or item.get("block_name") or "")
+            return str(item)
+
+        raw_layers = data.get("layers", [])
+        raw_blocks = data.get("blocks", [])
+        # entities에서 블록명 추출 (blocks 키가 없을 경우 대비)
+        if not raw_blocks:
+            raw_blocks = [
+                e.get("block_name") or e.get("name", "")
+                for e in data.get("entities", [])
+                if e.get("type") in ("INSERT", "BLOCK")
+            ]
+        all_names = [_to_name(x) for x in raw_layers + raw_blocks if x]
         for name in all_names:
             label, style = self._resolve(name)
             if label:

@@ -41,31 +41,35 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
             domain = data.get("domain", "elec")
             session_id = data.get("session_id")
 
-            # 1. 도면 분석 요청 (기존 로직)
-            if action == "REQUEST_REVIEW":
-                # ... 기존 분석 코드 ...
-                pass
+            # 1. React → C# 도면 재추출 요청 릴레이
+            if action == "EXTRACT_DATA":
+                await manager.send_to_group(data, "cad")
 
-            # 2. [추가] 일반 채팅 메시지 처리
+            # 2. 일반 채팅 메시지 처리
             elif action == "USER_CHAT":
                 payload = data.get("payload", {})
                 user_text = payload.get("text", "")
-                
+                domain = payload.get("domain") or data.get("domain") or "pipe"
+                chat_session_id = payload.get("session_id") or session_id
+
                 print(f"💬 [Chat] {user_text}")
 
-                # 에이전트 답변 나옴
-                ai_response = await agent_service.chat(domain, session_id, user_text)
-                
-                # 나온 진짜 답변을 리액트로 전송!
-                await manager.send_to_group({
+                ai_response = await agent_service.chat(domain, chat_session_id, user_text)
+
+                # 요청한 소켓에만 응답 (send_to_group 사용 시 재연결 중복 수신 방지)
+                await websocket.send_json({
                     "action": "CHAT_RESPONSE",
                     "message": ai_response
-                }, "ui")
+                })
 
-            # 3. UI ↔ CAD 릴레이 (기존 로직)
+            # 3. Ping/Pong keepalive
+            elif action == "PING":
+                await websocket.send_json({"action": "PONG"})
+
+            # 4. UI ↔ CAD 릴레이 (기존 로직)
             elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
                 await manager.send_to_group(data, "cad")
-                
+
             elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT"):
                 await manager.send_to_group(data, "ui")
 

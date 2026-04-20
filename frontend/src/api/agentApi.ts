@@ -3,6 +3,10 @@
  * Author      : 김지우
  * Create      : 2026-04-18
  * Description : Zustand(agentStore)에서 호출되어 에이전트의 실행을 트리거 및 결과 확정
+ *
+ * Modification History :
+ *     - 2026-04-18 (김지우) : 초기 API 구조 생성
+ *     - 2026-04-19 (김지우) : 백엔드 snake_case 스키마 대응을 위한 페이로드 필드 매핑 로직 추가
  */
 
 import axios from 'axios';
@@ -46,7 +50,15 @@ export const agentApi = {
   /** AI 에이전트에게 도면 검토 작업을 요청 */
   startReview: async (payload: AgentReviewRequest): Promise<AgentReviewResponse> => {
     try {
-      const response = await axios.post<AgentReviewResponse>(`${BASE_URL}/start`, payload);
+      const serverPayload = {
+        session_id: payload.sessionId,
+        domain: payload.domain,
+        active_object_ids: payload.activeObjectIds,
+        spec_document_ids: payload.specDocumentIds,
+        review_mode: payload.reviewMode,
+        user_prompt: payload.userPrompt,
+      };
+      const response = await axios.post<AgentReviewResponse>(`${BASE_URL}/start`, serverPayload);
       return response.data;
     } catch (error) {
       console.error('에이전트 실행 요청 실패:', error);

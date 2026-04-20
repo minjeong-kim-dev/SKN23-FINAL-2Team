@@ -18,8 +18,9 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 import asyncio
 import logging
 import torch
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
-from sqlalchemy.orm import Session
+# from sqlalchemy.orm import Session (제거함)
 from FlagEmbedding import BGEM3FlagModel, FlagReranker
 from backend.models.schema import TempDocumentChunk, DocumentChunk
 
@@ -69,8 +70,8 @@ async def get_embedding(text: str) -> list[float]:
 # Dense 검색
 # ──────────────────────────────────────────────
 
-def search_temp_chunks(
-    db: Session, query_vector: list, spec_guid: str, org_id: str, limit: int = 5
+async def search_temp_chunks(
+    db: AsyncSession, query_vector: list, spec_guid: str, org_id: str, limit: int = 5
 ) -> list[TempDocumentChunk]:
     query = (
         select(TempDocumentChunk)
@@ -79,11 +80,12 @@ def search_temp_chunks(
         .order_by(TempDocumentChunk.dense_embedding.cosine_distance(query_vector))
         .limit(limit)
     )
-    return db.execute(query).scalars().all()
+    result = await db.execute(query)
+    return result.scalars().all()
 
 
-def search_permanent_chunks(
-    db: Session,
+async def search_permanent_chunks(
+    db: AsyncSession,
     query_vector: list,
     document_id: str | None = None,
     domain: str | None = None,
@@ -95,15 +97,16 @@ def search_permanent_chunks(
     if domain:
         q = q.where(DocumentChunk.domain == domain)
     q = q.order_by(DocumentChunk.dense_embedding.cosine_distance(query_vector)).limit(limit)
-    return db.execute(q).scalars().all()
+    result = await db.execute(q)
+    return result.scalars().all()
 
 
 # ──────────────────────────────────────────────
 # Lexical 검색 (tsvector + pg_trgm 하이브리드)
 # ──────────────────────────────────────────────
 
-def search_temp_chunks_lexical(
-    db: Session,
+async def search_temp_chunks_lexical(
+    db: AsyncSession,
     query: str,
     spec_guid: str,
     org_id: str,
@@ -121,24 +124,26 @@ def search_temp_chunks_lexical(
         ORDER BY lexical_score DESC
         LIMIT :limit
     """)
-    rows = db.execute(
+    result = await db.execute(
         stmt,
         {"query": query, "org_id": org_id, "spec_guid": spec_guid, "limit": limit},
-    ).fetchall()
+    )
+    rows = result.fetchall()
 
     if not rows:
         return []
 
     ids = [r[0] for r in rows]
     id_rank = {id_: rank for rank, id_ in enumerate(ids)}
-    chunks = db.execute(
+    result_chunks = await db.execute(
         select(TempDocumentChunk).where(TempDocumentChunk.id.in_(ids))
-    ).scalars().all()
+    )
+    chunks = result_chunks.scalars().all()
     return sorted(chunks, key=lambda c: id_rank.get(c.id, 9999))
 
 
-def search_permanent_chunks_lexical(
-    db: Session,
+async def search_permanent_chunks_lexical(
+    db: AsyncSession,
     query: str,
     document_id: str | None = None,
     domain: str | None = None,
@@ -165,16 +170,18 @@ def search_permanent_chunks_lexical(
         ORDER BY lexical_score DESC
         LIMIT :limit
     """)
-    rows = db.execute(stmt, params).fetchall()
+    result = await db.execute(stmt, params)
+    rows = result.fetchall()
 
     if not rows:
         return []
 
     ids = [r[0] for r in rows]
     id_rank = {id_: rank for rank, id_ in enumerate(ids)}
-    chunks = db.execute(
+    result_chunks = await db.execute(
         select(DocumentChunk).where(DocumentChunk.id.in_(ids))
-    ).scalars().all()
+    )
+    chunks = result_chunks.scalars().all()
     return sorted(chunks, key=lambda c: id_rank.get(c.id, 9999))
 
 
@@ -203,7 +210,7 @@ def _rrf_merge(
 
 
 async def hybrid_search_temp_chunks(
-    db: Session,
+    db: AsyncSession,
     query: str,
     spec_guid: str,
     org_id: str,
@@ -212,14 +219,14 @@ async def hybrid_search_temp_chunks(
     dense_vec = await get_embedding(query)
 
     # Dense 검색과 Lexical(SQL) 검색을 분리하여 실행
-    dense_results   = search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=limit * 2)
-    lexical_results = search_temp_chunks_lexical(db, query, spec_guid, org_id, limit=limit * 2)
+    dense_results   = await search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=limit * 2)
+    lexical_results = await search_temp_chunks_lexical(db, query, spec_guid, org_id, limit=limit * 2)
 
     return _rrf_merge(dense_results, lexical_results, limit=limit)
 
 
 async def hybrid_search_permanent_chunks(
-    db: Session,
+    db: AsyncSession,
     query: str,
     document_id: str | None = None,
     domain: str | None = None,
@@ -227,8 +234,8 @@ async def hybrid_search_permanent_chunks(
 ) -> list[DocumentChunk]:
     dense_vec = await get_embedding(query)
 
-    dense_results   = search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=limit * 2)
-    lexical_results = search_permanent_chunks_lexical(db, query, document_id=document_id, domain=domain, limit=limit * 2)
+    dense_results   = await search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=limit * 2)
+    lexical_results = await search_permanent_chunks_lexical(db, query, document_id=document_id, domain=domain, limit=limit * 2)
 
     return _rrf_merge(dense_results, lexical_results, limit=limit)
 
@@ -260,7 +267,7 @@ async def _rerank(query: str, chunks: list, limit: int) -> list:
 
 
 async def hybrid_search_permanent_chunks_with_rerank(
-    db: Session,
+    db: AsyncSession,
     query: str,
     document_id: str | None = None,
     domain: str | None = None,
@@ -269,15 +276,15 @@ async def hybrid_search_permanent_chunks_with_rerank(
 ) -> list[DocumentChunk]:
     dense_vec = await get_embedding(query)
 
-    dense_results   = search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=rrf_limit * 2)
-    lexical_results = search_permanent_chunks_lexical(db, query, document_id=document_id, domain=domain, limit=rrf_limit * 2)
+    dense_results   = await search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=rrf_limit * 2)
+    lexical_results = await search_permanent_chunks_lexical(db, query, document_id=document_id, domain=domain, limit=rrf_limit * 2)
 
     rrf_results = _rrf_merge(dense_results, lexical_results, limit=rrf_limit)
     return await _rerank(query, rrf_results, limit=final_limit)
 
 
 async def hybrid_search_temp_chunks_with_rerank(
-    db: Session,
+    db: AsyncSession,
     query: str,
     spec_guid: str,
     org_id: str,
@@ -286,20 +293,21 @@ async def hybrid_search_temp_chunks_with_rerank(
 ) -> list[TempDocumentChunk]:
     dense_vec = await get_embedding(query)
 
-    dense_results   = search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=rrf_limit * 2)
-    lexical_results = search_temp_chunks_lexical(db, query, spec_guid, org_id, limit=rrf_limit * 2)
+    dense_results   = await search_temp_chunks(db, dense_vec, spec_guid, org_id, limit=rrf_limit * 2)
+    lexical_results = await search_temp_chunks_lexical(db, query, spec_guid, org_id, limit=rrf_limit * 2)
 
     rrf_results = _rrf_merge(dense_results, lexical_results, limit=rrf_limit)
     return await _rerank(query, rrf_results, limit=final_limit)
 
 
-def get_dictionary_chunks(db: Session, domain: str) -> list[DocumentChunk]:
-    return (
-        db.query(DocumentChunk)
+async def get_dictionary_chunks(db: AsyncSession, domain: str) -> list[DocumentChunk]:
+    query = (
+        select(DocumentChunk)
         .filter(
             DocumentChunk.domain    == domain,
             DocumentChunk.category  == "dictionary",
         )
         .order_by(DocumentChunk.section_id)
-        .all()
     )
+    result = await db.execute(query)
+    return result.scalars().all()

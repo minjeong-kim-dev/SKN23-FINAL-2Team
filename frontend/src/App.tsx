@@ -54,10 +54,10 @@ export default function App() {
 }
 
 function ChatApp() {
-  const { sendMessage } = useSocket();
+  const { sendMessage, isConnected } = useSocket();
   const {
     messages: chat, reviewResults: violations, isAnalyzing: reviewing, setAnalyzing,
-    addMessage, clearResults, activeObjectIds, selectedSpecIds
+    addMessage, clearResults, activeObjectIds, selectedSpecIds, cadEvent,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -68,8 +68,11 @@ function ChatApp() {
   const [resolved, setResolved] = useState<Set<string>>(new Set());
   const [input, setInput] = useState("");
   const [activeTab, setActiveTab] = useState<TabId>("chat");
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   const endRef = useRef<HTMLDivElement>(null);
+  // CAD_DATA_READY 수신 후 /agent/start 호출에 필요한 파라미터 임시 저장
+  const pendingReviewRef = useRef<{ domain: string; mode: string; prompt: string } | null>(null);
 
   useEffect(() => {
     if (violations && violations.length > 0) {
@@ -110,7 +113,7 @@ function ChatApp() {
   }, [clearResults]);
 
   const send = useCallback(async (txt: string) => {
-    if (!txt.trim() || !agent) return;
+    if (!txt.trim() || !agent || !isConnected) return;
     let sid = sessionId;
     if (!sid) {
       const ns = await createSession(agent, dwg);
@@ -120,35 +123,45 @@ function ChatApp() {
     addMessage({ id: Date.now().toString(), sender: "user", text: txt });
     await apiAddMessage(sid, "user", txt);
     setInput(""); setView("chat");
-    sendMessage("USER_CHAT", { text: txt });
+    const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
+    const chatDomain = domainMap[agent] || "pipe";
+    sendMessage("USER_CHAT", { text: txt, domain: chatDomain, session_id: sid });
   }, [sessionId, agent, dwg, sendMessage, addMessage]);
 
   const pushAgent = (txt: string) => addMessage({ id: Date.now().toString(), sender: "agent", text: txt });
 
-  const startReview = async () => {
-    if (reviewing || !sessionId) return;
+  // CAD_DATA_READY 수신 시 cadEvent.ts가 항상 새 값 → useEffect 항상 재실행
+  useEffect(() => {
+    if (!cadEvent || !pendingReviewRef.current) return;
+    const { domain, mode, prompt } = pendingReviewRef.current;
+    pendingReviewRef.current = null;
+    const sid = cadEvent.sessionId;
+    setSessionId(sid);
+    agentApi.startReview({
+      sessionId: sid,
+      domain,
+      activeObjectIds,
+      reviewMode: mode,
+      userPrompt: prompt,
+      specDocumentIds: selectedSpecIds,
+    }).catch(() => {
+      pushAgent("분석 요청 중 오류가 발생했습니다.");
+      setAnalyzing(false);
+    });
+  }, [cadEvent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const startReview = () => {
+    if (reviewing) return;
+    const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
+    const domainCode = domainMap[agent] || "elec";
+    const mode = selectedSpecIds.length > 0 ? "HYBRID" : "KEC_ONLY";
+
+    // 파라미터 저장 → CAD_DATA_READY 수신 시 실행됨
+    pendingReviewRef.current = { domain: domainCode, mode, prompt: input };
     setAnalyzing(true); clearResults(); setResolved(new Set()); setActiveTab("chat");
     sendMessage("EXTRACT_DATA", {});
     pushAgent("파이썬 AI 서버에 도면 추출 및 분석을 요청했습니다...");
-
-    try {
-      const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
-      const domainCode = domainMap[agent] || "elec";
-      const mode = selectedSpecIds.length > 0 ? "HYBRID" : "KEC_ONLY";
-
-      await agentApi.startReview({
-        sessionId,
-        domain: domainCode,
-        activeObjectIds,
-        reviewMode: mode,
-        userPrompt: input,
-        specDocumentIds: selectedSpecIds
-      });
-      setInput("");
-    } catch (error) {
-      pushAgent("분석 요청 중 오류가 발생했습니다.");
-      setAnalyzing(false);
-    }
+    setInput("");
   };
 
   /** ✨ 수정: 수정 승인 시 DB 영구 저장 후 C#에 명령 전달 */
@@ -196,6 +209,32 @@ function ChatApp() {
 
   return (
     <div className="h-screen flex flex-col" style={{ background: C.bg, color: C.textPrimary }}>
+      {/* 삭제 확인 모달 */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.5)" }}>
+          <div className="rounded-lg shadow-xl px-5 py-4 w-56" style={{ background: C.card, border: `1px solid ${C.border}` }}>
+            <p className="text-[13px] font-medium mb-1" style={{ color: C.textPrimary }}>대화 삭제</p>
+            <p className="text-[11px] mb-4" style={{ color: C.textSub }}>이 대화를 삭제하시겠습니까?</p>
+            <div className="flex gap-2 justify-end">
+              <button
+                onClick={() => setDeleteTarget(null)}
+                className="px-3 py-1 rounded text-[12px] transition-colors"
+                style={{ background: C.hover, color: C.textSub }}
+              >취소</button>
+              <button
+                onClick={async () => {
+                  const id = deleteTarget;
+                  setDeleteTarget(null);
+                  await deleteSession(id).catch(() => {});
+                  setSessions((prev) => prev.filter((x) => x.id !== id));
+                }}
+                className="px-3 py-1 rounded text-[12px] font-medium transition-colors"
+                style={{ background: "#c0392b", color: "#fff" }}
+              >삭제</button>
+            </div>
+          </div>
+        </div>
+      )}
       {view === "idle" && (
         <div className="flex-1 flex items-center justify-center">
           <div className="text-center">
@@ -211,22 +250,33 @@ function ChatApp() {
 
       {view === "sessions" && (
         <>
-          <Header agent={agent} dwg={dwg} />
+          <Header agent={agent} dwg={dwg} onAgentChange={(id: string) => openAgent(id, dwg)} />
           <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-0.5">
+            {sessions.length === 0 && (
+              <p className="text-center text-[11px] mt-6" style={{ color: C.textMuted }}>이전 대화가 없습니다.</p>
+            )}
             {sessions.map((s) => (
-              <button key={s.id} onClick={() => pickSession(s.id)} className="w-full text-left px-3 py-2.5 rounded transition-colors" style={{ borderBottom: `1px solid ${C.borderSubtle}` }}>
-                <div className="text-[13px] font-medium">{s.title || "새 대화"}</div>
-                <div className="text-[11px]" style={{ color: C.textMuted }}>{s.dwg_filename} | {fmtDate(s.created_at)}</div>
-              </button>
+              <div key={s.id} className="flex items-center gap-1 rounded" style={{ borderBottom: `1px solid ${C.borderSubtle}` }}>
+                <button onClick={() => pickSession(s.id)} className="flex-1 text-left px-3 py-2.5 min-w-0">
+                  <div className="text-[13px] font-medium truncate">{s.title || "새 대화"}</div>
+                  <div className="text-[11px]" style={{ color: C.textMuted }}>{s.dwg_filename} | {fmtDate(s.created_at)}</div>
+                </button>
+                <button
+                  onClick={(e) => { e.stopPropagation(); setDeleteTarget(s.id); }}
+                  className="shrink-0 px-2 py-1 text-[13px] rounded hover:bg-red-900/30 transition-colors"
+                  style={{ color: C.textMuted }}
+                  title="대화 삭제"
+                >✕</button>
+              </div>
             ))}
           </div>
-          <InputBar input={input} setInput={setInput} onKey={onKey} onSend={() => send(input)} placeholder="새 대화를 시작하세요..." />
+          <InputBar input={input} setInput={setInput} onKey={onKey} onSend={() => send(input)} placeholder="새 대화를 시작하세요..." disabled={!isConnected} />
         </>
       )}
 
       {view === "chat" && (
         <>
-          <Header agent={agent} dwg={dwg} onBack={() => setView("sessions")} activeCount={activeObjectIds?.length || 0} />
+          <Header agent={agent} dwg={dwg} onBack={() => setView("sessions")} activeCount={activeObjectIds?.length || 0} onAgentChange={(id: string) => openAgent(id, dwg)} />
           <TabBar activeTab={activeTab} onTabChange={setActiveTab} violationCount={violations?.filter((v: any) => v.violation && !resolved.has(v.violation.id)).length || 0} />
           <div className="flex-1 overflow-y-auto">
             {activeTab === "chat" ? (
@@ -246,7 +296,7 @@ function ChatApp() {
                 </button>
               </div>
             )}
-            <InputBar input={input} setInput={setInput} onKey={onKey} onSend={() => send(input)} placeholder="메시지를 입력하세요..." />
+            <InputBar input={input} setInput={setInput} onKey={onKey} onSend={() => send(input)} placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."} disabled={!isConnected} />
           </div>
         </>
       )}
@@ -254,14 +304,54 @@ function ChatApp() {
   );
 }
 
-// 공통 UI 컴포넌트 (기존 제공 코드 유지)
-function Header({ agent, dwg, onBack, activeCount = 0 }: any) {
+const AGENTS = ["전기", "배관", "건축", "소방"] as const;
+const AGENT_ICONS: Record<string, string> = { 전기: "⚡", 배관: "🔧", 건축: "🏗️", 소방: "🔥" };
+
+function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange }: any) {
+  const [open, setOpen] = React.useState(false);
   return (
-    <header className="flex items-center gap-2 px-3 h-9 shrink-0" style={{ borderBottom: `1px solid ${C.border}`, background: C.panel }}>
-      {onBack && <button onClick={onBack} className="text-gray-400">←</button>}
-      <span className="text-[13px] font-semibold">{agent} Agent</span>
-      {activeCount > 0 && <span className="ml-1 px-1.5 py-0.5 rounded text-[10px] bg-blue-900 text-blue-200">{activeCount} 선택됨</span>}
-      {dwg && <span className="ml-auto text-[10px] font-mono text-gray-500">{dwg}</span>}
+    <header className="relative flex items-center gap-2 px-3 h-9 shrink-0" style={{ borderBottom: `1px solid ${C.border}`, background: C.panel }}>
+      {onBack && <button onClick={onBack} className="text-gray-400 hover:text-gray-200 transition-colors pr-1">←</button>}
+
+      {/* 에이전트 선택 드롭다운 트리거 */}
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className="flex items-center gap-1 px-2 py-0.5 rounded transition-colors text-[13px] font-semibold"
+        style={{ background: open ? C.hoverStrong : "transparent", color: C.textPrimary }}
+      >
+        <span>{AGENT_ICONS[agent] ?? "🤖"} {agent} Agent</span>
+        <span className="text-[10px]" style={{ color: C.textMuted }}>▾</span>
+      </button>
+
+      {activeCount > 0 && <span className="px-1.5 py-0.5 rounded text-[10px] bg-blue-900 text-blue-200">{activeCount} 선택됨</span>}
+      {dwg && <span className="ml-auto text-[10px] font-mono" style={{ color: C.textMuted }}>{dwg}</span>}
+
+      {/* 드롭다운 패널 */}
+      {open && (
+        <>
+          {/* 바깥 클릭 닫기 */}
+          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <div className="absolute top-full left-2 mt-1 z-20 rounded-md overflow-hidden shadow-lg py-1"
+            style={{ background: C.card, border: `1px solid ${C.border}`, minWidth: 160 }}>
+            <p className="px-3 py-1 text-[10px] font-medium" style={{ color: C.textMuted }}>에이전트 선택</p>
+            {AGENTS.map((id) => (
+              <button
+                key={id}
+                onClick={() => { setOpen(false); onAgentChange?.(id); }}
+                className="w-full flex items-center gap-2 px-3 py-2 text-[13px] text-left transition-colors"
+                style={{
+                  background: id === agent ? C.accentDim : "transparent",
+                  color: id === agent ? C.accent : C.textPrimary,
+                }}
+              >
+                <span>{AGENT_ICONS[id]}</span>
+                <span>{id} Agent</span>
+                {id === agent && <span className="ml-auto text-[10px]">✓</span>}
+              </button>
+            ))}
+          </div>
+        </>
+      )}
     </header>
   );
 }
@@ -303,12 +393,26 @@ function ViolationPane({ violations, resolved, onApprove, onReject, onZoom }: an
   );
 }
 
-function InputBar({ input, setInput, onKey, onSend, placeholder }: any) {
+function InputBar({ input, setInput, onKey, onSend, placeholder, disabled = false }: any) {
   return (
     <div className="p-3">
-      <div className="flex bg-[#252526] border border-gray-700 rounded p-1">
-        <textarea value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={onKey} placeholder={placeholder} className="flex-1 bg-transparent text-sm text-white outline-none" rows={1} />
-        <button onClick={onSend} className="text-blue-500 p-1">전송</button>
+      <div className="flex rounded p-1 transition-colors"
+        style={{ background: "#252526", border: `1px solid ${disabled ? "#3c3c3c" : "#555"}`, opacity: disabled ? 0.6 : 1 }}>
+        <textarea
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={onKey}
+          placeholder={placeholder}
+          disabled={disabled}
+          className="flex-1 bg-transparent text-sm text-white outline-none resize-none"
+          rows={1}
+        />
+        <button
+          onClick={onSend}
+          disabled={disabled}
+          className="p-1 transition-colors"
+          style={{ color: disabled ? "#555" : "#0078d4", cursor: disabled ? "not-allowed" : "pointer" }}
+        >전송</button>
       </div>
     </div>
   );

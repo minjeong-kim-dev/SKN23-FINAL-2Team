@@ -10,13 +10,15 @@ Modification History :
                             QueryAgent/ComplianceAgent를 vector_service/llm_service 기반으로 수정
     - 2026-04-15 (송주엽) : layout_data를 context.raw_layout_data로 fallback,
                             target_id="ALL" 처리, parser 출력에서 current_layout 올바르게 추출
+    - 2026-04-19 (김지우) : get_cad_entity_info 툴 호출 및 결과 처리 로직 구현
 """
 
 import json
 import logging
 from typing import Dict, Any
 
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
+# from sqlalchemy.orm import Session (제거)
 
 from backend.services.agents.piping.sub.query import QueryAgent
 from backend.services.agents.piping.sub.review.parser import ParserAgent
@@ -27,10 +29,10 @@ from backend.services.agents.piping.sub.action import ActionAgent
 
 
 class PipingWorkflowHandler:
-    def __init__(self, session, db: Session):
+    def __init__(self, session, db: AsyncSession):
         """
         session : 채팅 세션 컨텍스트 (org_id, current_drawing_id, raw_layout_data 등 포함)
-        db      : SQLAlchemy Session (vector_service 검색용)
+        db      : AsyncSession (vector_service 검색용)
         """
         self.session = session
         self.db = db
@@ -161,5 +163,14 @@ class PipingWorkflowHandler:
 
                 result = self.action_agent.generate_command(modifications)
                 final_actions.append({"agent": "action", "result": result})
+
+            # ── get_cad_entity_info ───────────────────────────────────────
+            elif func_name == "get_cad_entity_info":
+                from backend.services.agents.common.tools.common_tools import get_cad_entity_info_tool
+                handle = args.get("handle", "")
+                drawing_data_str = context.get("raw_layout_data", "{}")
+                # get_cad_entity_info_tool 은 LangChain @tool 이므로 .invoke 로 호출
+                result_str = get_cad_entity_info_tool.invoke({"handle": handle, "drawing_data": drawing_data_str})
+                final_actions.append({"agent": "cad_info", "result": result_str})
 
         return final_actions

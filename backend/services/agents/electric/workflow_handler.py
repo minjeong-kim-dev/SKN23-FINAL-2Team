@@ -19,53 +19,53 @@ from backend.services.agents.electric.sub.drawing import DrawingAgent
 class ElectricWorkflowHandler:
     def __init__(self, db_conn, llm_client, current_layout_state: dict):
         """
-        :param db_conn: DB 연결 객체 (SearchAgent용)
+        :param db_conn: DB 연결 객체 (AsyncSession — SearchAgent용)
         :param llm_client: OpenAI/vLLM 클라이언트 (Law/Modification Agent용)
         :param current_layout_state: 도면의 현재 설비 상태 (예: {"TR-01": {"x": 100, "y": 200, ...}})
         """
         # 1. 서브 에이전트 인스턴스 초기화 (필요한 의존성 주입)
         self.mapping_agent = MappingAgent()
         self.search_agent = SearchAgent(db_conn)
-        self.law_agent = LawAgent(llm_client)
+        self.law_agent = LawAgent()
         self.modification_agent = ModificationAgent(llm_client)
         self.drawing_agent = DrawingAgent()
         
         # 2. 핸들러가 현재 도면의 '상태'를 기억하도록 설정
         self.current_layout_state = current_layout_state
 
-    def handle_tool_calls(self, tool_calls):
+    async def handle_tool_calls(self, tool_calls):
         final_actions = []
-        
+
         for call in tool_calls:
             func_name = call.function.name
-            
+
             # OpenAI에서 넘어온 arguments는 JSON 문자열이므로 파싱
             try:
                 args = json.loads(call.function.arguments)
             except json.JSONDecodeError:
                 continue
-        
+
             if func_name == "call_mapping_agent":
                 layout_data = args.get('layout_data', '{}')
                 result = self.mapping_agent.execute(layout_data)
                 final_actions.append({"agent": "mapping", "result": result})
-                
+
             elif func_name == "call_search_agent":
                 query = args.get('query', '')
-                result = self.search_agent.execute(query)
+                result = await self.search_agent.execute(query)
                 final_actions.append({"agent": "search", "result": result})
 
             elif func_name == "call_law_agent":
                 target_id = args.get('target_id')
-                
+
                 if target_id:
-                    search_results = self.search_agent.execute(f"{target_id} 설치 이격거리 및 규정")
-                    spec_context = "\n".join([row[0] for row in search_results]) if search_results else "관련 규정 없음"
-                    
+                    search_results = await self.search_agent.execute(f"{target_id} 설치 이격거리 및 규정")
+                    spec_context = "\n".join([r.get("content", "") for r in search_results]) if search_results else "관련 규정 없음"
+
                     layout_data_dict = self.current_layout_state.get(target_id, {})
                     layout_data_str = json.dumps(layout_data_dict, ensure_ascii=False)
-                    
-                    result = self.law_agent.check_compliance(target_id, spec_context, layout_data_str)
+
+                    result = await self.law_agent.check_compliance(target_id, spec_context, layout_data_str)
                     final_actions.append({"agent": "law", "result": result})
 
             elif func_name == "call_modification_agent":
