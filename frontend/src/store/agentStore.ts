@@ -16,7 +16,11 @@ export interface Message {
 
 export interface Violation {
   id: string;
+  rule?: string;
+  severity?: "Critical" | "Major" | "Minor";
   description: string;
+  suggestion?: string;
+  auto_fix?: any;
 }
 
 export interface AnnotatedEntity {

@@ -53,7 +53,7 @@ export const agentApi = {
   startReview: async (payload: AgentReviewRequest): Promise<AgentReviewResponse> => {
     try {
       const orgId = payload.orgId || localStorage.getItem("skn23_org_id") || "";
-      console.log("[agentApi] org_id 전달값:", orgId, "| localStorage:", localStorage.getItem("skn23_org_id"));
+      const machineId = localStorage.getItem("skn23_machine_id") || "";
       const serverPayload = {
         session_id: payload.sessionId,
         cad_cache_id: payload.cadCacheId || payload.sessionId,
@@ -63,6 +63,7 @@ export const agentApi = {
         review_mode: payload.reviewMode,
         user_prompt: payload.userPrompt,
         org_id: orgId,
+        machine_id: machineId,
       };
       const response = await axios.post<AgentReviewResponse>(`${BASE_URL}/start`, serverPayload);
       return response.data;

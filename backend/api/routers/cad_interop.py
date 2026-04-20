@@ -18,8 +18,11 @@ Modification History :
 import json
 import logging
 from typing import Any
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text as sa_text
 
+from backend.core.database import get_db
 from backend.core.socket_manager import manager
 from backend.core.redis_client import get_redis_client
 from backend.services.payload_service import normalize_drawing_data
@@ -27,8 +30,34 @@ from backend.services.cad_service import cad_service
 
 router = APIRouter()
 
+
+async def _resolve_org_device(
+    db: AsyncSession, machine_id: str
+) -> tuple[str, str]:
+    """machine_id로 devices → licenses → organizations 조인하여 org_id, device_id 반환."""
+    result = await db.execute(
+        sa_text(
+            "SELECT CAST(d.id AS text) AS device_id, "
+            "       CAST(l.org_id AS text) AS org_id "
+            "FROM devices d "
+            "JOIN licenses l ON l.id = d.license_id "
+            "WHERE d.machine_id = :mid AND d.is_active = true "
+            "ORDER BY d.last_seen DESC NULLS LAST "
+            "LIMIT 1"
+        ),
+        {"mid": machine_id},
+    )
+    row = result.mappings().first()
+    if row:
+        return str(row["org_id"]), str(row["device_id"])
+    return "", ""
+
 @router.post("/analyze")
-async def analyze_cad(payload: dict, background_tasks: BackgroundTasks):
+async def analyze_cad(
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
     """
     C# 플러그인으로부터 도면 데이터를 수신하는 메인 엔드포인트.
     수신된 데이터는 Redis에 캐싱되고 S3에 저장되며, UI에 완료 알림을 보냅니다.
@@ -52,6 +81,15 @@ async def analyze_cad(payload: dict, background_tasks: BackgroundTasks):
         # 3. Redis 캐시는 즉시 저장 (agent/start가 drawing_data를 즉시 읽을 수 있도록)
         org_id    = raw_payload.get("org_id", "")
         device_id = raw_payload.get("device_id", "")
+        machine_id = raw_payload.get("machine_id", "")
+
+        # org_id/device_id가 비어있으면 machine_id로 DB에서 직접 조회
+        if (not org_id or not device_id) and machine_id:
+            logging.info(f"[CAD Interop] org_id/device_id 누락 — machine_id='{machine_id}'로 DB 조회")
+            org_id, device_id = await _resolve_org_device(db, machine_id)
+
+        logging.info(f"[CAD Interop] org_id='{org_id}', device_id='{device_id}' (machine_id='{machine_id}')")
+
         # S3 경로를 미리 계산해서 핫캐시와 함께 포인터도 저장
         s3_path = (
             f"{org_id}/{device_id}/cad/raw/{session_id}.json"
