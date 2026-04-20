@@ -78,20 +78,22 @@ async def create_session_for_frontend(
     db: AsyncSession,
     agent_type: str,
     dwg_filename: str = "",
+    device_id: str = "",
 ) -> dict:
-    """프론트엔드 채팅 UI에서 호출하는 간소화된 세션 생성 (device_id 불필요)."""
+    """프론트엔드 채팅 UI에서 호출하는 세션 생성. device_id가 있으면 기기별 격리."""
     domain_type = AGENT_TYPE_TO_DOMAIN.get(agent_type, agent_type)
     title = "새 대화"
+    safe_device_id = device_id.strip() or None
 
     result = await db.execute(
         text(
             """
-            INSERT INTO chat_sessions (domain_type, session_title, summary_text, recent_chat)
-            VALUES (:domain_type, :session_title, '', '')
-            RETURNING id, domain_type, session_title, created_at
+            INSERT INTO chat_sessions (device_id, domain_type, session_title, summary_text, recent_chat)
+            VALUES (:device_id, :domain_type, :session_title, '', '')
+            RETURNING id, device_id, domain_type, session_title, created_at
             """
         ),
-        {"domain_type": domain_type, "session_title": title},
+        {"device_id": safe_device_id, "domain_type": domain_type, "session_title": title},
     )
     await db.commit()
     row = result.mappings().one()
@@ -106,22 +108,43 @@ async def create_session_for_frontend(
     }
 
 
-async def list_sessions_by_domain(db: AsyncSession, domain_type: str) -> list[dict]:
-    """도메인별 세션 목록 조회 (메시지 수 포함)."""
-    result = await db.execute(
-        text(
-            """
-            SELECT cs.id, cs.domain_type, cs.session_title, cs.created_at,
-                   COUNT(cm.id) AS message_count
-            FROM chat_sessions cs
-            LEFT JOIN chat_messages cm ON cm.session_id = cs.id
-            WHERE cs.domain_type = :domain_type
-            GROUP BY cs.id, cs.domain_type, cs.session_title, cs.created_at
-            ORDER BY cs.created_at DESC
-            """
-        ),
-        {"domain_type": domain_type},
-    )
+async def list_sessions_by_domain(
+    db: AsyncSession,
+    domain_type: str,
+    device_id: str = "",
+) -> list[dict]:
+    """도메인별 세션 목록 조회 (메시지 수 포함). device_id가 있으면 해당 기기 세션만 반환."""
+    if device_id:
+        result = await db.execute(
+            text(
+                """
+                SELECT cs.id, cs.domain_type, cs.session_title, cs.created_at,
+                       COUNT(cm.id) AS message_count
+                FROM chat_sessions cs
+                LEFT JOIN chat_messages cm ON cm.session_id = cs.id
+                WHERE cs.domain_type = :domain_type
+                  AND cs.device_id = :device_id
+                GROUP BY cs.id, cs.domain_type, cs.session_title, cs.created_at
+                ORDER BY cs.created_at DESC
+                """
+            ),
+            {"domain_type": domain_type, "device_id": device_id},
+        )
+    else:
+        result = await db.execute(
+            text(
+                """
+                SELECT cs.id, cs.domain_type, cs.session_title, cs.created_at,
+                       COUNT(cm.id) AS message_count
+                FROM chat_sessions cs
+                LEFT JOIN chat_messages cm ON cm.session_id = cs.id
+                WHERE cs.domain_type = :domain_type
+                GROUP BY cs.id, cs.domain_type, cs.session_title, cs.created_at
+                ORDER BY cs.created_at DESC
+                """
+            ),
+            {"domain_type": domain_type},
+        )
     rows = result.mappings().all()
     out = []
     for row in rows:

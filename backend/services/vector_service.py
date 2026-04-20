@@ -8,24 +8,25 @@ Modification History :
     - 2026-04-14 (김지우) : Dense + Sparse RRF 하이브리드 검색 초기 구현
     - 2026-04-15 (김다빈) : BGE Reranker 추가 — RRF 이후 Cross-Encoder 재정렬 단계 도입
                            hybrid_search_*_with_rerank() 함수 추가 (기존 함수 호환 유지)
-    - 2026-04-17 (김지우) : _sparse_score_subquery함수에 대해 상수 관리로 변경 (가독성 위함))
+    - 2026-04-17 (김지우) : _sparse_score_subquery함수에 대해 상수 관리로 변경 (가독성 위함)
     - 2026-04-18 (김지우) : local_files_only=True 추가 (모델 로컬 저장소 사용)
+    - 2026-04-20 (김지우) : Reranker → Qwen3-Reranker-0.6B 교체 (CUDA 우선, CPU 폴백)
 """
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1" 
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 import asyncio
 import logging
 import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
-# from sqlalchemy.orm import Session (제거함)
-from FlagEmbedding import BGEM3FlagModel, FlagReranker
+from FlagEmbedding import BGEM3FlagModel
+from transformers import AutoTokenizer, AutoModelForCausalLM
 from backend.models.schema import TempDocumentChunk, DocumentChunk
 
 # ──────────────────────────────────────────────
-# 임베딩 / 리랭커 모델 초기화
+# 디바이스 선택
 # ──────────────────────────────────────────────
 def _get_optimal_device() -> str:
     if torch.cuda.is_available():
@@ -35,18 +36,79 @@ def _get_optimal_device() -> str:
     return "cpu"
 
 _device = _get_optimal_device()
+logging.info("[vector_service] 디바이스: %s", _device)
 
+# ──────────────────────────────────────────────
+# BGE-M3 임베딩 모델 (Dense 1024차원)
+# ──────────────────────────────────────────────
 embedding_model = BGEM3FlagModel(
     "BAAI/bge-m3",
     use_fp16=(_device != "cpu"),
-    device=_device
+    device=_device,
 )
 
-_reranker_model = FlagReranker(
-    "BAAI/bge-reranker-v2-m3",
-    use_fp16=(_device != "cpu"),
-    device=_device
+# ──────────────────────────────────────────────
+# Qwen3-Reranker (생성형 Yes/No 리랭커)
+# ──────────────────────────────────────────────
+_RERANKER_MODEL_ID   = "Qwen/Qwen3-Reranker-0.6B"
+_RERANKER_MAX_LEN    = 4096
+_RERANKER_SYSTEM     = (
+    "Judge whether the Document is relevant to the Query. "
+    "Reply 'yes' if relevant, 'no' if not."
 )
+
+class _Qwen3Reranker:
+    """FlagReranker와 동일한 compute_score() 인터페이스를 제공하는 Qwen3 래퍼."""
+
+    def __init__(self, model_id: str, device: str):
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        self.device    = device
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_id, padding_side="left", local_files_only=True
+        )
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_id, torch_dtype=dtype, local_files_only=True
+        ).to(device).eval()
+        # 정답 토큰 ID (단어 단위 마지막 토큰)
+        self._yes_id = self.tokenizer("yes", add_special_tokens=False)["input_ids"][-1]
+        self._no_id  = self.tokenizer("no",  add_special_tokens=False)["input_ids"][-1]
+
+    def _build_prompt(self, query: str, doc: str) -> str:
+        messages = [
+            {"role": "system", "content": _RERANKER_SYSTEM},
+            {"role": "user",   "content": f"<query>{query}</query>\n<document>{doc[:2000]}</document>"},
+        ]
+        return self.tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        ) + "yes"
+
+    def compute_score(self, pairs: list, normalize: bool = True) -> list[float]:
+        scores: list[float] = []
+        for query, doc in pairs:
+            prompt  = self._build_prompt(query, doc)
+            inputs  = self.tokenizer(
+                prompt, return_tensors="pt",
+                truncation=True, max_length=_RERANKER_MAX_LEN,
+            ).to(self.device)
+            with torch.no_grad():
+                logits = self.model(**inputs).logits[:, -1, :]
+                yes_s  = logits[0, self._yes_id].float().item()
+                no_s   = logits[0, self._no_id].float().item()
+                score  = torch.softmax(torch.tensor([yes_s, no_s]), dim=0)[0].item()
+            scores.append(score)
+        return scores
+
+
+def _load_reranker() -> _Qwen3Reranker | None:
+    try:
+        r = _Qwen3Reranker(_RERANKER_MODEL_ID, _device)
+        logging.info("[vector_service] Qwen3-Reranker 로드 완료 (device=%s)", _device)
+        return r
+    except Exception as e:
+        logging.warning("[vector_service] Qwen3-Reranker 로드 실패, rerank 비활성화: %s", e)
+        return None
+
+_reranker_model = _load_reranker()
 
 # ──────────────────────────────────────────────
 # Dense 임베딩 생성 (Sparse 기능 제거)
@@ -250,6 +312,8 @@ async def rerank_chunks(query: str, chunks: list, limit: int) -> list:
 async def _rerank(query: str, chunks: list, limit: int) -> list:
     if not chunks:
         return chunks
+    if _reranker_model is None:
+        return chunks[:limit]
 
     pairs = [[query, chunk.content] for chunk in chunks]
 

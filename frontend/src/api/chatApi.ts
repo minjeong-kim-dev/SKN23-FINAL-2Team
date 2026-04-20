@@ -79,7 +79,7 @@ function generateId(): string {
 
 // ── API 함수 ─────────────────────────────────────────────────────────
 
-/** 에이전트별 세션 목록 조회 */
+/** 에이전트별 세션 목록 조회 (device_id 기반 격리) */
 export async function fetchSessionList(
   agentType: string,
 ): Promise<SessionSummary[]> {
@@ -101,10 +101,12 @@ export async function fetchSessionList(
       }));
   }
 
-  const domain = AGENT_TO_DOMAIN[agentType] ?? agentType;
-  const res = await fetch(
-    `${API_BASE}/sessions?agent_type=${encodeURIComponent(domain)}`,
-  );
+  const domain   = AGENT_TO_DOMAIN[agentType] ?? agentType;
+  const deviceId = localStorage.getItem("skn23_device_id") ?? "";
+  const params   = new URLSearchParams({ agent_type: domain });
+  if (deviceId) params.set("device_id", deviceId);
+
+  const res = await fetch(`${API_BASE}/sessions?${params}`);
   if (!res.ok) throw new Error(`세션 목록 조회 실패: ${res.status}`);
   return res.json();
 }
@@ -157,11 +159,12 @@ export async function createSession(
     };
   }
 
-  const domain = AGENT_TO_DOMAIN[agentType] ?? agentType;
+  const domain   = AGENT_TO_DOMAIN[agentType] ?? agentType;
+  const deviceId = localStorage.getItem("skn23_device_id") ?? "";
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ agent_type: domain, dwg_filename: dwgFilename }),
+    body: JSON.stringify({ agent_type: domain, dwg_filename: dwgFilename, device_id: deviceId }),
   });
   if (!res.ok) throw new Error(`세션 생성 실패: ${res.status}`);
   return res.json();
