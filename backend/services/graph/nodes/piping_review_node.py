@@ -11,6 +11,7 @@ Modification History :
     - 2026-04-15 (송주엽) : LangGraph 아키텍처 전환 — PipingAgent 클래스 → 노드 함수
                             AgentState 기반 입출력, build_memory_prompt_from_state 연동,
                             QueryAgent 결과 → LawReference 변환 추가
+    - 2026-04-19 (김지우) : cad_info 툴 실행 결과 데이터 포맷팅 보강
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import re
 import uuid
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
 from backend.core.database import SessionLocal
 from backend.services import llm_service
 from backend.services.agents.common.multi_object_mapper import (
@@ -64,32 +66,30 @@ async def piping_review_node(state: AgentState) -> AgentState:
     [자동 처리]
       - 메모리(summary_text, recent_chat) 저장은 후속 memory_summary_node 담당
     """
-    db = SessionLocal()
-    try:
-        return await _run_piping(state, db)
-    except Exception as exc:
-        logging.error("[PipingNode] 처리 중 오류: %s", exc, exc_info=True)
-        error_msg = f"배관 에이전트 처리 중 오류가 발생했습니다: {exc}"
-        error_result: ReviewResult = {
-            "is_violation":   False,
-            "violations":     [],
-            "suggestions":    [],
-            "referenced_laws":[],
-            "final_message":  error_msg,
-        }
-        return {
-            **state,
-            "review_result":      error_result,
-            "current_step":       "error",
-            "assistant_response": error_msg,
-        }
-    finally:
-        db.close()
+    async with SessionLocal() as db:
+        try:
+            return await _run_piping(state, db)
+        except Exception as exc:
+            logging.error("[PipingNode] 처리 중 오류: %s", exc, exc_info=True)
+            error_msg = f"배관 에이전트 처리 중 오류가 발생했습니다: {exc}"
+            error_result: ReviewResult = {
+                "is_violation":   False,
+                "violations":     [],
+                "suggestions":    [],
+                "referenced_laws":[],
+                "final_message":  error_msg,
+            }
+            return {
+                **state,
+                "review_result":      error_result,
+                "current_step":       "error",
+                "assistant_response": error_msg,
+            }
 
 
 # ── 내부 로직 ────────────────────────────────────────────────────────────────
 
-async def _run_piping(state: AgentState, db) -> AgentState:
+async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
     # 1. AgentState에서 필요 데이터 추출
     message         = str(state.get("user_request") or "")
     drawing_data    = state.get("drawing_data") or {}
@@ -170,8 +170,8 @@ async def _run_piping(state: AgentState, db) -> AgentState:
     )
 
     if not isinstance(tool_calls, list) or not tool_calls:
-        logging.warning("[PipingNode] LLM tool 미선택, query fallback 적용")
-        tool_calls = [_make_fallback_call(message)]
+        logging.warning("[PipingNode] LLM tool 미선택, fallback 적용 (drawing=%s)", has_drawing)
+        tool_calls = [_make_fallback_call(message, has_drawing)]
 
     logging.info(
         "[PipingNode] 선택된 tool: %s",
@@ -300,6 +300,11 @@ def _format_state(state: AgentState, workflow_results: list) -> AgentState:
                 if not isinstance(result, str) else result
             )
             current_step = "action_ready"
+            
+        # ── cad_info 결과 ─────────────────────────────────────────────────
+        elif agent == "cad_info":
+            final_message = f"CAD 객체 정보 조회 결과:\n{result}"
+            current_step = "agent_completed"
 
     if not final_message:
         final_message = "처리가 완료되었습니다."
@@ -423,12 +428,23 @@ async def _llm_map_unmapped(unmapped: list[str]) -> dict[str, str]:
     return {}
 
 
-def _make_fallback_call(message: str) -> dict:
-    """LLM이 tool을 선택하지 않을 경우 query 로 fallback."""
+def _make_fallback_call(message: str, has_drawing: bool = False) -> dict:
+    """LLM이 tool을 선택하지 않을 경우 fallback.
+    도면이 로드된 상태면 call_review_agent(ALL), 없으면 call_query_agent.
+    """
+    if has_drawing:
+        return {
+            "function": {
+                "name": "call_review_agent",
+                "arguments": json.dumps({"target_id": "ALL"}, ensure_ascii=False),
+            }
+        }
     return {
         "function": {
             "name": "call_query_agent",
-            "arguments": json.dumps({"query": message}, ensure_ascii=False),
+            "arguments": json.dumps(
+                {"query": message or "배관 규정 검토"}, ensure_ascii=False
+            ),
         }
     }
 

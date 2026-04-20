@@ -14,6 +14,7 @@ Modification History :
     - 2026-04-09 (송주엽) : 초기 도구 스키마 정의
     - 2026-04-15 (송주엽) : call_review_agent에서 spec_context·layout_data를 optional로 변경
     - 2026-04-17 (송주엽) : common/tools/ 패키지로 경로 이동
+    - 2026-04-19 (송주엽) : CAD 엔티티 상세 조회를 위한 get_cad_entity_info 툴 스키마 추가
 """
 
 PIPING_SUB_AGENT_TOOLS = [
@@ -77,6 +78,23 @@ PIPING_SUB_AGENT_TOOLS = [
                     }
                 },
                 "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_cad_entity_info",
+            "description": "CAD 도면에서 특정 handle의 엔티티 정보를 조회합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "handle": {
+                        "type": "string",
+                        "description": "조회할 CAD 객체의 handle 값 (예: '28C')",
+                    }
+                },
+                "required": ["handle"],
             },
         },
     },

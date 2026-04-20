@@ -196,17 +196,17 @@ export async function addMessage(
   return res.json();
 }
 
-/** 세션 삭제 */
+/** 세션 삭제 (localStorage + 백엔드 DB 동시 삭제) */
 export async function deleteSession(sessionId: string): Promise<void> {
   if (USE_LOCAL_STORAGE) {
     const all = loadLocalSessions();
-    const filtered = all.filter((s) => s.id !== sessionId);
-    saveLocalSessions(filtered);
-    return;
+    saveLocalSessions(all.filter((s) => s.id !== sessionId));
   }
 
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error(`세션 삭제 실패: ${res.status}`);
+  // 백엔드 DB에서도 삭제 시도 (세션이 없으면 404 무시)
+  try {
+    await fetch(`${API_BASE}/sessions/${sessionId}`, { method: "DELETE" });
+  } catch {
+    // 네트워크 오류는 무시 (로컬 삭제는 이미 완료)
+  }
 }

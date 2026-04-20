@@ -46,9 +46,10 @@ async def analyze_cad(payload: dict, background_tasks: BackgroundTasks):
         drawing_data = normalize_drawing_data({"cad_data": cad_data})
         entity_count = drawing_data.get("entity_count", 0)
 
-        # 3. 하이브리드 저장 (Redis 캐시 + S3 영구저장) 백그라운드 처리
-        # Redis는 실시간 분석용, S3는 향후 학습(FT-01) 데이터셋 구축용입니다.
-        background_tasks.add_task(cad_service.process_and_cache, session_id, drawing_data)
+        # 3. Redis 캐시는 즉시 저장 (agent/start가 drawing_data를 즉시 읽을 수 있도록)
+        await cad_service.cache_drawing(session_id, drawing_data)
+        # S3 영구 저장은 백그라운드 (느려도 무방)
+        background_tasks.add_task(cad_service.save_to_s3, session_id, drawing_data)
 
         # 4. React UI에 도면 수신 완료 알림 전송 (WebSocket)
         # UI는 이 신호를 받고 '분석 시작' 버튼을 활성화하거나 사용자에게 알립니다.

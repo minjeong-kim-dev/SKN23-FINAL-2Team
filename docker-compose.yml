@@ -90,6 +90,8 @@ services:
         condition: service_healthy
       langfuse-server:
         condition: service_started
+      redis_cache:
+        condition: service_healthy
     ports:
       - "8000:8000"
     environment:
@@ -98,6 +100,7 @@ services:
       DB_NAME: ${DB_NAME}
       DB_USER: ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
+      REDIS_URL: "redis://redis_cache:6379/0"
       LANGFUSE_HOST: http://langfuse-server:3000
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
@@ -105,6 +108,20 @@ services:
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_S3_BUCKET_NAME: ${AWS_S3_BUCKET_NAME:-}
       AWS_REGION: ${AWS_REGION:-ap-northeast-2}
+
+  # 6. Redis 캐시 서버 — 도면 페이로드 임시 저장용
+  redis_cache:
+    image: redis:alpine
+    container_name: redis_container
+    restart: always
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 
 volumes:
   pgdata:

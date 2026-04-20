@@ -17,15 +17,18 @@ Modification History :
     - 2026-04-17 (김민정) : KPI 지표 측정(eval_tracker) 연동
     - 2026-04-18 (김지우) : 프론트 REST 규격에 맞춘 /agent/start 라우터 추가 및 하이브리드 RAG 연동
     - 2026-04-19 (김지우) : 체크리스트 생성 API 추가
-
+    - 2026-04-19 (김지우) : AsyncSession 대응을 위해 state_service 함수들(await load_agent_state 등) 비동기 마이그레이션 적용
+    - 2026-04-19 (김지우) : WebSocket 엔티티 매핑 시 TAG_NAME 속성 인지 로직 보강
 """
 
 import time
 import logging
 from typing import List, Optional
+from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-from sqlalchemy.orm import Session
+# from sqlalchemy.orm import Session (제거)
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.schemas.agent import (
     AgentExecuteRequest,
@@ -37,7 +40,9 @@ from backend.api.schemas.agent import (
     PendingFixResponse,
 )
 from backend.core.database import get_db, SessionLocal
+from backend.core.socket_manager import manager
 from backend.services.agent_service import AgentService
+from backend.services.cad_service import cad_service
 from backend.services.payload_service import normalize_agent_payload, normalize_retrieved_laws
 from backend.services.vector_service import hybrid_search_permanent_chunks_with_rerank
 from backend.services.state_service import (
@@ -45,7 +50,9 @@ from backend.services.state_service import (
     append_chat_message,
     append_turn_summary,
     apply_user_request,
+    build_initial_state,
     confirm_pending_fixes,
+    create_chat_session,
     load_agent_state,
     merge_agent_payload_with_state,
     push_recent_chat_history,
@@ -76,7 +83,7 @@ class ChecklistRequest(BaseModel):
 
 # 체크리스트 생성 엔드포인트 추가
 @router.post("/agent/checklist/generate")
-async def generate_checklist(body: ChecklistRequest, db: Session = Depends(get_db)):
+async def generate_checklist(body: ChecklistRequest, db: AsyncSession = Depends(get_db)):
     try:
         retrieved_texts = []
         if body.spec_document_ids:
@@ -127,12 +134,20 @@ async def generate_checklist(body: ChecklistRequest, db: Session = Depends(get_d
 async def start_agent_review(
     body: AgentReviewRequest,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    db: AsyncSession = Depends(get_db)
 ):
     try:
-        state = load_agent_state(db, body.session_id)
+        try:
+            state = await load_agent_state(db, body.session_id)
+        except ValueError:
+            state = build_initial_state(
+                session_id=body.session_id,
+                domain_type=body.domain,
+                session_title=f"{body.domain} 검토",
+                user_request="",
+            )
         state["active_object_ids"] = body.active_object_ids
-        
+
         query = body.user_prompt if body.user_prompt else f"{body.domain} 규정 및 시방서 검토"
         retrieved_specs = []
 
@@ -158,8 +173,12 @@ async def start_agent_review(
             "review_mode": body.review_mode,
         }
 
-        save_agent_state(db, body.session_id, state)
-        
+        # 세션이 DB에 있을 때만 상태 저장
+        try:
+            await save_agent_state(db, body.session_id, state)
+        except Exception:
+            pass
+
         job_id = f"job_{body.session_id}_{int(time.time())}"
         
         background_tasks.add_task(
@@ -175,107 +194,134 @@ async def start_agent_review(
             job_id=job_id,
             message="에이전트 검토가 백그라운드에서 시작되었습니다."
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
+        logging.exception("[/agent/start] 예기치 않은 오류")
         raise HTTPException(status_code=500, detail=str(exc))
 
 async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str):
-    db = SessionLocal()
-    try:
-        state = load_agent_state(db, session_id)
-        normalized_payload = normalize_agent_payload(payload)
-        normalized_payload = merge_agent_payload_with_state(state, normalized_payload)
+    async with SessionLocal() as db:
+        try:
+            # 세션이 DB에 없으면(C# GUID 등) 자동 생성 후 DB에 영구 저장
+            try:
+                state = await load_agent_state(db, session_id)
+            except ValueError:
+                logging.info("[run_agent] session_id not in DB (%s) — 자동 생성", session_id)
+                await create_chat_session(
+                    db, session_id, domain, session_title=f"{domain} 검토"
+                )
+                state = build_initial_state(
+                    session_id=session_id,
+                    domain_type=domain,
+                    session_title=f"{domain} 검토",
+                    user_request="",
+                )
+            _persist = True
 
-        user_request = str(normalized_payload.get("message") or "")
-        active_object_ids = list(normalized_payload.get("active_object_ids") or [])
+            normalized_payload = normalize_agent_payload(payload)
+            normalized_payload = merge_agent_payload_with_state(state, normalized_payload)
 
-        state = apply_user_request(state, user_request, active_object_ids)
-        
-        runtime_drawing_data = normalized_payload.get("drawing_data") or {}
-        runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
-        state["drawing_data"] = runtime_drawing_data
-        state["retrieved_laws"] = runtime_retrieved_laws
-        state["retrieved_specs"] = payload.get("retrieved_specs", [])
+            user_request = str(normalized_payload.get("message") or "")
+            active_object_ids = list(normalized_payload.get("active_object_ids") or [])
 
-        if user_request:
-            message_id = append_chat_message(
+            state = apply_user_request(state, user_request, active_object_ids)
+            
+            runtime_drawing_data = normalized_payload.get("drawing_data") or {}
+            # /agent/start는 drawing_data를 payload에 포함하지 않으므로 Redis 캐시에서 복원
+            if not runtime_drawing_data:
+                runtime_drawing_data = await cad_service.get_drawing_data(session_id)
+            runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
+            state["drawing_data"] = runtime_drawing_data
+            state["retrieved_laws"] = runtime_retrieved_laws
+            state["retrieved_specs"] = payload.get("retrieved_specs", [])
+
+            if user_request and _persist:
+                message_id = await append_chat_message(
+                    db=db,
+                    session_id=session_id,
+                    role="user",
+                    content=user_request,
+                    active_object_ids=active_object_ids,
+                )
+                state = push_recent_chat_history(
+                    state=state,
+                    message_id=message_id,
+                    role="user",
+                    content=user_request,
+                    active_object_ids=active_object_ids,
+                )
+
+            start_time = time.time()
+            result = await agent_service.run(
+                domain,
+                state,
+                normalized_payload,
                 db=db,
+            )
+
+            await eval_tracker.track_cad_review_metrics(
                 session_id=session_id,
-                role="user",
-                content=user_request,
-                active_object_ids=active_object_ids,
+                domain=domain,
+                agent_result=result,
+                start_time=start_time,
+                drawing_data=runtime_drawing_data
             )
-            state = push_recent_chat_history(
+            
+            state = apply_agent_execution_result(state, result)
+
+            assistant_message = str(
+                normalized_payload.get("assistant_message")
+                or state.get("review_result", {}).get("final_message")
+                or f"{domain} 검토가 완료되었습니다."
+            )
+
+            if _persist:
+                assistant_message_id = await append_chat_message(
+                    db=db,
+                    session_id=session_id,
+                    role="assistant",
+                    content=assistant_message,
+                    active_object_ids=state.get("active_object_ids", []),
+                )
+                state = push_recent_chat_history(
+                    state=state,
+                    message_id=assistant_message_id,
+                    role="assistant",
+                    content=assistant_message,
+                    active_object_ids=state.get("active_object_ids", []),
+                )
+
+            if "review_result" in state:
+                state["review_result"]["final_message"] = assistant_message
+
+            state = append_turn_summary(
                 state=state,
-                message_id=message_id,
-                role="user",
-                content=user_request,
-                active_object_ids=active_object_ids,
+                user_intent=user_request,
+                reviewed_object_ids=state.get("active_object_ids", []),
+                retrieved_law_refs=[law.get("legal_reference", "") for law in state.get("retrieved_laws", [])],
+                violations_found=[item.get("reason", "") for item in state.get("review_result", {}).get("violations", [])],
+                suggested_actions=state.get("review_result", {}).get("suggestions", []),
             )
+            if _persist:
+                await save_agent_state(db, session_id, state)
 
-        start_time = time.time()
-        result = await agent_service.run(
-            domain,
-            state,
-            normalized_payload,
-            db=db,
-        )
+            # WebSocket으로 결과 전송 (C# RevCloud + React UI)
+            await _send_review_websocket(session_id, state, assistant_message)
 
-        await eval_tracker.track_cad_review_metrics(
-            session_id=session_id,
-            domain=domain,
-            agent_result=result,
-            start_time=start_time,
-            drawing_data=runtime_drawing_data
-        )
-        
-        state = apply_agent_execution_result(state, result)
-
-        assistant_message = str(
-            normalized_payload.get("assistant_message")
-            or state.get("review_result", {}).get("final_message")
-            or f"{domain} 검토가 완료되었습니다."
-        )
-
-        assistant_message_id = append_chat_message(
-            db=db,
-            session_id=session_id,
-            role="assistant",
-            content=assistant_message,
-            active_object_ids=state.get("active_object_ids", []),
-        )
-        state = push_recent_chat_history(
-            state=state,
-            message_id=assistant_message_id,
-            role="assistant",
-            content=assistant_message,
-            active_object_ids=state.get("active_object_ids", []),
-        )
-
-        if "review_result" in state:
-            state["review_result"]["final_message"] = assistant_message
-
-        state = append_turn_summary(
-            state=state,
-            user_intent=user_request,
-            reviewed_object_ids=state.get("active_object_ids", []),
-            retrieved_law_refs=[law.get("legal_reference", "") for law in state.get("retrieved_laws", [])],
-            violations_found=[item.get("reason", "") for item in state.get("review_result", {}).get("violations", [])],
-            suggested_actions=state.get("review_result", {}).get("suggestions", []),
-        )
-        save_agent_state(db, session_id, state)
-
-    except Exception as e:
-        logging.error(f"Agent Graph Execution Failed [{job_id}]: {str(e)}")
-    finally:
-        db.close()
+        except Exception as e:
+            logging.error(f"Agent Graph Execution Failed [{job_id}]: {str(e)}")
+            await manager.send_to_group(
+                {"action": "ERROR", "session_id": session_id, "message": str(e)}, "ui"
+            )
 
 @router.post("/agent/context/laws", response_model=AgentLawContextResponse)
 async def update_agent_law_context(
     body: AgentLawContextRequest,
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     try:
-        load_agent_state(db, body.session_id)
+        await load_agent_state(db, body.session_id)
         normalized_laws = normalize_retrieved_laws({"retrieved_laws": body.retrieved_laws})
 
         return AgentLawContextResponse(
@@ -291,10 +337,10 @@ async def update_agent_law_context(
 @router.post("/agent/fixes/confirm", response_model=AgentFixesConfirmResponse)
 async def confirm_fixes(
     body: AgentFixesConfirmRequest,
-    db: Session = Depends(get_db),
+    db: AsyncSession = Depends(get_db),
 ):
     try:
-        confirmed = confirm_pending_fixes(db, body.session_id, body.selected_fix_ids)
+        confirmed = await confirm_pending_fixes(db, body.session_id, body.selected_fix_ids)
 
         return AgentFixesConfirmResponse(
             status="success",
@@ -315,9 +361,9 @@ async def confirm_fixes(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @router.post("/agent/execute", response_model=AgentExecuteResponse)
-async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)):
+async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(get_db)):
     try:
-        state = load_agent_state(db, body.session_id)
+        state = await load_agent_state(db, body.session_id)
         normalized_payload = normalize_agent_payload(body.payload)
         normalized_payload = merge_agent_payload_with_state(state, normalized_payload)
 
@@ -335,7 +381,7 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
         state["drawing_data"] = runtime_drawing_data
         state["retrieved_laws"] = runtime_retrieved_laws
 
-        message_id = append_chat_message(
+        message_id = await append_chat_message(
             db=db,
             session_id=body.session_id,
             role="user",
@@ -373,7 +419,7 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
             or f"{body.domain} agent graph execution completed."
         )
 
-        assistant_message_id = append_chat_message(
+        assistant_message_id = await append_chat_message(
             db=db,
             session_id=body.session_id,
             role="assistant",
@@ -399,7 +445,7 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
             ],
             suggested_actions=state["review_result"]["suggestions"],
         )
-        save_agent_state(db, body.session_id, state)
+        await save_agent_state(db, body.session_id, state)
 
         return AgentExecuteResponse(
             status="success",
@@ -417,3 +463,93 @@ async def execute_agent(body: AgentExecuteRequest, db: Session = Depends(get_db)
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ── WebSocket 결과 전송 헬퍼 ──────────────────────────────────────────────────
+
+async def _send_review_websocket(session_id: str, state: dict, reply: str) -> None:
+    """
+    에이전트 실행 결과를 WebSocket으로 C#(cad)과 React(ui) 양쪽에 전송합니다.
+
+    - C# : REVIEW_RESULT → SocketMessageHandler → RevCloudDrawer + DrawingPatcher
+    - React : REVIEW_RESULT_UI → useSocket → agentStore.setReviewResults()
+    """
+    drawing_data = state.get("drawing_data") or {}
+    entities: list = drawing_data.get("entities") or drawing_data.get("elements") or []
+    violations: list = (state.get("review_result") or {}).get("violations") or []
+    pending_fixes: list = state.get("pending_fixes") or []
+
+    # 엔티티 조회 테이블 (handle / id / block_name / TAG_NAME 순으로 매핑)
+    entity_by: dict = {}
+    for ent in entities:
+        tags = (ent.get("attributes") or {}).get("TAG_NAME")
+        for key in (ent.get("handle"), ent.get("id"), ent.get("block_name"), tags):
+            if key and key not in entity_by:
+                entity_by[key] = ent
+
+    fix_by_equip: dict = {f.get("equipment_id", ""): f for f in pending_fixes}
+
+    annotated_entities = []
+    for v in violations:
+        obj_id = v.get("object_id", "")
+        ent = entity_by.get(obj_id) or {}
+        fix = fix_by_equip.get(obj_id) or {}
+        proposed = fix.get("proposed_fix") or {}
+
+        annotated_entities.append({
+            "handle": ent.get("handle") or fix.get("handle") or obj_id,
+            "type":   ent.get("type", ""),
+            "layer":  ent.get("layer", ""),
+            "bbox":   ent.get("bbox"),
+            "violation": {
+                "id":          fix.get("fix_id") or obj_id,
+                "severity":    _severity(v.get("violation_type", "")),
+                "rule":        v.get("legal_reference", ""),
+                "description": v.get("reason", ""),
+                "suggestion":  v.get("suggestion", ""),
+                "auto_fix":    _to_autofix(fix.get("action", ""), proposed),
+            },
+        })
+
+    payload = {
+        "session_id":         session_id,
+        "reply":              reply,
+        "annotated_entities": annotated_entities,
+    }
+
+    await manager.send_to_group({"action": "REVIEW_RESULT",    "payload": payload}, "cad")
+    await manager.send_to_group({"action": "REVIEW_RESULT_UI", "payload": payload}, "ui")
+
+
+def _severity(violation_type: str) -> str:
+    if violation_type in {"pressure_overload", "fire_penetration_error", "seismic_support_error"}:
+        return "Critical"
+    if violation_type in {"pipe_size_mismatch", "material_mismatch", "slope_error",
+                          "expansion_joint_missing", "fire_compartment_area",
+                          "exit_distance_error", "voltage_drop_exceeded"}:
+        return "Major"
+    return "Minor"
+
+
+def _to_autofix(action: str, proposed: dict) -> dict | None:
+    """
+    Python PendingFix.proposed_fix → C# AutoFix 스키마 변환.
+    처리 불가 액션(ADD_HANGER, ADJUST_SLOPE 등)은 None 반환 → RevCloud만 표시.
+    """
+    a = action.upper()
+
+    if a in ("MOVE", "MOVE_ENTITY"):
+        return {"type": "MOVE", "delta_x": proposed.get("delta_x", 0.0), "delta_y": proposed.get("delta_y", 0.0)}
+    if a == "CHANGE_SIZE":
+        return {"type": "ATTRIBUTE", "attribute_tag": "SIZE", "new_value": str(proposed.get("required_size", ""))}
+    if a == "REPLACE_MATERIAL":
+        return {"type": "ATTRIBUTE", "attribute_tag": "MATERIAL", "new_value": str(proposed.get("required_material", ""))}
+    if a == "DELETE":
+        return {"type": "DELETE"}
+    if a == "LAYER":
+        return {"type": "LAYER", "new_layer": str(proposed.get("new_layer", ""))}
+    if a in ("SCALE", "RESIZE"):
+        sf = proposed.get("scale_factor", 1.0)
+        return {"type": "SCALE", "scale_x": proposed.get("scale_x", sf), "scale_y": proposed.get("scale_y", sf)}
+
+    return None  # ADD_HANGER / ADJUST_SLOPE 등 → 수동 검토

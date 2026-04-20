@@ -23,13 +23,28 @@ from backend.api.routers import (
     license_api
 )
 from backend.workers.scheduler import setup_scheduler
+from backend.core.database import engine
+from sqlalchemy import text
 
-import warnings # 경고 로그 없앰
+import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
+
+
+async def _run_migrations():
+    """앱 시작 시 필요한 DB 스키마 패치를 적용합니다."""
+    try:
+        async with engine.begin() as conn:
+            # chat_sessions.device_id NOT NULL 제약 해제
+            await conn.execute(text(
+                "ALTER TABLE chat_sessions ALTER COLUMN device_id DROP NOT NULL"
+            ))
+    except Exception:
+        pass  # 이미 nullable이거나 컬럼이 없는 경우 무시
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await _run_migrations()
     sc = setup_scheduler()
     sc.start()
     yield

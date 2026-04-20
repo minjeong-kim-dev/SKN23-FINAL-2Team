@@ -133,7 +133,8 @@ namespace CadSllmAgent.Review
             cloud.XData = MakeXData(viol.Id);   // ← DB 등록 후
 
             // RES-04: MText 주석 — 동일하게 DB 등록 후 XData 설정
-            var mtext = BuildAnnotation(db, x1, y2 + margin, viol, colorIdx);
+            double cloudWidth = x2 - x1;
+            var mtext = BuildAnnotation(db, x1, y2 + margin, viol, colorIdx, cloudWidth);
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
             mtext.XData = MakeXData(viol.Id);   // ← DB 등록 후
@@ -173,15 +174,19 @@ namespace CadSllmAgent.Review
         }
 
         private static MText BuildAnnotation(Database db, double x, double y,
-            ViolationInfo viol, short colorIdx)
+            ViolationInfo viol, short colorIdx, double cloudWidth)
         {
-            double textHeight = Math.Max(db.Textsize * 2.0, 2.5);
-            string contents   = $"[{viol.Rule}] {viol.Description}\\P→ {viol.Suggestion}";
+            // 텍스트 높이: bbox 너비의 6% (최소 50, 최대 300)
+            double textHeight = Math.Clamp(cloudWidth * 0.06, 50.0, 300.0);
+            // 텍스트 박스 너비: 구름 너비에 맞춤 (최소 500)
+            double textWidth  = Math.Max(cloudWidth, 500.0);
+            string contents   = $"[{viol.Rule}]\\P{viol.Description}\\P→ {viol.Suggestion}";
 
             return new MText
             {
                 Location   = new Point3d(x, y, 0),
                 TextHeight = textHeight,
+                Width      = textWidth,   // 이 너비 안에서 자동 줄바꿈
                 Contents   = contents,
                 Layer      = ReviewLayer,
                 Color      = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx),

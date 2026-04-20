@@ -13,13 +13,14 @@ Modification History :
     - 2026-04-13 (양창일) : retrieved_laws 반영 함수 추가
     - 2026-04-15 (양창일) : JSONB context_state 제거 후 TEXT 메모리 저장 방식으로 리팩토링
     - 2026-04-15 (송주엽) : chat_messages JSONB → TEXT, pending_fixes DB 저장/로드 추가
+    - 2026-04-19 (김지우) : AsyncSession 대응을 위한 load_agent_state 등 DB I/O 함수 비동기화 적용
 """
 
 import json
 from typing import Any, cast
 
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 
 from backend.services.graph.nodes.memory_summary_node import build_combined_memory
 from backend.services.graph.state import AgentState, ChatMessageRef, TurnSummary
@@ -63,7 +64,34 @@ def build_initial_state(
     }
 
 
-def load_agent_state(db: Session, session_id: str) -> AgentState:
+async def create_chat_session(
+    db: AsyncSession,
+    session_id: str,
+    domain_type: str,
+    session_title: str = "",
+) -> None:
+    """
+    chat_sessions 테이블에 새 세션을 생성합니다.
+    device_id는 nullable이므로 C# GUID 세션도 등록 가능합니다.
+    """
+    await db.execute(
+        text(
+            """
+            INSERT INTO chat_sessions (id, domain_type, session_title, summary_text, recent_chat)
+            VALUES (:id, :domain_type, :session_title, '', '')
+            ON CONFLICT (id) DO NOTHING
+            """
+        ),
+        {
+            "id":            session_id,
+            "domain_type":   domain_type,
+            "session_title": session_title or f"{domain_type} 검토",
+        },
+    )
+    await db.commit()
+
+
+async def load_agent_state(db: AsyncSession, session_id: str) -> AgentState:
     session_query = text(
         """
         SELECT id, domain_type, session_title, summary_text, recent_chat
@@ -71,7 +99,8 @@ def load_agent_state(db: Session, session_id: str) -> AgentState:
         WHERE id = :session_id
         """
     )
-    row = db.execute(session_query, {"session_id": session_id}).mappings().first()
+    result = await db.execute(session_query, {"session_id": session_id})
+    row = result.mappings().first()
     if row is None:
         raise ValueError("Session not found")
 
@@ -85,22 +114,22 @@ def load_agent_state(db: Session, session_id: str) -> AgentState:
     )
 
     # PENDING 상태 pending_fixes 복원
-    state["pending_fixes"] = load_pending_fixes(db, session_id)
+    state["pending_fixes"] = await load_pending_fixes(db, session_id)
     return state
 
 
-def save_agent_state(db: Session, session_id: str, state: AgentState) -> None:
-    update_summary_text(db, session_id, state.get("summary_text") or "")
-    update_recent_chat(db, session_id, state.get("recent_chat") or "")
+async def save_agent_state(db: AsyncSession, session_id: str, state: AgentState) -> None:
+    await update_summary_text(db, session_id, state.get("summary_text") or "")
+    await update_recent_chat(db, session_id, state.get("recent_chat") or "")
     # pending_fixes 동기화 (기존 PENDING 삭제 후 재삽입)
     pending = state.get("pending_fixes") or []
     if pending is not None:
-        sync_pending_fixes(db, session_id, pending)
+        await sync_pending_fixes(db, session_id, pending)
 
 
 # ── pending_fixes DB 저장/로드 ────────────────────────────────────────────────
 
-def load_pending_fixes(db: Session, session_id: str) -> list:
+async def load_pending_fixes(db: AsyncSession, session_id: str) -> list:
     """
     review_results 테이블에서 PENDING 또는 CONFIRMED 상태 수정 항목을 불러옵니다.
     - PENDING   : 검토 후 사용자 확인 대기 중
@@ -123,7 +152,8 @@ def load_pending_fixes(db: Session, session_id: str) -> list:
         ORDER BY created_at ASC
         """
     )
-    rows = db.execute(query, {"session_id": session_id}).mappings().all()
+    result_db = await db.execute(query, {"session_id": session_id})
+    rows = result_db.mappings().all()
     result = []
     for r in rows:
         proposed = {}
@@ -145,7 +175,7 @@ def load_pending_fixes(db: Session, session_id: str) -> list:
     return result
 
 
-def sync_pending_fixes(db: Session, session_id: str, pending_fixes: list) -> None:
+async def sync_pending_fixes(db: AsyncSession, session_id: str, pending_fixes: list) -> None:
     """
     pending_fixes 목록을 review_results 테이블과 동기화합니다.
     - 기존 PENDING 행 삭제 후 현재 목록으로 재삽입 (간단한 replace 전략)
@@ -153,10 +183,10 @@ def sync_pending_fixes(db: Session, session_id: str, pending_fixes: list) -> Non
     delete_query = text(
         "DELETE FROM review_results WHERE session_id = :session_id AND status = 'PENDING'"
     )
-    db.execute(delete_query, {"session_id": session_id})
+    await db.execute(delete_query, {"session_id": session_id})
 
     if not pending_fixes:
-        db.commit()
+        await db.commit()
         return
 
     insert_query = text(
@@ -170,7 +200,7 @@ def sync_pending_fixes(db: Session, session_id: str, pending_fixes: list) -> Non
         """
     )
     for fix in pending_fixes:
-        db.execute(insert_query, {
+        await db.execute(insert_query, {
             "fix_id":         str(fix.get("fix_id", "")),
             "session_id":     session_id,
             "equipment_id":   str(fix.get("equipment_id", "")),
@@ -179,11 +209,11 @@ def sync_pending_fixes(db: Session, session_id: str, pending_fixes: list) -> Non
             "description":    str(fix.get("description", "")),
             "proposed_fix":   json.dumps(fix.get("proposed_fix") or {}, ensure_ascii=False),
         })
-    db.commit()
+    await db.commit()
 
 
-def confirm_pending_fixes(
-    db: Session,
+async def confirm_pending_fixes(
+    db: AsyncSession,
     session_id: str,
     selected_fix_ids: list[str],
 ) -> list:
@@ -201,7 +231,7 @@ def confirm_pending_fixes(
               AND id = ANY(:ids)
             """
         )
-        db.execute(confirm_query, {
+        await db.execute(confirm_query, {
             "session_id": session_id,
             "ids": selected_fix_ids,
         })
@@ -214,13 +244,13 @@ def confirm_pending_fixes(
           AND status = 'PENDING'
         """
     )
-    db.execute(reject_query, {"session_id": session_id})
-    db.commit()
+    await db.execute(reject_query, {"session_id": session_id})
+    await db.commit()
 
-    return load_confirmed_fixes(db, session_id)
+    return await load_confirmed_fixes(db, session_id)
 
 
-def load_confirmed_fixes(db: Session, session_id: str) -> list:
+async def load_confirmed_fixes(db: AsyncSession, session_id: str) -> list:
     """CONFIRMED 상태 수정 항목을 불러옵니다 (ActionAgent 실행용)."""
     query = text(
         """
@@ -232,7 +262,8 @@ def load_confirmed_fixes(db: Session, session_id: str) -> list:
         ORDER BY created_at ASC
         """
     )
-    rows = db.execute(query, {"session_id": session_id}).mappings().all()
+    result_db = await db.execute(query, {"session_id": session_id})
+    rows = result_db.mappings().all()
     result = []
     for r in rows:
         proposed = {}
@@ -253,8 +284,8 @@ def load_confirmed_fixes(db: Session, session_id: str) -> list:
     return result
 
 
-def append_chat_message(
-    db: Session,
+async def append_chat_message(
+    db: AsyncSession,
     session_id: str,
     role: str,
     content: str,
@@ -269,7 +300,7 @@ def append_chat_message(
         RETURNING id
         """
     )
-    result = db.execute(
+    result = await db.execute(
         query,
         {
             "session_id":        session_id,
@@ -279,7 +310,7 @@ def append_chat_message(
             "active_object_ids": json.dumps(active_object_ids or [], ensure_ascii=False),
         },
     )
-    db.commit()
+    await db.commit()
     return str(result.scalar_one())
 
 

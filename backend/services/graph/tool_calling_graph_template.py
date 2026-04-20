@@ -244,7 +244,7 @@ async def finalize_node(state: AgentState) -> AgentState:
         )
 
         return {
-            "review_result": result.model_dump(),
+            "review_result": result.model_dump() if hasattr(result, "model_dump") else result,
             "current_step": "review_completed",
         }
 

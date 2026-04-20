@@ -31,7 +31,6 @@ async def call_query_agent(query: str) -> str:
 class QueryAgent:
     def __init__(self, db, llm_client=None):
         self.db = db
-        self.doc_id = "NFSC_FIRE_SAFETY"
 
     async def execute(self, query: str) -> list:
         """

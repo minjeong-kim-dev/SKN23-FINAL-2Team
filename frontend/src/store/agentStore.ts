@@ -29,17 +29,16 @@ interface AgentState {
   isAnalyzing: boolean;
   reviewResults: AnnotatedEntity[];
   activeObjectIds: string[];
-
-  // 사용자가 선택(활성화)한 시방서 문서 ID 목록
   selectedSpecIds: string[];
+  // CAD_DATA_READY 수신 시마다 ts가 갱신되어 useEffect가 항상 재실행됨
+  cadEvent: { sessionId: string; ts: number } | null;
 
   addMessage: (msg: Message) => void;
   setAnalyzing: (status: boolean) => void;
   setReviewResults: (data: { annotated_entities: AnnotatedEntity[] }) => void;
   setActiveObjectIds: (ids: string[]) => void;
-
-  // 시방서 ID 업데이트 세터
   setSelectedSpecIds: (ids: string[]) => void;
+  setCadSessionId: (id: string) => void;
   clearResults: () => void;
 }
 
@@ -54,20 +53,16 @@ export const useAgentStore = create<AgentState>((set) => ({
   isAnalyzing: false,
   reviewResults: [],
   activeObjectIds: [],
-  selectedSpecIds: [], // ✨ 초기값
+  selectedSpecIds: [],
+  cadEvent: null,
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
   setAnalyzing: (status) => set({ isAnalyzing: status }),
   setReviewResults: (data) =>
-    set({
-      reviewResults: data.annotated_entities || [],
-      isAnalyzing: false
-    }),
+    set({ reviewResults: data.annotated_entities || [], isAnalyzing: false }),
   setActiveObjectIds: (ids) => set({ activeObjectIds: ids }),
-
-  // ✨ 시방서 ID 상태 업데이트 로직 추가
   setSelectedSpecIds: (ids) => set({ selectedSpecIds: ids }),
-
+  setCadSessionId: (id) => set({ cadEvent: { sessionId: id, ts: Date.now() } }),
   clearResults: () => set({ reviewResults: [], isAnalyzing: false, activeObjectIds: [] }),
 }));
 
