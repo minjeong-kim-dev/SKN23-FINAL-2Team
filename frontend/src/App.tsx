@@ -3,17 +3,13 @@
  * Author      : 김지우, 김다빈
  * Create      : 2026-03-31
  * Modified    :
- *  2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가) 
- *  2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가)
- */
-/*
- * File        : frontend/src/App.tsx
- * Author      : 김지우, 김다빈
- * Modified    : 2026-04-18 (수정 승인 시 DB 영구 저장 로직 추가)
+ *  2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가
+ *  2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가
+ *  2026-04-21 (Antigravity) : 부분 추출 및 수정 로직 일관성 개선
  */
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { useSocket } from "./hooks/useSocket";
+import { useSocket, LAST_CAD_SESSION_STORAGE_KEY } from "./hooks/useSocket";
 import { useAgentStore } from "./store/agentStore";
 import {
   fetchSessionList,
@@ -57,7 +53,8 @@ function ChatApp() {
   const { sendMessage, isConnected } = useSocket();
   const {
     messages: chat, reviewResults: violations, isAnalyzing: reviewing, setAnalyzing,
-    addMessage, setMessages, clearResults, activeObjectIds, selectedSpecIds, cadEvent,
+    addMessage, setMessages, clearResults, activeObjectIds, selectedSpecIds, selectedTempSpecIds,
+    setSelectedTempSpecIds, cadEvent,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -69,6 +66,9 @@ function ChatApp() {
   const [input, setInput] = useState("");
   const [activeTab, setActiveTab] = useState<TabId>("chat");
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [showApiAlert, setShowApiAlert] = useState(false);
+
+  const isApiRegistered = () => localStorage.getItem("skn23_api_key_registered") === "true";
 
   const endRef = useRef<HTMLDivElement>(null);
   // CAD_DATA_READY 수신 후 /agent/start 호출에 필요한 파라미터 임시 저장
@@ -86,6 +86,10 @@ function ChatApp() {
   }, [chat]);
 
   const openAgent = useCallback(async (id: string, file: string) => {
+    if (!localStorage.getItem("skn23_api_key_registered")) {
+      setShowApiAlert(true);
+      return;
+    }
     setAgent(id); setDwg(file); setSessionId("");
     clearResults(); setResolved(new Set()); setActiveTab("chat");
     setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
@@ -119,6 +123,26 @@ function ChatApp() {
           localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
           sendSessionInfoToCSharp();
         }
+        if (msg.action === "TEMP_SPEC_LINK_LOADED" && Array.isArray(msg.payload?.documents)) {
+          const org = localStorage.getItem("skn23_org_id") || "";
+          const payloadOrg = msg.payload.org_id as string | undefined;
+          if (payloadOrg && org && payloadOrg !== org) return;
+          const ids = (msg.payload.documents as { temp_document_id?: string }[])
+            .map((d) => d.temp_document_id)
+            .filter((id): id is string => !!id);
+          setSelectedTempSpecIds(ids);
+        }
+        // C# /analyze 성공 직후 — WS CAD_DATA_READY 미수신 시에도 Redis drawing:{id} 와 채팅 연동
+        if (msg.action === "CAD_ANALYZE_COMPLETE" && msg.session_id) {
+          const id = String(msg.session_id).trim();
+          if (id) {
+            console.log("[App] C# CAD_ANALYZE_COMPLETE -> setCadSessionId:", id);
+            useAgentStore.getState().setCadSessionId(id);
+            try {
+              localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, id);
+            } catch { /* noop */ }
+          }
+        }
       } catch { }
     };
     if (window.chrome?.webview) {
@@ -129,7 +153,7 @@ function ChatApp() {
       sendSessionInfoToCSharp();
     }
     return () => window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
-  }, [openAgent]);
+  }, [openAgent, setSelectedTempSpecIds]);
 
   const pickSession = useCallback(async (sid: string) => {
     setSessionId(sid); clearResults(); setResolved(new Set()); setActiveTab("chat");
@@ -147,6 +171,7 @@ function ChatApp() {
   }, [clearResults, setMessages]);
 
   const send = useCallback(async (txt: string) => {
+    if (!isApiRegistered()) { setShowApiAlert(true); return; }
     if (!txt.trim() || !agent || !isConnected) return;
     let sid = sessionId;
     if (!sid) {
@@ -161,8 +186,24 @@ function ChatApp() {
     const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
     const chatDomain = domainMap[agent] || "pipe";
 
-    sendMessage("USER_CHAT", { text: txt, domain: chatDomain, session_id: sid });
-  }, [sessionId, agent, dwg, sendMessage, addMessage]);
+    let cadSid = (cadEvent?.sessionId || "").trim();
+    if (!cadSid) {
+      try {
+        cadSid = (localStorage.getItem(LAST_CAD_SESSION_STORAGE_KEY) || "").trim();
+      } catch {
+        cadSid = "";
+      }
+    }
+
+    sendMessage("USER_CHAT", {
+      text: txt,
+      domain: chatDomain,
+      session_id: sid,
+      active_object_ids: activeObjectIds,
+      // Redis drawing:{cad_session_id} — 메모리 cadEvent 없을 때 localStorage 백업
+      cad_session_id: cadSid,
+    });
+  }, [sessionId, agent, dwg, isConnected, sendMessage, addMessage, activeObjectIds, cadEvent?.sessionId]);
 
   const pushAgent = (txt: string) => addMessage({ id: Date.now().toString(), sender: "agent", text: txt });
 
@@ -183,18 +224,21 @@ function ChatApp() {
       reviewMode: mode,
       userPrompt: prompt,
       specDocumentIds: selectedSpecIds,
+      tempSpecIds: selectedTempSpecIds,
       orgId: localStorage.getItem("skn23_org_id") || "",
     }).catch(() => {
       pushAgent("분석 요청 중 오류가 발생했습니다.");
       setAnalyzing(false);
     });
-  }, [cadEvent]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cadEvent, sessionId, activeObjectIds, selectedSpecIds, selectedTempSpecIds, setAnalyzing]); 
 
   const startReview = () => {
+    if (!isApiRegistered()) { setShowApiAlert(true); return; }
     if (reviewing) return;
     const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
     const domainCode = domainMap[agent] || "elec";
-    const mode = selectedSpecIds.length > 0 ? "HYBRID" : "KEC_ONLY";
+    const hasSpecs = selectedSpecIds.length > 0 || selectedTempSpecIds.length > 0;
+    const mode = hasSpecs ? "HYBRID" : "KEC_ONLY";
 
     // 파라미터 저장 → CAD_DATA_READY 수신 시 실행됨
     pendingReviewRef.current = { domain: domainCode, mode, prompt: input };
@@ -204,7 +248,7 @@ function ChatApp() {
     setInput("");
   };
 
-  /** ✨ 수정: 수정 승인 시 DB 영구 저장 후 C#에 명령 전달 */
+  /** 수정 승인 시 DB 영구 저장 후 C#에 명령 전달 */
   const approve = async (vid: string) => {
     if (!sessionId) return;
 
@@ -249,6 +293,25 @@ function ChatApp() {
 
   return (
     <div className="h-screen flex flex-col" style={{ background: C.bg, color: C.textPrimary }}>
+      {/* API 미등록 경고 모달 */}
+      {showApiAlert && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.5)" }}>
+          <div className="rounded-lg shadow-xl px-5 py-4 w-64" style={{ background: C.card, border: `1px solid ${C.border}` }}>
+            <p className="text-[13px] font-medium mb-1" style={{ color: C.textPrimary }}>API 키 미등록</p>
+            <p className="text-[11px] mb-4" style={{ color: C.textSub }}>
+              에이전트를 사용하려면 먼저 API 키를 등록해야 합니다.{"\n"}
+              상단 메뉴 [Agent &gt; API키 관리...]에서 등록해 주세요.
+            </p>
+            <div className="flex gap-2 justify-end">
+              <button
+                onClick={() => setShowApiAlert(false)}
+                className="px-3 py-1 rounded text-[12px] font-medium transition-colors"
+                style={{ background: C.accent, color: "#fff" }}
+              >확인</button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* 삭제 확인 모달 */}
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: "rgba(0,0,0,0.5)" }}>
@@ -281,7 +344,7 @@ function ChatApp() {
             <p className="text-[13px] font-medium" style={{ color: C.textSub }}>대기 중</p>
             <div className="mt-6 space-y-1">
               {["전기", "배관", "건축", "소방"].map((id) => (
-                <button key={id} onClick={() => openAgent(id, "test.dwg")} className="block w-full py-1 text-[11px]" style={{ color: C.textMuted }}>{id}</button>
+                <button key={id} onClick={() => openAgent(id, "")} className="block w-full py-1 text-[11px]" style={{ color: C.textMuted }}>{id}</button>
               ))}
             </div>
           </div>
@@ -332,7 +395,7 @@ function ChatApp() {
             {agent !== "자유질의" && (
               <div className="px-3 pt-2">
                 <button onClick={startReview} disabled={reviewing} className="w-full py-1.5 rounded text-[12px] font-medium transition-all" style={{ border: `1px solid ${reviewing ? C.borderSubtle : C.accent}`, color: reviewing ? C.textMuted : C.accent, background: reviewing ? "transparent" : C.accentDim }}>
-                  {reviewing ? "AI 모델 분석 중... ⏳" : activeObjectIds.length > 0 ? `도면 규격 검토 (${activeObjectIds.length}개 객체)` : "도면 규격 검토 (AI)"}
+                  {reviewing ? "AI 모델 분석 중..." : activeObjectIds.length > 0 ? `도면 규격 검토 (${activeObjectIds.length}개 객체)` : "도면 규격 검토 (AI)"}
                 </button>
               </div>
             )}
@@ -345,7 +408,6 @@ function ChatApp() {
 }
 
 const AGENTS = ["전기", "배관", "건축", "소방"] as const;
-const AGENT_ICONS: Record<string, string> = { 전기: "⚡", 배관: "🔧", 건축: "🏗️", 소방: "🔥" };
 
 function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange }: any) {
   const [open, setOpen] = React.useState(false);
@@ -359,7 +421,7 @@ function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange }: any) {
         className="flex items-center gap-1 px-2 py-0.5 rounded transition-colors text-[13px] font-semibold"
         style={{ background: open ? C.hoverStrong : "transparent", color: C.textPrimary }}
       >
-        <span>{AGENT_ICONS[agent] ?? "🤖"} {agent} Agent</span>
+        <span>{agent} Agent</span>
         <span className="text-[10px]" style={{ color: C.textMuted }}>▾</span>
       </button>
 
@@ -384,7 +446,6 @@ function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange }: any) {
                   color: id === agent ? C.accent : C.textPrimary,
                 }}
               >
-                <span>{AGENT_ICONS[id]}</span>
                 <span>{id} Agent</span>
                 {id === agent && <span className="ml-auto text-[10px]">✓</span>}
               </button>
@@ -418,7 +479,7 @@ function ViolationPane({ violations, resolved, onApprove, onReject, onZoom }: an
         const isRes = resolved.has(ent.violation?.id);
         return (
           <div key={idx} className={`p-3 rounded border border-gray-700 bg-[#2d2d2d] ${isRes ? 'opacity-40' : ''}`}>
-            <span className="text-xs font-bold text-red-400 cursor-pointer" onClick={() => onZoom(ent)}>🔍 [줌인] {ent.violation?.rule}</span>
+            <span className="text-xs font-bold text-red-400 cursor-pointer" onClick={() => onZoom(ent)}>[줌인] {ent.violation?.rule}</span>
             <p className="text-xs text-gray-300 mt-1">{ent.violation?.description}</p>
             {!isRes && (
               <div className="flex justify-end gap-2 mt-2 pt-2 border-t border-gray-700">
@@ -461,7 +522,7 @@ function InputBar({ input, setInput, onKey, onSend, placeholder, disabled = fals
 function ChatBubble({ sender, children }: any) {
   return (
     <div className={`flex ${sender === "user" ? "justify-end" : "gap-2"}`}>
-      {sender !== "user" && <div className="w-6 h-6 rounded bg-gray-700 flex items-center justify-center text-[10px]">🤖</div>}
+      {sender !== "user" && <div className="w-6 h-6 rounded bg-gray-700 flex items-center justify-center text-[10px] text-gray-400">A</div>}
       <div className={`max-w-[85%] px-3 py-2 rounded text-[13px] ${sender === "user" ? "bg-blue-600 text-white" : "text-gray-300"}`}>{children}</div>
     </div>
   );

@@ -150,8 +150,14 @@ class PipingWorkflowHandler:
             # ── get_cad_entity_info ───────────────────────────────────────
             elif func_name == "get_cad_entity_info":
                 from backend.services.agents.common.tools.common_tools import get_cad_entity_info_tool
+                import json as _json
                 handle = args.get("handle", "")
-                drawing_data_str = context.get("raw_layout_data", "{}")
+                raw_layout = context.get("raw_layout_data", "{}")
+                # Bug 4: raw_layout_data가 dict일 수 있으므로 str로 보장
+                if isinstance(raw_layout, dict):
+                    drawing_data_str = _json.dumps(raw_layout, ensure_ascii=False)
+                else:
+                    drawing_data_str = raw_layout or "{}"
                 # get_cad_entity_info_tool 은 LangChain @tool 이므로 .invoke 로 호출
                 result_str = get_cad_entity_info_tool.invoke({"handle": handle, "drawing_data": drawing_data_str})
                 final_actions.append({"agent": "cad_info", "result": result_str})

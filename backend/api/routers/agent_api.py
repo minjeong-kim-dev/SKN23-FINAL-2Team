@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 
+from backend.api.deps.license_auth import get_authenticated_org_id, require_same_org
+from backend.services import document_service
 from backend.api.schemas.agent import (
     AgentExecuteRequest,
     AgentExecuteResponse,
@@ -51,6 +53,7 @@ class AgentReviewRequest(BaseModel):
     domain: str
     active_object_ids: List[str]
     spec_document_ids: Optional[List[str]] = None
+    temp_spec_ids: Optional[List[str]] = None
     review_mode: str = "KEC_ONLY"
     user_prompt: Optional[str] = None
     org_id: Optional[str] = None
@@ -116,7 +119,8 @@ async def generate_checklist(body: ChecklistRequest, db: AsyncSession = Depends(
 async def start_agent_review(
     body: AgentReviewRequest,
     background_tasks: BackgroundTasks,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    auth_org_id: str = Depends(get_authenticated_org_id),
 ):
     try:
         try:
@@ -155,6 +159,21 @@ async def start_agent_review(
             org_id = resolved_org
             logging.info(f"[agent/start] org_id 누락 → machine_id='{body.machine_id}'로 DB 조회 → org_id='{org_id}'")
 
+        if org_id:
+            require_same_org(org_id, auth_org_id)
+        else:
+            org_id = auth_org_id
+
+        if body.temp_spec_ids:
+            for tid in body.temp_spec_ids:
+                doc_org = await document_service.get_temp_document_org(db, tid)
+                if not doc_org:
+                    raise HTTPException(status_code=404, detail=f"임시 시방서를 찾을 수 없습니다: {tid}")
+                if doc_org != auth_org_id:
+                    raise HTTPException(status_code=403, detail="temp_spec_id가 인증된 org와 일치하지 않습니다.")
+
+        spec_guid = body.temp_spec_ids[0] if body.temp_spec_ids else None
+
         # ✨ [핵심 수정] LangGraph가 인식할 수 있도록 session_id, device_id 등 필수 정보 명시적 포장
         payload = {
             "session_id": body.session_id,
@@ -164,6 +183,7 @@ async def start_agent_review(
             "retrieved_specs": retrieved_specs,
             "review_mode": body.review_mode,
             "org_id": org_id,
+            "spec_guid": spec_guid,
         }
 
         try:
@@ -219,8 +239,13 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             org_id = payload.get("org_id") or ""
             device_id = payload.get("device_id") or "unknown"
             
+            spec_guid = payload.get("spec_guid") or ""
+            meta_update = {"org_id": org_id, "device_id": device_id}
+            if spec_guid:
+                meta_update["spec_guid"] = spec_guid
+
             if org_id:
-                state["runtime_meta"] = {**(state.get("runtime_meta") or {}), "org_id": org_id, "device_id": device_id}
+                state["runtime_meta"] = {**(state.get("runtime_meta") or {}), **meta_update}
             else:
                 print(f"[Agent DEBUG] ⚠ org_id 비어있음 — 프론트엔드 localStorage(skn23_org_id) 확인 필요")
 
@@ -233,11 +258,33 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             cache_key = cad_cache_id or session_id
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
-                
             runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
             state["drawing_data"] = runtime_drawing_data
             state["retrieved_laws"] = runtime_retrieved_laws
             state["retrieved_specs"] = payload.get("retrieved_specs", [])
+
+            # Bug 6: 빈 drawing_data 경고 — UI에도 알림
+            entities = (runtime_drawing_data.get("entities") or runtime_drawing_data.get("elements") or [])
+            if not runtime_drawing_data or not entities:
+                warn_msg = (
+                    f"[Agent WARN] session={session_id}: drawing_data가 비어 있습니다. "
+                    "CAD에서 도면을 먼저 추출·전송해 주세요. (cache_key={cache_key})"
+                )
+                logging.warning(warn_msg)
+                await manager.send_to_group(
+                    {
+                        "action": "DRAWING_EMPTY",
+                        "session_id": session_id,
+                        "message": "도면 데이터가 없습니다. AutoCAD에서 도면을 먼저 전송해 주세요.",
+                    },
+                    "ui",
+                )
+            print(f"[Agent DEBUG] cache_key={cache_key}, entities={len(entities)}, "
+                  f"active_ids={len(active_object_ids)}, specs={len(state['retrieved_specs'])}, "
+                  f"laws={len(runtime_retrieved_laws)}")
+            if entities:
+                sample = entities[0]
+                print(f"[Agent DEBUG] entity sample: type={sample.get('type')}, layer={sample.get('layer')}, keys={list(sample.keys())[:8]}")
 
             if user_request and _persist:
                 message_id = await append_chat_message(
@@ -304,10 +351,16 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
                 reviewed_object_ids=state.get("active_object_ids", []),
                 retrieved_law_refs=[law.get("legal_reference", "") for law in state.get("retrieved_laws", [])],
                 violations_found=[item.get("reason", "") for item in state.get("review_result", {}).get("violations", [])],
-                suggest_actions=state.get("review_result", {}).get("suggestions", []),
+                suggested_actions=state.get("review_result", {}).get("suggestions", []),
             )
             if _persist:
                 await save_agent_state(db, session_id, state)
+
+            review_result = state.get("review_result") or {}
+            violations_count = len(review_result.get("violations") or [])
+            final_msg = (review_result.get("final_message") or "")[:200]
+            print(f"[Agent OK] session={session_id}, violations={violations_count}")
+            print(f"[Agent OK] final_message: {final_msg}")
 
             await _send_review_websocket(session_id, state, assistant_message)
 
@@ -417,37 +470,46 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         )
         state = apply_agent_execution_result(state, result)
 
+        # Bug 1: review_result가 None일 수 있으므로 .get() 방어 처리
+        review_result_safe = state.get("review_result") or {}
         assistant_message = str(
             normalized_payload.get("assistant_message")
-            or state["review_result"]["final_message"]
+            or review_result_safe.get("final_message")
             or f"{body.domain} agent graph execution completed."
         )
+
+        # Bug 2: active_object_ids, retrieved_laws 방어 처리
+        active_object_ids_safe = state.get("active_object_ids") or []
+        retrieved_laws_safe = state.get("retrieved_laws") or []
 
         assistant_message_id = await append_chat_message(
             db=db,
             session_id=body.session_id,
             role="assistant",
             content=assistant_message,
-            active_object_ids=state["active_object_ids"],
+            active_object_ids=active_object_ids_safe,
         )
         state = push_recent_chat_history(
             state=state,
             message_id=assistant_message_id,
             role="assistant",
             content=assistant_message,
-            active_object_ids=state["active_object_ids"],
+            active_object_ids=active_object_ids_safe,
         )
 
-        state["review_result"]["final_message"] = assistant_message
+        if isinstance(state.get("review_result"), dict):
+            state["review_result"]["final_message"] = assistant_message
         state = append_turn_summary(
             state=state,
             user_intent=user_request,
-            reviewed_object_ids=state["active_object_ids"],
-            retrieved_law_refs=[law["legal_reference"] for law in state["retrieved_laws"]],
-            violations_found=[
-                item["reason"] for item in state["review_result"]["violations"]
+            reviewed_object_ids=active_object_ids_safe,
+            retrieved_law_refs=[
+                law.get("legal_reference", "") for law in retrieved_laws_safe
             ],
-            suggested_actions=state["review_result"]["suggestions"],
+            violations_found=[
+                item.get("reason", "") for item in review_result_safe.get("violations") or []
+            ],
+            suggested_actions=review_result_safe.get("suggestions") or [],
         )
         await save_agent_state(db, body.session_id, state)
 

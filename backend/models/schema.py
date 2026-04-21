@@ -179,12 +179,13 @@ class DocumentS3(Base):
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
-    id = Column(Integer, primary_key=True, autoincrement=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     document_id = Column(String, ForeignKey("documents_s3.id", ondelete="CASCADE"))
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
-    search_vector = Column(TSVECTOR, nullable=True)  # sparse_embedding 대체 (GENERATED ALWAYS AS ... STORED 로 DB 생성됨)
     dense_embedding = Column(Vector(1024))
+    sparse_embedding = Column(JSONB, nullable=True)
+    search_vector = Column(TSVECTOR, nullable=True)
     domain = Column(String, nullable=True)
     category = Column(String, nullable=True)
     doc_name = Column(String, nullable=True)
@@ -219,13 +220,14 @@ class TempDocument(Base):
 
 class TempDocumentChunk(Base):
     __tablename__ = "temp_document_chunks"
-    id = Column(Integer, primary_key=True, autoincrement=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     temp_document_id = Column(String, ForeignKey("temp_documents.id", ondelete="CASCADE"))
-    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
+    org_id = Column(String, index=True)
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
-    search_vector = Column(TSVECTOR, nullable=True)  # sparse_embedding 대체 (GENERATED ALWAYS AS ... STORED 로 DB 생성됨)
     dense_embedding = Column(Vector(1024))
+    sparse_embedding = Column(JSONB, nullable=True)
+    search_vector = Column(TSVECTOR, nullable=True)
     domain = Column(String, nullable=True)
     category = Column(String, nullable=True)
     doc_name = Column(String, nullable=True)
@@ -289,7 +291,7 @@ class ReviewResult(Base):
     violation_level = Column(String, default="WARNING", index=True)
     action = Column(String, nullable=True, default="")         
     description = Column(Text, nullable=True)
-    reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True, index=True)
+    reference_chunk_id = Column(String, nullable=True, index=True)
     proposed_fix = Column(Text, nullable=True)  
     status = Column(Enum(FixStatus), default=FixStatus.PENDING, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

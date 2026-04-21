@@ -39,45 +39,56 @@ class _RuleEntry:
 # 반환값을 tuple로 고정: list는 캐시된 후 외부에서 변경될 위험이 있으므로 불변 타입 사용
 
 @lru_cache(maxsize=100)
-def _fetch_rules_cached(org_id: str) -> tuple[_RuleEntry, ...]:
+def _fetch_rules_cached(org_id: str) -> tuple:
     """
-    org_id 단위로 캐싱된 DB 매핑 룰 조회.
+    org_id 단위로 캠싱된 DB 매핑 룰 조회.
     - 같은 org_id로 재호출 시 DB 조회 없이 메모리에서 즉시 반환
     - 캐시 무효화는 invalidate_mapping_cache()로 처리
-    - 이 함수는 자체적으로 DB 세션을 열고 닫습니다 (캐시 키에 db 세션을 포함할 수 없기 때문)
+    - 이 함수는 lru_cache 내부에서 직접 동기 DB 세션을 염고 닫습니다.
+      (async SessionLocal에 .execute()를 동기 호출하면 TypeError가 발생하므로
+       sqlalchemy create_engine 기반 동기 세션을 사용합니다)
     """
-    from backend.core.database import SessionLocal
-    from backend.models.schema import MappingRule, StandardTerm
-    from sqlalchemy import select
-
-    db = SessionLocal()
     try:
-        stmt = (
-            select(
-                MappingRule.id,
-                MappingRule.source_key,
-                MappingRule.rule_type,
-                MappingRule.style_config,
-                MappingRule.standard_term_id,
-                StandardTerm.standard_name,
-            )
-            .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
-            .where(MappingRule.domain_type == "piping")
-            .where(MappingRule.is_active == True)
-            .where(MappingRule.org_id == org_id)
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import Session
+        from backend.core.config import settings
+        from backend.models.schema import MappingRule, StandardTerm
+
+        # Bug 3: async SessionLocal 대신 동기 엔진으로 직접 세션 생성
+        sync_engine = create_engine(
+            settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql"),
+            pool_pre_ping=True,
+            pool_size=1,
+            max_overflow=0,
         )
-        rows = db.execute(stmt).all()
-        rules = tuple(
-            _RuleEntry(
-                id=row.id,
-                source_key=row.source_key,
-                standard_name=row.standard_name,
-                rule_type=row.rule_type or "PREFIX",
-                style_config=row.style_config or {},
-                standard_term_id=row.standard_term_id or "",
+        with Session(sync_engine) as db:
+            stmt = (
+                select(
+                    MappingRule.id,
+                    MappingRule.source_key,
+                    MappingRule.rule_type,
+                    MappingRule.style_config,
+                    MappingRule.standard_term_id,
+                    StandardTerm.standard_name,
+                )
+                .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
+                .where(MappingRule.domain_type == "piping")
+                .where(MappingRule.is_active == True)
+                .where(MappingRule.org_id == org_id)
             )
-            for row in rows
-        )
+            rows = db.execute(stmt).all()
+            rules = tuple(
+                _RuleEntry(
+                    id=row.id,
+                    source_key=row.source_key,
+                    standard_name=row.standard_name,
+                    rule_type=row.rule_type or "PREFIX",
+                    style_config=row.style_config or {},
+                    standard_term_id=row.standard_term_id or "",
+                )
+                for row in rows
+            )
+        sync_engine.dispose()
         logging.info(
             "[MappingAgent] DB 조회 완료 — %d개 룰 캐싱 (org_id=%s)", len(rules), org_id
         )
@@ -85,8 +96,6 @@ def _fetch_rules_cached(org_id: str) -> tuple[_RuleEntry, ...]:
     except Exception as e:
         logging.warning("[MappingAgent] DB 매핑 로드 실패, 기본값 사용: %s", e)
         return ()
-    finally:
-        db.close()
 
 
 def invalidate_mapping_cache(org_id: str | None = None) -> None:

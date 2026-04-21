@@ -51,10 +51,19 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 user_text = payload.get("text", "")
                 domain = payload.get("domain") or data.get("domain") or "pipe"
                 chat_session_id = payload.get("session_id") or session_id
+                active_object_ids = payload.get("active_object_ids") or []
+                cad_session_id = (payload.get("cad_session_id") or "").strip() or None
 
-                print(f"💬 [Chat] {user_text}")
+                print(
+                    f"💬 [Chat] {user_text} (선택 객체: {len(active_object_ids)}개, "
+                    f"cad_session={cad_session_id or '-'})"
+                )
 
-                ai_response = await agent_service.chat(domain, chat_session_id, user_text)
+                ai_response = await agent_service.chat(
+                    domain, chat_session_id, user_text,
+                    active_object_ids=active_object_ids,
+                    cad_session_id=cad_session_id,
+                )
 
                 # 요청한 소켓에만 응답 (send_to_group 사용 시 재연결 중복 수신 방지)
                 await websocket.send_json({

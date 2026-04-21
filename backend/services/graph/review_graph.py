@@ -54,7 +54,7 @@ def build_review_graph(node_fn: Callable = review_agent_node):
 
 # 2. 신규 전기 도메인 워크플로우 빌더
 def route_electric_start(state: ElectricAgentState):
-    if getattr(state, "user_query", None) and not getattr(state, "raw_drawing_data", None):
+    if getattr(state, "user_query", None) and not getattr(state, "raw_drawing_data_path", None):
         return "query"
     return "mapping"
 

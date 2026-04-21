@@ -34,6 +34,7 @@ from backend.services.agents.common.tools.piping_tools import PIPING_SUB_AGENT_T
 from backend.services.agents.piping.sub.mapping import MappingAgent
 from backend.services.agents.piping.workflow_handler import PipingWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
+from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
 from backend.services.graph.state import (
     AgentState,
     CurrentStep,
@@ -89,6 +90,28 @@ async def piping_review_node(state: AgentState) -> AgentState:
 
 # ── 내부 로직 ────────────────────────────────────────────────────────────────
 
+async def _classify_intent(user_message: str) -> str:
+    """사용자 메시지를 분석하여 3대 갈래(answer, review, action)로 분류합니다."""
+    system_prompt = """당신은 배관 설비 AI 라우터입니다. 사용자의 요청을 다음 3가지 중 하나로 분류하세요:
+- answer: 일반적인 질문, 인사, 시방서 조회, 법규 검색 등 (도면 객체 수정/검토가 아닌 경우)
+- review: 도면 전체에 대한 규정 위반 검토, 전수 조사 요청
+- action: 특정 객체에 대한 수정, 변경, 이동, 삭제 등 직접적인 액션 지시
+
+응답은 반드시 JSON 형식으로만 하세요: {"intent": "answer" | "review" | "action"}"""
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message}
+    ]
+    try:
+        # GPT-4o-mini 등 빠른 모델 사용 (response_format 지원)
+        res = await llm_service.generate_answer(messages=messages, response_format={"type": "json_object"})
+        if isinstance(res, dict):
+            return res.get("intent", "answer")
+        return "answer"
+    except Exception:
+        return "answer"
+
 async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
     import time as _time
     t0 = _time.time()
@@ -97,95 +120,78 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         print(f"[PipingNode TRACK]  {label:<30} {now - since:5.1f}s  (누적 {now - t0:5.1f}s)")
         return now
 
-    # 1. AgentState에서 필요 데이터 추출
-    message         = str(state.get("user_request") or "")
-    drawing_data    = state.get("drawing_data") or {}
-    pending_fixes_in: list[PendingFix] = list(state.get("pending_fixes") or [])
-    session_extra   = state.get("session_extra") or {}
-    runtime_meta    = state.get("runtime_meta") or {}
-
-    org_id   = session_extra.get("org_id")   or runtime_meta.get("org_id")
-    spec_guid= session_extra.get("spec_guid") or runtime_meta.get("spec_guid")
-
-    current_drawing_id = str(drawing_data.get("drawing_id") or "")
-    has_drawing        = bool(drawing_data)
-
-    raw_layout = json.dumps(drawing_data, ensure_ascii=False) if has_drawing else "{}"
-
-    # 2. 대화 메모리
+    message = state.get("user_request") or ""
+    history = state.get("recent_chat") or []
     memory_text = build_memory_prompt_from_state(state)
 
-    # 3. 내부 컨텍스트 초기화
+    drawing_data = state.get("drawing_data") or {}
+    has_drawing = bool(drawing_data.get("entities") or drawing_data.get("elements"))
+    current_drawing_id = state.get("current_drawing_id") or ""
+    org_id = state.get("org_id")
+    spec_guid = state.get("spec_guid")
+    active_ids = set(state.get("active_object_ids") or [])
+    pending_fixes_in = state.get("pending_fixes") or []
+
+    # ── 1. 의도 분석 (Router) ──────────────────────────────────────────
+    intent = await _classify_intent(message)
+    print(f"[PipingNode ROUTE] 의도 분류 결과: {intent}")
+    lap_t = _lap("1. 의도 분석", t0)
+
+    # ── 2. 갈래별 컨텍스트 준비 ───────────────────────────────────────
     context: dict[str, Any] = {
         "org_id":             org_id,
         "spec_guid":          spec_guid,
-        "raw_layout_data":    raw_layout,
-        "drawing_data":       drawing_data,
-        "active_object_ids":  list(state.get("active_object_ids") or []),
+        "active_object_ids":  active_ids,
         "retrieved_laws":     list(state.get("retrieved_laws") or []),
         "current_drawing_id": current_drawing_id,
-        "mapping_table":      None,
-        "style_map":          {},
-        "entity_type_map":    {},
-        "is_mapped":          False,
         "drawing_loaded":     has_drawing,
         "pending_fixes":      pending_fixes_in,
+        "intent":             intent,
     }
 
-    lap_t = _lap("1~3. 초기화", t0)
+    raw_layout = "{}"
+    if has_drawing and intent != "answer":
+        # Review 또는 Action인 경우에만 도면 데이터 준비
+        # (Bug 5 fix 포함)
+        context_mode = drawing_data.get("context_mode")
+        focus_entities = (drawing_data.get("focus_extraction") or {}).get("entities")
 
-    # 4a. 이름 기반 매핑 (레이어·블록명 → 배관 전문 용어)
-    if has_drawing:
-        mapper = MappingAgent(org_id=org_id, db=db)
-
-        # DB 룰 로드 상태 디버그
-        db_rule_count = len(mapper._db_rules)
-        prefix_count = len(mapper._prefix_map)
-        exact_count = len(mapper._exact_map)
-        etype_count = len(mapper._entity_type_map)
-        print(f"[PipingNode MAP]  DB 매핑 룰: org_id={org_id}, "
-              f"총={db_rule_count}건 (PREFIX={prefix_count}, EXACT/LAYER/BLOCK={exact_count}, ENTITY_TYPE={etype_count})")
-        if db_rule_count == 0:
-            print(f"[PipingNode MAP]  ⚠ DB 룰 없음 → 내장 기본 사전({len(mapper.term_map)}개)만 사용")
+        if context_mode == CONTEXT_MODE_FULL_WITH_FOCUS and focus_entities:
+            focus_drawing = dict(drawing_data)
+            focus_drawing["entities"] = focus_entities
+            raw_layout = json.dumps(focus_drawing, ensure_ascii=False)
+        elif active_ids:
+            sel_entities = [e for e in (drawing_data.get("entities") or []) if e.get("handle") in active_ids]
+            if sel_entities:
+                sel_drawing = dict(drawing_data)
+                sel_drawing["entities"] = sel_entities
+                raw_layout = json.dumps(sel_drawing, ensure_ascii=False)
+            else:
+                raw_layout = json.dumps(drawing_data, ensure_ascii=False)
         else:
-            for rule in mapper._db_rules[:5]:
-                print(f"[PipingNode MAP]    DB룰: {rule.source_key} → {rule.standard_name} ({rule.rule_type})")
+            raw_layout = json.dumps(drawing_data, ensure_ascii=False)
 
+    context["raw_layout_data"] = raw_layout
+    context["drawing_data"] = drawing_data
+
+    # ── 3. 매핑 로직 (Answer면 생략, Action이면 Fast, Review면 Full) ───────
+    if has_drawing and intent != "answer":
+        # 4a. 이름 매핑
+        mapper = MappingAgent(org_id=org_id, db=db)
         mapping_result = mapper.execute(drawing_data)
-        lap_t = _lap("4a. 규칙 기반 이름 매핑", lap_t)
-
-        unmapped = mapping_result.get("unmapped", [])
-        if unmapped:
-            print(f"[PipingNode TRACK]  4a-LLM 2차 매핑 대상: {len(unmapped)}건")
-            llm_mapped = await _llm_map_unmapped(unmapped)
-            if llm_mapped:
-                mapping_result["term_map"].update(llm_mapped)
-                mapping_result["unmapped"] = [k for k in unmapped if k not in llm_mapped]
-            lap_t = _lap("4a-LLM. 2차 이름 매핑", lap_t)
-
+        
         context["mapping_table"]   = mapping_result
         context["style_map"]       = mapping_result.get("style_map", {})
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
+        lap_t = _lap("3. 이름 매핑", lap_t)
 
-        term_map = mapping_result.get("term_map", {})
-        unmapped_final = mapping_result.get("unmapped", [])
-        print(f"[PipingNode MAP]  이름 매핑 결과: 성공={len(term_map)}건, 실패={len(unmapped_final)}건")
-        if term_map:
-            for k, v in list(term_map.items())[:5]:
-                print(f"[PipingNode MAP]    ✓ {k} → {v}")
-        if unmapped_final:
-            print(f"[PipingNode MAP]    ✗ 미매핑: {unmapped_final[:10]}")
+        # 4b. 위치 매핑 (Branching)
+        should_fast_map = (intent == "action") or (len(active_ids) < 50)
+        if should_fast_map:
 
-        # 4b. 다중 객체 위치 매핑 (TEXT↔BLOCK 공간 매핑)
-        raw_entities = drawing_data.get("entities") or drawing_data.get("elements") or []
-        text_count = sum(1 for e in raw_entities if e.get("type") in ("TEXT", "MTEXT"))
-        block_count = sum(1 for e in raw_entities if e.get("type") == "BLOCK")
-        print(f"[PipingNode MAP]  도면 엔티티: 전체={len(raw_entities)}, TEXT/MTEXT={text_count}, BLOCK={block_count}")
-
-        session_id = (state.get("session_meta") or {}).get("session_id") or str(state.get("session_id") or "")
         context["object_mapping"] = await _run_object_mapping(
-            drawing_data, session_id, db
+            drawing_data, session_id, db, fast_mode=should_fast_map
         )
         lap_t = _lap("4b. 다중객체 위치 매핑", lap_t)
 
@@ -270,10 +276,22 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
 
     drawing_id_hint = f"\n도면 ID: {drawing_id}" if drawing_id else ""
 
+    dd = context.get("drawing_data") or {}
+    focus_ctx = ""
+    if dd.get("context_mode") == CONTEXT_MODE_FULL_WITH_FOCUS:
+        fe = dd.get("focus_extraction") or {}
+        n = int(fe.get("entity_count") or 0)
+        focus_ctx = (
+            f"\n\n[도면 컨텍스트] JSON에 `entities`는 전체 도면, `focus_extraction`은 사용자가 선택한 구간 스냅샷"
+            f"({n}엔티티)입니다. 위반·수정 판단은 active_object_ids·focus_extraction을 우선하고, "
+            f"주변·연결 관계는 전체 entities에서 확인하세요."
+        )
+
     return (
         f"당신은 20년 경력의 기계설비/배관 전문 엔지니어 AI 에이전트입니다.\n"
         f"현재 상태: {drawing_status} | {mapping_status} | {pending_status}"
         f"{drawing_id_hint}"
+        f"{focus_ctx}"
         f"{equipment_hint}"
         f"{pending_hint}"
         f"\n\n[대화 메모리]\n{memory_text}"
@@ -282,7 +300,8 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"- call_review_agent : 도면 검토 및 위반사항 분석 요청\n"
         f"  ※ target_id는 위 설비 목록의 원본 키(예: GV-50)를 사용하거나, "
         f"전체 검토 시 'ALL' 입력\n"
-        f"- call_action_agent : 수정 지시 실행 (수정 대기 항목이 있을 때)\n\n"
+        f"- call_action_agent : 수정 지시 실행. 사용자가 원본 도면을 '수정', '변경', '교체', '옮기기' 등을 요청하면 즉시 이 도구를 사용하여 수정 명령을 생성하세요.\n"
+        f"  * 중요: 현재 선택된 객체({len(context.get('active_object_ids') or [])}개)가 있다면 이 도구를 사용하여 즉시 수정을 판단하세요.\n\n"
         f"반드시 하나의 도구를 선택하세요."
     )
 
@@ -508,6 +527,7 @@ async def _run_object_mapping(
     drawing_data: dict,
     session_id: str,
     db,
+    fast_mode: bool = False,
 ) -> list[dict]:
     """
     도면 내 TEXT/MTEXT 엔티티와 BLOCK 엔티티를 공간적으로 매핑합니다.
@@ -609,7 +629,7 @@ async def _run_object_mapping(
                 return None
 
     llm_results: list[dict] = []
-    if ambiguous_tasks:
+    if ambiguous_tasks and not fast_mode:
         sem = asyncio.Semaphore(_LLM_CONCURRENCY)
         coros = [
             _resolve_one(sem, t, b, s) for t, b, s in ambiguous_tasks
@@ -617,6 +637,8 @@ async def _run_object_mapping(
         print(f"[PipingNode] 4b sLLM 병렬 호출: {len(coros)}건 (동시 최대 {_LLM_CONCURRENCY})")
         resolved = await asyncio.gather(*coros)
         llm_results = [r for r in resolved if r is not None]
+    elif ambiguous_tasks and fast_mode:
+        print(f"[PipingNode] 4b Fast Mode: 모호한 {len(ambiguous_tasks)}건에 대해 LLM fallback 생략 (자동 매핑만 반환)")
 
     all_mappings = auto_results + llm_results
 

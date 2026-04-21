@@ -72,20 +72,19 @@ namespace CadSllmAgent.Services
         {
             try
             {
-                // 선택된 객체가 있으면(implied 또는 캐시) 부분 추출, 없으면 전체 추출
-                var selected = CadDataExtractor.ExtractSelected();
-                if (selected != null && selected.EntityCount > 0)
+                // 전체 도면은 항상 추출. 선택이 있으면 같은 요청에 선택 구간 스냅샷을 추가로 실어
+                // 서버/LLM이 전체 맥락과 관심 영역을 함께 보도록 함.
+                ed?.WriteMessage("\n[CAD-Agent] 도면 전체 추출 중... (선택이 있으면 해당 구간 스냅샷도 함께 전송)\n");
+                var focus = CadDataExtractor.ExtractSelected();
+                var full = CadDataExtractor.Extract();
+                if (focus != null && focus.EntityCount > 0)
                 {
-                    ed?.WriteMessage($"\n[CAD-Agent] 선택된 {selected.EntityCount}개 객체만 추출합니다...\n");
-                    _ = ApiClient.SendCadDataAsync(selected);
-                    // 추출 완료 후 캐시 초기화 (중복 사용 방지)
-                    CadDataExtractor.ClearCachedSelection();
+                    ed?.WriteMessage($"[CAD-Agent] 선택 스냅샷: {focus.EntityCount}개 엔티티 (전체 {full.EntityCount}개와 병행 전송)\n");
+                    _ = ApiClient.SendCadDataAsync(full, focus);
                 }
                 else
                 {
-                    ed?.WriteMessage("\n[CAD-Agent] 도면 전체 데이터 추출을 시작합니다...\n");
-                    var data = CadDataExtractor.Extract();
-                    _ = ApiClient.SendCadDataAsync(data);
+                    _ = ApiClient.SendCadDataAsync(full, null);
                 }
             }
             catch (Exception ex)

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     AWS_SECRET_ACCESS_KEY: str | None = None
     AWS_S3_BUCKET_NAME: str | None = None
     AWS_REGION: str = "ap-northeast-2"
+    AWS_KMS_KEY_ID: str | None = None
     # S3 경로 구조: {org_id}/spec/{domain}/*.pdf  |  {org_id}/{device_id}/cad/raw|analyzed/*.json
 
     VLLM_SERVER_URL: str = "http://localhost:8000/v1"
@@ -48,9 +49,13 @@ class Settings(BaseSettings):
     REDIS_DB: int = 0
     REDIS_PASSWORD: str | None = None
 
+    # RunPod 서버리스 설정
+    RUNPOD_ENDPOINT_ID: str = ""
+    RUNPOD_API_KEY: str = ""
+
     # OpenAI 설정 추가 (테스트용)
     OPENAI_API_KEY: str | None = None
-    OPENAI_MODEL_NAME: str = "gpt-4.1-mini"  # 기본값 설정
+    OPENAI_MODEL_NAME: str = "gpt-4.1-mini"
 
     @property
     def REDIS_URL(self) -> str:

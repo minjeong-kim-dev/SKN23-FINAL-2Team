@@ -32,16 +32,35 @@ from backend.services.agents.architecture.schemas import ARCH_SUB_AGENT_TOOLS
 from backend.services.agents.architecture.workflow_handler import ArchWorkflowHandler
 from backend.services import llm_service
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
+from backend.services.payload_service import should_preserve_full_entities
+
+
+def _filter_entities_by_selection(drawing_data: dict, active_ids: list[str]) -> dict:
+    """active_object_ids가 있으면 해당 엔티티만 남기고, 없으면 전체 반환"""
+    if not active_ids:
+        return drawing_data
+    id_set = set(active_ids)
+    entities = drawing_data.get("entities") or drawing_data.get("elements") or []
+    filtered = [e for e in entities if e.get("handle") in id_set or e.get("id") in id_set]
+    if not filtered:
+        return drawing_data
+    return {**drawing_data, "entities": filtered}
 
 
 def _build_arch_context(payload: dict[str, Any]) -> dict[str, Any]:
     drawing_data = payload.get("drawing_data") or {}
-    has_drawing  = bool(drawing_data and drawing_data.get("entities"))
+    active_ids = list(payload.get("active_object_ids") or [])
+
+    if active_ids and drawing_data and not should_preserve_full_entities(drawing_data):
+        drawing_data = _filter_entities_by_selection(drawing_data, active_ids)
+
+    has_drawing = bool(drawing_data and drawing_data.get("entities"))
 
     return {
         "org_id":          payload.get("org_id"),
         "spec_guid":       payload.get("spec_guid"),
         "drawing_data":    drawing_data,
+        "active_object_ids": active_ids,
         "drawing_loaded":  bool(payload.get("drawing_loaded", has_drawing)),
         "pending_fixes":   list(payload.get("pending_fixes") or []),
     }

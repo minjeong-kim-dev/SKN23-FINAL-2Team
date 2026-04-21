@@ -5,98 +5,178 @@ Create  : 2026-04-07
 Description :
     문서(정규/임시) 및 텍스트 청크의 데이터베이스 입출력(CRUD) 로직을 담당합니다.
     - 유료 회원의 임시 시방서 등록 및 S3 경로 관리
-    - PostgreSQL INTERVAL을 활용한 임시 문서의 1개월 자동 파기(Expiration) 설정
-    - 다형성 참조(Polymorphic Reference)를 위한 document_chunks의 메타데이터 기반 출처 기록
-    - 대규모 벡터 데이터(embedding) 및 텍스트 조각의 트랜잭션 처리
+    - PostgreSQL INTERVAL을 활용한 임시 문서의 자동 파기(Expiration) 설정
+    - AsyncSession 전용 (FastAPI get_db와 동일 세션)
 
 Modification History :
     - 2026-04-06 (김지우) : 초기 구조 생성
     - 2026-04-07 (김지우) : DB 구조에 따른 코드 수정
+    - 2026-04-21 (김지우) : Session → AsyncSession 전환 (execute/commit await)
 """
-from sqlalchemy.orm import Session
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List
 
-def create_temp_document(
-    db: Session, 
-    org_id: str, 
-    device_id: str, 
-    file_name: str, 
-    storage_url: str, 
-    comment: str, 
-    retention_months: int 
+
+async def create_temp_document(
+    db: AsyncSession,
+    org_id: str,
+    device_id: str,
+    file_name: str,
+    storage_url: str,
+    comment: str | None,
+    retention_months: int,
 ):
     query = text("""
         INSERT INTO temp_documents (
-            org_id, device_id, file_name, storage_type, storage_url, 
+            org_id, device_id, file_name, temp_s3_url,
             comment, status, expires_at
         )
         VALUES (
-            :org_id, :device_id, :file_name, 's3', :storage_url, 
-            :comment, 'pending', NOW() + (:months || ' month')::INTERVAL
+            :org_id, :device_id, :file_name, :temp_s3_url,
+            :comment, 'pending', NOW() + make_interval(0, :months)
         )
         RETURNING id
     """)
-    
-    result = db.execute(query, {
-        "org_id": org_id,
-        "device_id": device_id,
-        "file_name": file_name,
-        "storage_url": storage_url,
-        "comment": comment,
-        "months": retention_months
-    })
-    db.commit()
-    return result.fetchone()[0]
+
+    result = await db.execute(
+        query,
+        {
+            "org_id": org_id,
+            "device_id": device_id,
+            "file_name": file_name,
+            "temp_s3_url": storage_url,
+            "comment": comment,
+            "months": retention_months,
+        },
+    )
+    row = result.fetchone()
+    await db.commit()
+    return row[0]
 
 
-def insert_document_chunk(
-    db: Session, 
-    doc_id: str, 
-    content: str, 
-    dense_vec: List[float], 
+async def insert_document_chunk(
+    db: AsyncSession,
+    doc_id: str,
+    content: str,
+    dense_vec: List[float],
     is_temp: bool,
-    chunk_index: int = 0
+    chunk_index: int = 0,
 ):
-    """
-    하이브리드 임베딩 데이터를 저장합니다. 
-    Sparse 파라미터 제거: search_vector(tsvector)는 DB에서 자동 생성됩니다.
-    """
     table_name = "temp_document_chunks" if is_temp else "document_chunks"
     id_column = "temp_document_id" if is_temp else "document_id"
-    
+
     query = text(f"""
         INSERT INTO {table_name} ({id_column}, chunk_index, content, dense_embedding)
         VALUES (:doc_id, :chunk_index, :content, :dense_vec)
     """)
-    
-    db.execute(query, {
-        "doc_id": doc_id,
-        "chunk_index": chunk_index,
-        "content": content,
-        "dense_vec": str(dense_vec)
-    })
-    db.commit()
+
+    await db.execute(
+        query,
+        {
+            "doc_id": doc_id,
+            "chunk_index": chunk_index,
+            "content": content,
+            "dense_vec": str(dense_vec),
+        },
+    )
+    await db.commit()
 
 
-def update_document_status(db: Session, doc_id: str, status: str, is_temp: bool = True):
+async def update_document_status(db: AsyncSession, doc_id: str, status: str, is_temp: bool = True):
     table = "temp_documents" if is_temp else "documents_s3"
     query = text(f"UPDATE {table} SET status = :status WHERE id = :doc_id")
-    db.execute(query, {"status": status, "doc_id": doc_id})
-    db.commit()
+    await db.execute(query, {"status": status, "doc_id": doc_id})
+    await db.commit()
 
 
-def get_temp_documents_list(db: Session, org_id: str):
+async def backfill_chunks_org_id(db: AsyncSession, doc_id: str, org_id: str):
+    """워커가 INSERT한 청크에 org_id를 백필합니다."""
     query = text("""
-        SELECT 
-            file_name, 
-            comment, 
-            created_at as reg_date, 
-            expires_at as delete_date 
-        FROM temp_documents 
-        WHERE org_id = :org_id 
+        UPDATE temp_document_chunks
+        SET org_id = :org_id
+        WHERE temp_document_id = :doc_id AND (org_id IS NULL OR org_id = '')
+    """)
+    await db.execute(query, {"org_id": org_id, "doc_id": doc_id})
+    await db.commit()
+
+
+async def get_temp_documents_list(db: AsyncSession, org_id: str) -> list[dict]:
+    query = text("""
+        SELECT id, file_name, comment, status,
+               created_at as reg_date, expires_at as delete_date,
+               temp_s3_url as storage_path
+        FROM temp_documents
+        WHERE org_id = :org_id
         ORDER BY created_at DESC
     """)
-    
-    result = db.execute(query, {"org_id": org_id})
-    return result.fetchall()
+    result = await db.execute(query, {"org_id": org_id})
+    return [dict(row._mapping) for row in result.mappings().all()]
+
+
+async def get_temp_document_org(db: AsyncSession, doc_id: str) -> str | None:
+    r = await db.execute(
+        text("SELECT org_id::text FROM temp_documents WHERE id = :id"),
+        {"id": doc_id},
+    )
+    row = r.fetchone()
+    return str(row[0]) if row else None
+
+
+async def list_temp_document_chunks_export(
+    db: AsyncSession,
+    doc_id: str,
+    org_id: str,
+    include_embedding: bool = False,
+) -> list[dict]:
+    """temp_document_chunks 조회(API 응답용). dense_embedding 기본 제외."""
+    base_cols = """
+        id::text AS id, temp_document_id::text AS temp_document_id, org_id::text AS org_id,
+        chunk_index, content, sparse_embedding, domain, category, doc_name,
+        effective_date, section_id, chunk_type
+    """
+    if include_embedding:
+        q = text(f"""
+            SELECT {base_cols}, dense_embedding::text AS dense_embedding
+            FROM temp_document_chunks
+            WHERE temp_document_id = :doc_id AND org_id = :org_id
+            ORDER BY chunk_index NULLS LAST, id
+        """)
+    else:
+        q = text(f"""
+            SELECT {base_cols}
+            FROM temp_document_chunks
+            WHERE temp_document_id = :doc_id AND org_id = :org_id
+            ORDER BY chunk_index NULLS LAST, id
+        """)
+    result = await db.execute(q, {"doc_id": doc_id, "org_id": org_id})
+    rows: list[dict] = []
+    for m in result.mappings().all():
+        d = dict(m)
+        ed = d.get("effective_date")
+        if ed is not None and hasattr(ed, "isoformat"):
+            d["effective_date"] = ed.isoformat()
+        rows.append(d)
+    return rows
+
+
+async def delete_temp_document(db: AsyncSession, doc_id: str):
+    """임시 문서 삭제 (CASCADE로 chunks도 함께 삭제)"""
+    await db.execute(text("DELETE FROM temp_documents WHERE id = :id"), {"id": doc_id})
+    await db.commit()
+
+
+async def extend_document_retention(db: AsyncSession, doc_id: str, extra_months: int):
+    """보관기간 연장 (기존 만료일에 월 추가)"""
+    await db.execute(
+        text("UPDATE temp_documents SET expires_at = expires_at + make_interval(0, :m) WHERE id = :id"),
+        {"m": extra_months, "id": doc_id},
+    )
+    await db.commit()
+
+
+async def delete_expired_documents(db: AsyncSession) -> int:
+    """만료된 임시 문서 일괄 삭제 (크론용). CASCADE로 chunks 자동 삭제. 삭제 건수 반환."""
+    result = await db.execute(text("DELETE FROM temp_documents WHERE expires_at < NOW()"))
+    await db.commit()
+    return result.rowcount or 0

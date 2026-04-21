@@ -18,7 +18,10 @@ Modification History :
 """
 
 from __future__ import annotations
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from sqlalchemy import text as _sa_text
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
@@ -125,7 +128,15 @@ class AgentService:
             "final_state": final_state
         }
 
-    async def chat(self, domain: AgentDomain, session_id: str, user_text: str) -> str:
+    async def chat(
+        self,
+        domain: AgentDomain,
+        session_id: str,
+        user_text: str,
+        *,
+        active_object_ids: list[str] | None = None,
+        cad_session_id: str | None = None,
+    ) -> str:
         if domain not in AGENT_DOMAINS:
             return "알 수 없는 도메인입니다."
 
@@ -141,29 +152,50 @@ class AgentService:
                 except Exception:
                     pass
 
+            # Redis/S3 도면 캐시 키는 CAD 추출 시점의 session_id (cad_interop)와 동일해야 함.
+            # 채팅 세션 ID(chat_sessions.id)와 다를 수 있음.
+            draw_cache_id = (cad_session_id or "").strip() or session_id
+
             drawing_data: dict = {}
-            if session_id:
+            if draw_cache_id:
                 try:
                     from backend.services.cad_service import cad_service
-                    drawing_data = await cad_service.get_drawing_data(session_id) or {}
+                    drawing_data = await cad_service.get_drawing_data(draw_cache_id) or {}
                 except Exception:
                     pass
 
+            if not drawing_data and draw_cache_id:
+                if (cad_session_id or "").strip():
+                    logger.warning(
+                        "[AgentService] Redis/S3에 drawing:%s 없음 (TTL 만료 또는 추출 실패)",
+                        draw_cache_id,
+                    )
+                else:
+                    logger.warning(
+                        "[AgentService] cad_session_id 비어 있음 → 채팅 세션 ID로 조회 중 (%s). "
+                        "CAD에서 추출/분석 완료 후에도 동일하면 UI에 도면 캐시 ID가 안 넘어온 상태입니다.",
+                        draw_cache_id,
+                    )
+
             graph = self._get_domain_graph(domain)
             
-            # ✨ [중요 수정] chat_state 내 키값을 스키마(schemas.py) 규격에 완벽히 동기화
             org_id = "unknown"
             device_id = "unknown"
-            s3_path = f"s3://{org_id}/{device_id}/cad/raw/{session_id}.json"
+            s3_path = (
+                f"s3://{org_id}/{device_id}/cad/raw/{draw_cache_id}.json"
+                if drawing_data
+                else None
+            )
 
             chat_state = {
                 "session_id": session_id or "unknown",
                 "org_id": org_id,
                 "device_id": device_id,
                 "current_phase": "INIT",
-                "user_query": user_text, # user_request -> user_query
+                "user_query": user_text,
                 "raw_drawing_data_path": s3_path,
-                "drawing_data": drawing_data, # 기존 호환성용 유지
+                "drawing_data": drawing_data,
+                "active_object_ids": list(active_object_ids or []),
                 "chat_history": [{"role": "user", "content": user_text}],
                 "messages": [("user", user_text)],
                 "retry_count": 0,
@@ -250,7 +282,8 @@ class AgentService:
         device_id = payload.get("device_id") or (state.get("runtime_meta") or {}).get("device_id") or "unknown"
         user_query = str(payload.get("message") or payload.get("user_request") or state.get("user_request") or "")
         
-        s3_path = f"s3://{org_id}/{device_id}/cad/raw/{session_id}.json"
+        drawing_data = payload.get("drawing_data") or state.get("drawing_data") or {}
+        s3_path = f"s3://{org_id}/{device_id}/cad/raw/{session_id}.json" if drawing_data else None
 
         # 2. 기존 상태(state)를 기반으로 새로운 딕셔너리 생성 (하위 호환성 유지)
         new_state = {**state}
@@ -261,13 +294,13 @@ class AgentService:
             "org_id": org_id,
             "device_id": device_id,
             "current_phase": "INIT",
-            "user_query": user_query,          # 👈 이름 수정 완료
-            "raw_drawing_data_path": s3_path,  # 👈 경로 기반 OOM 방지 완료
+            "user_query": user_query,
+            "raw_drawing_data_path": s3_path,
             
             # 기존 파이프라인 데이터 매핑
             "user_request": user_query, 
             "session_meta": {**(state.get("session_meta") or {}), "domain_type": domain},
-            "drawing_data": payload.get("drawing_data") or state.get("drawing_data") or {},
+            "drawing_data": drawing_data,
             "retrieved_laws": payload.get("retrieved_laws") or state.get("retrieved_laws") or [],
             "retrieved_specs": payload.get("retrieved_specs") or state.get("retrieved_specs") or [],
             "active_object_ids": list(payload.get("active_object_ids") or state.get("active_object_ids") or []),

@@ -28,6 +28,19 @@ from backend.services.agents.fire.sub.query import QueryAgent
 from backend.services.agents.fire.workflow_handler import FireWorkflowHandler
 from backend.services import llm_service
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
+from backend.services.payload_service import should_preserve_full_entities
+
+
+def _filter_entities_by_selection(drawing_data: dict, active_ids: list[str]) -> dict:
+    """active_object_ids가 있으면 해당 엔티티만 남기고, 없으면 전체 반환"""
+    if not active_ids:
+        return drawing_data
+    id_set = set(active_ids)
+    entities = drawing_data.get("entities") or drawing_data.get("elements") or []
+    filtered = [e for e in entities if e.get("handle") in id_set or e.get("id") in id_set]
+    if not filtered:
+        return drawing_data
+    return {**drawing_data, "entities": filtered}
 
 
 def _build_fire_context(payload: dict[str, Any]) -> dict[str, Any]:
@@ -35,6 +48,11 @@ def _build_fire_context(payload: dict[str, Any]) -> dict[str, Any]:
     도면 데이터 및 세션 정보를 바탕으로 소방 분석에 필요한 컨텍스트 객체를 생성합니다.
     """
     drawing_data = payload.get("drawing_data") or {}
+    active_ids = list(payload.get("active_object_ids") or [])
+
+    if active_ids and drawing_data and not should_preserve_full_entities(drawing_data):
+        drawing_data = _filter_entities_by_selection(drawing_data, active_ids)
+
     raw = payload.get("raw_layout_data")
     if raw is None:
         raw = json.dumps(drawing_data, ensure_ascii=False) if drawing_data else "{}"
@@ -48,6 +66,7 @@ def _build_fire_context(payload: dict[str, Any]) -> dict[str, Any]:
         "org_id": payload.get("org_id"),
         "spec_guid": payload.get("spec_guid"),
         "raw_layout_data": raw,
+        "active_object_ids": active_ids,
         "current_drawing_id": str(payload.get("current_drawing_id") or drawing_data.get("drawing_id") or ""),
         "mapping_table": payload.get("mapping_table"),
         "is_mapped": bool(payload.get("is_mapped", False) or payload.get("mapping_table")),
@@ -217,6 +236,7 @@ class FireAgent(BaseAgent):
                 "violations": violations,
                 "suggestions": [f["description"] for f in pending_fixes],
                 "referenced_laws": referenced_laws,
+                "final_message": assistant_response,
             },
             "pending_fixes": pending_fixes,
             "drawing_data": drawing_data,
