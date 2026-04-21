@@ -5,6 +5,8 @@ import useAgentStore from '../store/agentStore';
 const WS_URL = 'ws://localhost:8000/ws/ui';
 const PING_INTERVAL_MS = 25_000;
 const RECONNECT_DELAY_MS = 3_000;
+/** Redis `drawing:{id}` 키 — 팔레트 리마운트 후에도 USER_CHAT에서 복구 */
+export const LAST_CAD_SESSION_STORAGE_KEY = 'skn23_last_cad_session_id';
 
 export const useSocket = () => {
   const ws = useRef<WebSocket | null>(null);
@@ -60,7 +62,14 @@ export const useSocket = () => {
         case 'CAD_DATA_EXTRACTED': {
           const extractedIds = data.payload?.activeObjectIds || data.payload?.active_object_ids;
           if (extractedIds && Array.isArray(extractedIds)) setActiveObjectIds(extractedIds);
-          if (data.action === 'CAD_DATA_READY' && data.session_id) setCadSessionId(data.session_id);
+          if (data.action === 'CAD_DATA_READY' && data.session_id) {
+            setCadSessionId(data.session_id);
+            try {
+              localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, String(data.session_id));
+            } catch {
+              /* noop */
+            }
+          }
           break;
         }
 
@@ -83,6 +92,11 @@ export const useSocket = () => {
           }
           break;
         }
+
+        case 'DRAWING_EMPTY':
+          addMessage({ id: Date.now().toString(), sender: 'agent', text: '추출된 도면 데이터가 없습니다. 레이어가 켜져 있는지, 또는 선택된 객체가 유효한지 확인하세요.' });
+          setAnalyzing(false);
+          break;
 
         case 'ERROR':
           alert(`서버 에러: ${data.message}`);

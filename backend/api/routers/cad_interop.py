@@ -18,17 +18,41 @@ Modification History :
 import json
 import logging
 from typing import Any
+
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text as sa_text
 
 from backend.core.database import get_db
 from backend.core.socket_manager import manager
-from backend.core.redis_client import get_redis_client
-from backend.services.payload_service import normalize_drawing_data
+from backend.services.payload_service import (
+    CONTEXT_MODE_FULL,
+    CONTEXT_MODE_FULL_WITH_FOCUS,
+    normalize_drawing_data,
+)
 from backend.services.cad_service import cad_service
 
 router = APIRouter()
+
+
+class SelectionBroadcastIn(BaseModel):
+    """CAD에서 선택이 바뀔 때마다 UI의 activeObjectIds를 동기화."""
+
+    active_object_ids: list[str] = Field(default_factory=list)
+
+
+@router.post("/selection")
+async def broadcast_cad_selection(body: SelectionBroadcastIn):
+    """C# ImpliedSelectionChanged → React `CAD_SELECTION_CHANGED` (선택 해제 시 빈 배열)."""
+    await manager.send_to_group(
+        {
+            "action": "CAD_SELECTION_CHANGED",
+            "payload": {"active_object_ids": body.active_object_ids},
+        },
+        "ui",
+    )
+    return {"status": "success", "count": len(body.active_object_ids)}
 
 
 async def _resolve_org_device(
@@ -64,7 +88,8 @@ async def analyze_cad(
     """
     action = payload.get("action")
     raw_payload = payload.get("payload") or {}
-    cad_data = raw_payload.get("drawing_data") or raw_payload 
+    cad_data = raw_payload.get("drawing_data") or raw_payload
+    focus_raw = raw_payload.get("focus_drawing_data")
     active_object_ids = raw_payload.get("active_object_ids", [])
     session_id = payload.get("session_id")
 
@@ -77,6 +102,19 @@ async def analyze_cad(
         # 2. 데이터 정규화 (MTEXT 정리, 좌표 데이터 구조화 등)
         drawing_data = normalize_drawing_data({"cad_data": cad_data})
         entity_count = drawing_data.get("entity_count", 0)
+
+        # 전체 도면 + 선택 구간 스냅샷 동시 전송 시: LLM이 전체 맥락과 관심 영역을 비교·검토
+        if focus_raw:
+            focus_norm = normalize_drawing_data({"cad_data": focus_raw})
+            drawing_data["focus_extraction"] = focus_norm
+            drawing_data["context_mode"] = CONTEXT_MODE_FULL_WITH_FOCUS
+            fe_cnt = focus_norm.get("entity_count", 0)
+            logging.info(
+                f"[CAD Interop] full_with_focus: 전체 엔티티={entity_count}, "
+                f"focus 엔티티={fe_cnt}, active_handles={len(active_object_ids)}"
+            )
+        else:
+            drawing_data["context_mode"] = CONTEXT_MODE_FULL
 
         # 3. Redis 캐시는 즉시 저장 (agent/start가 drawing_data를 즉시 읽을 수 있도록)
         org_id    = raw_payload.get("org_id", "")
@@ -104,12 +142,20 @@ async def analyze_cad(
 
         # 4. React UI에 도면 수신 완료 알림 전송 (WebSocket)
         # UI는 이 신호를 받고 '분석 시작' 버튼을 활성화하거나 사용자에게 알립니다.
+        ws_payload: dict = {
+            "active_object_ids": active_object_ids,
+            "context_mode": drawing_data.get("context_mode", CONTEXT_MODE_FULL),
+        }
+        fe = drawing_data.get("focus_extraction")
+        if isinstance(fe, dict):
+            ws_payload["focus_entity_count"] = fe.get("entity_count", 0)
+
         await manager.send_to_group(
             {
                 "action": "CAD_DATA_READY",
                 "session_id": session_id,
                 "entity_count": entity_count,
-                "payload": {"active_object_ids": active_object_ids},
+                "payload": ws_payload,
             },
             "ui",
         )
@@ -273,16 +319,14 @@ async def debug_mapping_test(
 @router.get("/debug/drawing-stats/{session_id}")
 async def debug_drawing_stats(session_id: str):
     """
-    Redis 캐시된 도면 데이터의 엔티티 통계를 조회합니다.
-    분석 전에 도면 데이터가 올바르게 캐싱되었는지 확인용.
+    캐시된 도면 데이터의 엔티티 통계를 조회합니다 (Redis 또는 메모리 폴백).
     """
-    redis = get_redis_client()
-    drawing_raw = await redis.get(f"drawing:{session_id}")
-
-    if not drawing_raw:
-        raise HTTPException(status_code=404, detail=f"세션 '{session_id}'의 도면 데이터가 Redis에 없습니다.")
-
-    drawing = json.loads(drawing_raw)
+    drawing = await cad_service.get_drawing_data(session_id)
+    if not drawing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"세션 '{session_id}'의 도면 데이터가 캐시에 없습니다.",
+        )
     entities = drawing.get("entities") or drawing.get("elements") or []
 
     type_counts: dict[str, int] = {}

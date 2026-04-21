@@ -35,6 +35,7 @@ from backend.services.agents.electric.sub.retrieval.search import SearchAgent
 from backend.services.agents.electric.sub.retrieval.reranker import RerankerAgent
 from backend.services.agents.electric.sub.modification.planner import PlannerAgent
 from backend.services.agents.electric.sub.modification.solver import SolverAgent
+from backend.services.payload_service import should_preserve_full_entities
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +97,32 @@ async def query_node(state: ElectricAgentState) -> Dict[str, Any]:
 # 2. LangGraph 노드 함수들
 # ==========================================
 
+def _filter_entities_by_selection(drawing_data: dict, active_ids: list[str]) -> dict:
+    """active_object_ids가 있으면 해당 엔티티만 남기고, 없으면 전체 반환"""
+    if not active_ids:
+        return drawing_data
+    id_set = set(active_ids)
+    entities = drawing_data.get("entities") or drawing_data.get("elements") or []
+    filtered = [e for e in entities if e.get("handle") in id_set or e.get("id") in id_set]
+    if not filtered:
+        return drawing_data
+    return {**drawing_data, "entities": filtered}
+
+
 async def mapping_node(state: ElectricAgentState) -> Dict[str, Any]:
     """[Phase 1] 좌뇌: 물리적 매핑 및 전력 계통도 구축"""
-    raw_data = state.raw_drawing_data
-    
+    from backend.services.cad_service import cad_service
+
+    raw_data = await cad_service.get_drawing_data(state.session_id)
+    if not raw_data:
+        logger.error(f"[{state.session_id}] 도면 데이터 없음 — Redis/S3 캐시 확인 필요")
+        return {"current_phase": WorkflowPhase.MAPPED, "mapped_entities": []}
+
+    if state.active_object_ids and not should_preserve_full_entities(raw_data):
+        raw_data = _filter_entities_by_selection(raw_data, state.active_object_ids)
+
+    logger.info(f"[{state.session_id}] Node: MAPPING — entities={len(raw_data.get('entities', []))}")
+
     # 1. 매핑 및 토폴로지 분석
     mapping_result = await mapping_agent.execute(raw_data)
     equipments_dict = mapping_result.get("equipments", {})

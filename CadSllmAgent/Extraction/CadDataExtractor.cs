@@ -47,7 +47,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
+using CadSllmAgent.Services;
 using Autodesk.AutoCAD.DatabaseServices;
 using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
@@ -97,14 +99,26 @@ namespace CadSllmAgent.Extraction
                 var ed = doc.Editor;
                 PromptSelectionResult res = ed.SelectImplied();
 
+                List<string> broadcast = new List<string>();
+
                 if (res.Status == PromptStatus.OK && res.Value.Count > 0)
                 {
                     _cachedSelectionHandles.Clear();
                     foreach (ObjectId id in res.Value.GetObjectIds())
                     {
-                        _cachedSelectionHandles.Add(id.Handle.ToString());
+                        var h = id.Handle.ToString();
+                        _cachedSelectionHandles.Add(h);
+                        broadcast.Add(h);
                     }
                 }
+                else
+                {
+                    // 선택 해제 시 캐시·UI 카운트를 반드시 비움 (이전에 안 지워져 카운트가 고정되던 문제)
+                    _cachedSelectionHandles.Clear();
+                    broadcast.Clear();
+                }
+
+                _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(broadcast));
             }
             catch { }
         }

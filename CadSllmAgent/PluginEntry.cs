@@ -26,10 +26,25 @@ namespace CadSllmAgent
         public void Initialize()
         {
             MachineId = ReadMachineGuid();
+            AcApp.DocumentManager.DocumentActivated += OnDocumentActivated;
             AcApp.Idle += Application_Idle;
         }
 
-        public void Terminate() { }
+        public void Terminate()
+        {
+            AcApp.DocumentManager.DocumentActivated -= OnDocumentActivated;
+        }
+
+        private static void OnDocumentActivated(object? sender, DocumentCollectionEventArgs e)
+        {
+            try
+            {
+                var dir = TempSpecLinkService.GetActiveDwgDirectory();
+                if (!string.IsNullOrEmpty(dir))
+                    AgentPalette.SyncTempSpecLinkFromDisk(dir);
+            }
+            catch { }
+        }
 
         /// <summary>
         /// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid 에서

@@ -1,12 +1,4 @@
-"""
-File    : backend/services/storage_service.py
-Author  : 김지우
-Create  : 2026-04-13
-Description : 스케줄러를 활용한 임시 시방서 자동 삭제
-
-Modification History :
-    - 2026-04-13 (김지우) : 스케줄러를 활용한 임시 시방서 자동 삭제
-"""
+import asyncio
 import boto3
 from datetime import datetime, timedelta, timezone
 from backend.core.config import settings
@@ -19,26 +11,17 @@ def get_s3_client():
         region_name=settings.AWS_REGION
     )
 
-async def cleanup_expired_s3_objects():
-    """만료된 CAD 원본·분석 결과 파기 로직 (3일 TTL).
-
-    대상 경로 패턴:
-      - {org_id}/{device_id}/cad/raw/…
-      - {org_id}/{device_id}/cad/analyzed/…
-
-    S3는 prefix 단위 listing만 지원하므로 전체 목록을 스캔 후
-    경로에 '/cad/' 가 포함된 객체만 필터링합니다.
+def _scan_and_delete_sync(bucket: str, threshold: datetime) -> int:
+    """
+    Bug 8: 동기 boto3 블로킹 I/O를 별도 함수로 분리.
+    asyncio.to_thread()로 호출하여 이벤트 루프 블로킹을 방지합니다.
     """
     s3 = get_s3_client()
-    bucket = settings.AWS_S3_BUCKET_NAME
-    threshold = datetime.now(timezone.utc) - timedelta(days=3)
-
     expired = []
     paginator = s3.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket):
         for obj in page.get("Contents", []):
             key: str = obj["Key"]
-            # /cad/raw/ 또는 /cad/analyzed/ 경로만 삭제 대상
             if "/cad/raw/" in key or "/cad/analyzed/" in key:
                 if obj["LastModified"] < threshold:
                     expired.append({"Key": key})
@@ -52,3 +35,17 @@ async def cleanup_expired_s3_objects():
             )
         return len(expired)
     return 0
+
+async def cleanup_expired_s3_objects():
+    """만료된 CAD 원본·분석 결과 파기 로직 (3일 TTL).
+
+    대상 경로 패턴:
+      - {org_id}/{device_id}/cad/raw/…
+      - {org_id}/{device_id}/cad/analyzed/…
+
+    Bug 8 수정: boto3 동기 블로킹 호출을 asyncio.to_thread()로 래핑하여
+    FastAPI 이벤트 루프 블로킹을 방지합니다.
+    """
+    bucket = settings.AWS_S3_BUCKET_NAME
+    threshold = datetime.now(timezone.utc) - timedelta(days=3)
+    return await asyncio.to_thread(_scan_and_delete_sync, bucket, threshold)

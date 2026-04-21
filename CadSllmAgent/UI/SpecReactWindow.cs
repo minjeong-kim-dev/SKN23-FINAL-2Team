@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.Json;
 using System.Windows;
 using Microsoft.Web.WebView2.Wpf;
 using Microsoft.Web.WebView2.Core;
@@ -69,11 +70,22 @@ namespace CadSllmAgent.UI
                 _webView.CoreWebView2.WebMessageReceived += (s, args) =>
                 {
                     string message = args.TryGetWebMessageAsString();
-                    
                     if (message == "CLOSE_MODAL")
                     {
                         this.Close();
+                        return;
                     }
+                    try
+                    {
+                        using var doc = JsonDocument.Parse(message);
+                        if (!doc.RootElement.TryGetProperty("action", out var actionEl)) return;
+                        var action = actionEl.GetString();
+                        if (action == "TEMP_SPEC_SELECTION" && doc.RootElement.TryGetProperty("payload", out var payload))
+                            AgentPalette.HandleTempSpecSelectionPayload(payload);
+                        else if (action == "CLOSE_MODAL")
+                            this.Close();
+                    }
+                    catch { /* 레거시 비-JSON 메시지 무시 */ }
                 };
             }
             catch (Exception ex)

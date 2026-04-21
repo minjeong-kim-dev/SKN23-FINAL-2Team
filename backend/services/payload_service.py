@@ -10,6 +10,15 @@ Modification History :
 
 from typing import Any
 
+# C#에서 전체 + 선택 구간 동시 전송 시 cad_interop가 drawing_data에 설정
+CONTEXT_MODE_FULL = "full"
+CONTEXT_MODE_FULL_WITH_FOCUS = "full_with_focus"
+
+
+def should_preserve_full_entities(drawing_data: dict[str, Any]) -> bool:
+    """전체 맥락 유지(선택으로 entities 축소하지 않음)."""
+    return drawing_data.get("context_mode") == CONTEXT_MODE_FULL_WITH_FOCUS
+
 
 def normalize_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
     normalized_payload = dict(payload)

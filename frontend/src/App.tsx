@@ -3,17 +3,13 @@
  * Author      : 김지우, 김다빈
  * Create      : 2026-03-31
  * Modified    :
- *  2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가) 
- *  2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가)
- */
-/*
- * File        : frontend/src/App.tsx
- * Author      : 김지우, 김다빈
- * Modified    : 2026-04-18 (수정 승인 시 DB 영구 저장 로직 추가)
+ *  2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가
+ *  2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가
+ *  2026-04-21 (Antigravity) : 부분 추출 및 수정 로직 일관성 개선
  */
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { useSocket } from "./hooks/useSocket";
+import { useSocket, LAST_CAD_SESSION_STORAGE_KEY } from "./hooks/useSocket";
 import { useAgentStore } from "./store/agentStore";
 import {
   fetchSessionList,
@@ -57,7 +53,8 @@ function ChatApp() {
   const { sendMessage, isConnected } = useSocket();
   const {
     messages: chat, reviewResults: violations, isAnalyzing: reviewing, setAnalyzing,
-    addMessage, setMessages, clearResults, activeObjectIds, selectedSpecIds, cadEvent,
+    addMessage, setMessages, clearResults, activeObjectIds, selectedSpecIds, selectedTempSpecIds,
+    setSelectedTempSpecIds, cadEvent,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -126,6 +123,26 @@ function ChatApp() {
           localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
           sendSessionInfoToCSharp();
         }
+        if (msg.action === "TEMP_SPEC_LINK_LOADED" && Array.isArray(msg.payload?.documents)) {
+          const org = localStorage.getItem("skn23_org_id") || "";
+          const payloadOrg = msg.payload.org_id as string | undefined;
+          if (payloadOrg && org && payloadOrg !== org) return;
+          const ids = (msg.payload.documents as { temp_document_id?: string }[])
+            .map((d) => d.temp_document_id)
+            .filter((id): id is string => !!id);
+          setSelectedTempSpecIds(ids);
+        }
+        // C# /analyze 성공 직후 — WS CAD_DATA_READY 미수신 시에도 Redis drawing:{id} 와 채팅 연동
+        if (msg.action === "CAD_ANALYZE_COMPLETE" && msg.session_id) {
+          const id = String(msg.session_id).trim();
+          if (id) {
+            console.log("[App] C# CAD_ANALYZE_COMPLETE -> setCadSessionId:", id);
+            useAgentStore.getState().setCadSessionId(id);
+            try {
+              localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, id);
+            } catch { /* noop */ }
+          }
+        }
       } catch { }
     };
     if (window.chrome?.webview) {
@@ -136,7 +153,7 @@ function ChatApp() {
       sendSessionInfoToCSharp();
     }
     return () => window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
-  }, [openAgent]);
+  }, [openAgent, setSelectedTempSpecIds]);
 
   const pickSession = useCallback(async (sid: string) => {
     setSessionId(sid); clearResults(); setResolved(new Set()); setActiveTab("chat");
@@ -169,8 +186,24 @@ function ChatApp() {
     const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
     const chatDomain = domainMap[agent] || "pipe";
 
-    sendMessage("USER_CHAT", { text: txt, domain: chatDomain, session_id: sid });
-  }, [sessionId, agent, dwg, sendMessage, addMessage]);
+    let cadSid = (cadEvent?.sessionId || "").trim();
+    if (!cadSid) {
+      try {
+        cadSid = (localStorage.getItem(LAST_CAD_SESSION_STORAGE_KEY) || "").trim();
+      } catch {
+        cadSid = "";
+      }
+    }
+
+    sendMessage("USER_CHAT", {
+      text: txt,
+      domain: chatDomain,
+      session_id: sid,
+      active_object_ids: activeObjectIds,
+      // Redis drawing:{cad_session_id} — 메모리 cadEvent 없을 때 localStorage 백업
+      cad_session_id: cadSid,
+    });
+  }, [sessionId, agent, dwg, isConnected, sendMessage, addMessage, activeObjectIds, cadEvent?.sessionId]);
 
   const pushAgent = (txt: string) => addMessage({ id: Date.now().toString(), sender: "agent", text: txt });
 
@@ -191,19 +224,21 @@ function ChatApp() {
       reviewMode: mode,
       userPrompt: prompt,
       specDocumentIds: selectedSpecIds,
+      tempSpecIds: selectedTempSpecIds,
       orgId: localStorage.getItem("skn23_org_id") || "",
     }).catch(() => {
       pushAgent("분석 요청 중 오류가 발생했습니다.");
       setAnalyzing(false);
     });
-  }, [cadEvent]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [cadEvent, sessionId, activeObjectIds, selectedSpecIds, selectedTempSpecIds, setAnalyzing]); 
 
   const startReview = () => {
     if (!isApiRegistered()) { setShowApiAlert(true); return; }
     if (reviewing) return;
     const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
     const domainCode = domainMap[agent] || "elec";
-    const mode = selectedSpecIds.length > 0 ? "HYBRID" : "KEC_ONLY";
+    const hasSpecs = selectedSpecIds.length > 0 || selectedTempSpecIds.length > 0;
+    const mode = hasSpecs ? "HYBRID" : "KEC_ONLY";
 
     // 파라미터 저장 → CAD_DATA_READY 수신 시 실행됨
     pendingReviewRef.current = { domain: domainCode, mode, prompt: input };

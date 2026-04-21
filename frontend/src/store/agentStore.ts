@@ -34,7 +34,7 @@ interface AgentState {
   reviewResults: AnnotatedEntity[];
   activeObjectIds: string[];
   selectedSpecIds: string[];
-  // CAD_DATA_READY 수신 시마다 ts가 갱신되어 useEffect가 항상 재실행됨
+  selectedTempSpecIds: string[];
   cadEvent: { sessionId: string; ts: number } | null;
 
   addMessage: (msg: Message) => void;
@@ -43,6 +43,7 @@ interface AgentState {
   setReviewResults: (data: { annotated_entities: AnnotatedEntity[] }) => void;
   setActiveObjectIds: (ids: string[]) => void;
   setSelectedSpecIds: (ids: string[]) => void;
+  setSelectedTempSpecIds: (ids: string[]) => void;
   setCadSessionId: (id: string) => void;
   clearResults: () => void;
 }
@@ -59,6 +60,7 @@ export const useAgentStore = create<AgentState>((set) => ({
   reviewResults: [],
   activeObjectIds: [],
   selectedSpecIds: [],
+  selectedTempSpecIds: [],
   cadEvent: null,
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
@@ -68,6 +70,7 @@ export const useAgentStore = create<AgentState>((set) => ({
     set({ reviewResults: data.annotated_entities || [], isAnalyzing: false }),
   setActiveObjectIds: (ids) => set({ activeObjectIds: ids }),
   setSelectedSpecIds: (ids) => set({ selectedSpecIds: ids }),
+  setSelectedTempSpecIds: (ids) => set({ selectedTempSpecIds: ids }),
   setCadSessionId: (id) => set({ cadEvent: { sessionId: id, ts: Date.now() } }),
   clearResults: () => set({ reviewResults: [], isAnalyzing: false, activeObjectIds: [] }),
 }));

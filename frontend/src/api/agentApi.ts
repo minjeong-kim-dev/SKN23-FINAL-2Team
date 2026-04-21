@@ -10,6 +10,7 @@
  */
 
 import axios from 'axios';
+import { getAgentApiHeaders } from '../utils/documentApiAuth';
 
 // ----------------------------------------------------------------------
 // 1. Type Definitions (API 규격)
@@ -21,6 +22,7 @@ export interface AgentReviewRequest {
   domain: string;
   activeObjectIds: string[];
   specDocumentIds?: string[];
+  tempSpecIds?: string[];
   reviewMode: 'KEC_ONLY' | 'HYBRID';
   userPrompt?: string;
   orgId?: string;
@@ -60,12 +62,15 @@ export const agentApi = {
         domain: payload.domain,
         active_object_ids: payload.activeObjectIds,
         spec_document_ids: payload.specDocumentIds,
+        temp_spec_ids: payload.tempSpecIds,
         review_mode: payload.reviewMode,
         user_prompt: payload.userPrompt,
         org_id: orgId,
         machine_id: machineId,
       };
-      const response = await axios.post<AgentReviewResponse>(`${BASE_URL}/start`, serverPayload);
+      const response = await axios.post<AgentReviewResponse>(`${BASE_URL}/start`, serverPayload, {
+        headers: { ...getAgentApiHeaders() },
+      });
       return response.data;
     } catch (error) {
       console.error('에이전트 실행 요청 실패:', error);
@@ -76,7 +81,9 @@ export const agentApi = {
   /** 사용자가 승인한 수정 사항을 DB에 영구 저장 */
   confirmFixes: async (payload: FixConfirmRequest): Promise<any> => {
     try {
-      const response = await axios.post(`${BASE_URL}/fixes/confirm`, payload);
+      const response = await axios.post(`${BASE_URL}/fixes/confirm`, payload, {
+        headers: { ...getAgentApiHeaders() },
+      });
       return response.data;
     } catch (error) {
       console.error('수정 상태 DB 저장 실패:', error);
@@ -87,7 +94,9 @@ export const agentApi = {
   /** 에이전트 실행 강제 중단 */
   cancelReview: async (jobId: string): Promise<void> => {
     try {
-      await axios.post(`${BASE_URL}/cancel/${jobId}`);
+      await axios.post(`${BASE_URL}/cancel/${jobId}`, undefined, {
+        headers: { ...getAgentApiHeaders() },
+      });
     } catch (error) {
       console.error('에이전트 실행 취소 실패:', error);
       throw error;
@@ -97,7 +106,9 @@ export const agentApi = {
   /** 시방서 기반 AI 체크리스트 자동 생성 */
   generateChecklist: async (payload: ChecklistRequest): Promise<any> => {
     try {
-      const response = await axios.post(`${BASE_URL}/checklist/generate`, payload);
+      const response = await axios.post(`${BASE_URL}/checklist/generate`, payload, {
+        headers: { ...getAgentApiHeaders() },
+      });
       return response.data;
     } catch (error) {
       console.error('체크리스트 생성 요청 실패:', error);

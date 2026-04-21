@@ -7,6 +7,7 @@ using Autodesk.AutoCAD.Windows;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using CadSllmAgent.Services;
 
 namespace CadSllmAgent.UI
 {
@@ -116,6 +117,11 @@ namespace CadSllmAgent.UI
                                     PluginEntry.OrgId    = p.TryGetProperty("org_id",    out var o) ? (o.GetString() ?? "") : "";
                                     PluginEntry.DeviceId = p.TryGetProperty("device_id", out var d) ? (d.GetString() ?? "") : "";
                                     Log($"[CAD-Agent] SESSION_INFO 수신 → OrgId={PluginEntry.OrgId}, DeviceId={PluginEntry.DeviceId}");
+                                }
+                                else if (action == "TEMP_SPEC_SELECTION")
+                                {
+                                    var payload = doc.RootElement.GetProperty("payload");
+                                    HandleTempSpecSelectionPayload(payload);
                                 }
                             }
                             catch (System.Exception ex)
@@ -248,6 +254,42 @@ namespace CadSllmAgent.UI
         {
             try { _webView?.CoreWebView2?.PostWebMessageAsString(json); }
             catch (System.Exception ex) { Log($"[PostMessage 오류]: {ex.Message}"); }
+        }
+
+        /// <summary>시방서 모달 등에서 연동 메타 수신 시 DWG 폴더에 기록 후 팔레트 React에 브로드캐스트.</summary>
+        public static void HandleTempSpecSelectionPayload(System.Text.Json.JsonElement payload)
+        {
+            try
+            {
+                var dwgDir = TempSpecLinkService.GetActiveDwgDirectory();
+                if (!string.IsNullOrEmpty(dwgDir))
+                    TempSpecLinkService.WriteLinkJson(dwgDir, payload.GetRawText());
+                var msg = "{\"action\":\"TEMP_SPEC_LINK_LOADED\",\"payload\":" + payload.GetRawText() + "}";
+                PostMessage(msg);
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[TEMP_SPEC_SELECTION 처리 오류]: {ex.Message}");
+            }
+        }
+
+        /// <summary>디스크의 link.json을 읽어 팔레트 React에 전달 (도면 전환 시).</summary>
+        public static void SyncTempSpecLinkFromDisk(string? dwgDir = null)
+        {
+            try
+            {
+                dwgDir ??= TempSpecLinkService.GetActiveDwgDirectory();
+                if (string.IsNullOrEmpty(dwgDir)) return;
+                var json = TempSpecLinkService.ReadLinkJson(dwgDir);
+                if (string.IsNullOrEmpty(json)) return;
+                var trimmed = json.Trim();
+                if (!trimmed.StartsWith("{")) return;
+                PostMessage("{\"action\":\"TEMP_SPEC_LINK_LOADED\",\"payload\":" + trimmed + "}");
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[SyncTempSpecLinkFromDisk 오류]: {ex.Message}");
+            }
         }
 
         private static void Log(string msg) =>

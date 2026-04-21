@@ -18,6 +18,7 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 import asyncio
 import logging
+import threading
 import torch
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
@@ -108,7 +109,23 @@ def _load_reranker() -> _Qwen3Reranker | None:
         logging.warning("[vector_service] Qwen3-Reranker 로드 실패, rerank 비활성화: %s", e)
         return None
 
-_reranker_model = _load_reranker()
+
+_reranker_model: _Qwen3Reranker | None = None
+_reranker_attempted: bool = False
+_reranker_lock = threading.Lock()
+
+
+def _get_reranker() -> _Qwen3Reranker | None:
+    """첫 rerank 호출 시에만 HF/로컬 캐시에서 로드 (시동 시 경고·네트워크 시도 방지)."""
+    global _reranker_model, _reranker_attempted
+    if _reranker_attempted:
+        return _reranker_model
+    with _reranker_lock:
+        if _reranker_attempted:
+            return _reranker_model
+        _reranker_model = _load_reranker()
+        _reranker_attempted = True
+        return _reranker_model
 
 # ──────────────────────────────────────────────
 # Dense 임베딩 생성 (Sparse 기능 제거)
@@ -133,16 +150,13 @@ async def get_embedding(text: str) -> list[float]:
 # ──────────────────────────────────────────────
 
 async def search_temp_chunks(
-    db: AsyncSession, query_vector: list, spec_guid: str, org_id: str, limit: int = 5
+    db: AsyncSession, query_vector: list, spec_guid: str | None, org_id: str, limit: int = 5
 ) -> list[TempDocumentChunk]:
-    query = (
-        select(TempDocumentChunk)
-        .where(TempDocumentChunk.org_id == org_id)
-        .where(TempDocumentChunk.temp_document_id == spec_guid)
-        .order_by(TempDocumentChunk.dense_embedding.cosine_distance(query_vector))
-        .limit(limit)
-    )
-    result = await db.execute(query)
+    q = select(TempDocumentChunk).where(TempDocumentChunk.org_id == org_id)
+    if spec_guid:
+        q = q.where(TempDocumentChunk.temp_document_id == spec_guid)
+    q = q.order_by(TempDocumentChunk.dense_embedding.cosine_distance(query_vector)).limit(limit)
+    result = await db.execute(q)
     return result.scalars().all()
 
 
@@ -170,26 +184,32 @@ async def search_permanent_chunks(
 async def search_temp_chunks_lexical(
     db: AsyncSession,
     query: str,
-    spec_guid: str,
+    spec_guid: str | None,
     org_id: str,
     limit: int = 5,
 ) -> list[TempDocumentChunk]:
     """tsvector(키워드) 및 pg_trgm(오타/유사도) 기반 임시 청크 검색"""
-    stmt = text("""
+    where_clauses = [
+        "c.org_id = :org_id",
+        "(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query)",
+    ]
+    params: dict = {"query": query, "org_id": org_id, "limit": limit}
+
+    if spec_guid:
+        where_clauses.append("c.temp_document_id = :spec_guid")
+        params["spec_guid"] = spec_guid
+
+    where_sql = " AND ".join(where_clauses)
+    stmt = text(f"""
         SELECT c.id,
                (ts_rank_cd(c.search_vector, websearch_to_tsquery('simple', :query)) +
                 COALESCE(similarity(c.section_id, :query), 0)) AS lexical_score
         FROM temp_document_chunks c
-        WHERE c.org_id = :org_id
-          AND c.temp_document_id = :spec_guid
-          AND (c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query)
+        WHERE {where_sql}
         ORDER BY lexical_score DESC
         LIMIT :limit
     """)
-    result = await db.execute(
-        stmt,
-        {"query": query, "org_id": org_id, "spec_guid": spec_guid, "limit": limit},
-    )
+    result = await db.execute(stmt, params)
     rows = result.fetchall()
 
     if not rows:
@@ -274,8 +294,8 @@ def _rrf_merge(
 async def hybrid_search_temp_chunks(
     db: AsyncSession,
     query: str,
-    spec_guid: str,
-    org_id: str,
+    spec_guid: str | None = None,
+    org_id: str = "",
     limit: int = 5,
 ) -> list[TempDocumentChunk]:
     dense_vec = await get_embedding(query)
@@ -312,13 +332,14 @@ async def rerank_chunks(query: str, chunks: list, limit: int) -> list:
 async def _rerank(query: str, chunks: list, limit: int) -> list:
     if not chunks:
         return chunks
-    if _reranker_model is None:
+    model = _get_reranker()
+    if model is None:
         return chunks[:limit]
 
     pairs = [[query, chunk.content] for chunk in chunks]
 
     def _score() -> list[float]:
-        return _reranker_model.compute_score(pairs, normalize=True)
+        return model.compute_score(pairs, normalize=True)
 
     try:
         scores = await asyncio.to_thread(_score)
@@ -350,8 +371,8 @@ async def hybrid_search_permanent_chunks_with_rerank(
 async def hybrid_search_temp_chunks_with_rerank(
     db: AsyncSession,
     query: str,
-    spec_guid: str,
-    org_id: str,
+    spec_guid: str | None = None,
+    org_id: str = "",
     rrf_limit: int = 20,
     final_limit: int = 5,
 ) -> list[TempDocumentChunk]:

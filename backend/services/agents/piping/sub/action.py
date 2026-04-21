@@ -15,44 +15,48 @@ import logging
 from backend.services.llm_service import generate_answer
 
 
+from backend.services.agents.piping.sub.review.parser import ParserAgent
+
 class ActionAgent:
+    def __init__(self):
+        self.parser = ParserAgent()
+
     async def analyze_and_fix(self, context: dict, domain: str = "pipe") -> dict:
         """
-        선택된 객체(active_object_ids)를 전체 도면 + 법규와 비교해 수정 명령을 생성합니다.
-
-        context 필수 키:
-            active_object_ids : 선택된 handle 목록 (없으면 전체 도면 대상)
-            drawing_data      : 전체 도면 dict (entities 포함)
-            retrieved_laws    : 법규 검색 결과 리스트
+        선택된 객체(active_object_ids) 또는 포커스 영역을 정규화하여 분석하고 수정 명령을 생성합니다.
         """
         active_ids = set(context.get("active_object_ids") or [])
+        raw_layout = context.get("raw_layout_data") or "{}"
+        mapping_table = context.get("mapping_table")
 
+        # 1. 도면 데이터 정규화 (ComplianceAgent와 일관성 확보)
+        parsed_result = self.parser.parse(raw_layout, mapping_table=mapping_table)
+        all_elements = parsed_result.get("elements") or []
+
+        # 2. 분석 대상 필터링
+        # context_mode가 focus이거나 active_object_ids가 있는 경우 해당 요소들만 분석
         drawing_data = context.get("drawing_data") or {}
-        if not drawing_data:
-            raw = context.get("raw_layout_data") or "{}"
-            try:
-                drawing_data = json.loads(raw) if isinstance(raw, str) else raw
-            except Exception:
-                drawing_data = {}
-
-        all_entities = (
-            drawing_data.get("entities")
-            or drawing_data.get("elements")
-            or []
-        )
+        is_focus_mode = drawing_data.get("context_mode") == "full_with_focus"
 
         if active_ids:
-            selected    = [e for e in all_entities if e.get("handle") in active_ids]
-            surrounding = [e for e in all_entities if e.get("handle") not in active_ids]
+            # 명시적 선택 핸들 우선
+            selected    = [e for e in all_elements if e.get("handle") in active_ids]
+            surrounding = [e for e in all_elements if e.get("handle") not in active_ids]
+        elif is_focus_mode:
+            # 포커스 영역 전체 대상
+            selected    = all_elements
+            surrounding = [] # 포커스 모드에서는 영역 밖 컨텍스트 생략 (노이즈 방지)
         else:
-            selected    = all_entities
+            # 전체 도면
+            selected    = all_elements
             surrounding = []
 
         if not selected:
+            logging.info("[ActionAgent] 분석 대상 없음 (active_ids=%s, count=%d)", active_ids, len(all_elements))
             return {
-                "analysis": "선택된 객체가 없습니다.",
+                "analysis": "분석할 수 있는 선택 객체가 없습니다.",
                 "fixes": [],
-                "message": "수정할 객체를 AutoCAD에서 선택한 후 다시 시도하세요."
+                "message": "수정할 객체를 AutoCAD에서 선택하거나 범위에 포함시킨 후 다시 시도하세요."
             }
 
         retrieved_laws = context.get("retrieved_laws") or []
@@ -69,45 +73,47 @@ class ActionAgent:
         }.get(domain, "관련 법규 기준")
 
         system_prompt = f"""당신은 {domain_hint} 전문 CAD 도면 수정 엔지니어입니다.
-[선택된 객체]를 [주변 도면]과 [법규 기준]에 비추어 분석하고,
-수정이 필요한 항목에 대해 구체적인 수정 명령을 생성하세요.
+[검토 대상 객체]를 [법규 기준]에 비추어 분석하고, 수정이 필요한 항목에 대해 구체적인 수정 명령을 생성하세요.
 
 규칙:
-- handle 값은 반드시 입력받은 객체의 handle 을 그대로 사용하세요. 절대 만들지 마세요.
+- handle 값은 입력받은 데이터를 기반으로 정확히 매칭하세요.
 - 수정이 불필요한 객체는 fixes 에 포함하지 마세요.
-- auto_fix.type 은 DrawingPatcher 지원 타입만 사용하세요:
-  MOVE | DELETE | LAYER | ATTRIBUTE | TEXT_CONTENT | TEXT_HEIGHT |
-  COLOR | LINETYPE | LINEWEIGHT | ROTATE | SCALE | GEOMETRY
+- auto_fix.type 및 상세 필드는 C# DrawingPatcher 규격을 엄격히 준수하세요:
+  * LAYER: {{"type": "LAYER", "new_layer": "레이어명"}}
+  * MOVE: {{"type": "MOVE", "delta_x": 상대X, "delta_y": 상대Y}}
+  * ATTRIBUTE: {{"type": "ATTRIBUTE", "attribute_tag": "태그명", "new_value": "새값"}}
+  * TEXT_CONTENT: {{"type": "TEXT_CONTENT", "new_text": "내용"}}
+  * TEXT_HEIGHT: {{"type": "TEXT_HEIGHT", "new_height": 높이}}
+  * COLOR: {{"type": "COLOR", "new_color": ACI번호}}
+  * ROTATE: {{"type": "ROTATE", "angle": 각도(도), "base_x": X, "base_y": Y}}
+  * SCALE: {{"type": "SCALE", "scale_x": 배율, "base_x": X, "base_y": Y}}
+  * DELETE | LINETYPE | LINEWEIGHT | GEOMETRY
 
 [출력 JSON 스키마]
 {{
-  "analysis": "선택 객체 분석 요약 (한국어)",
+  "analysis": "객체별 분석 요약 (한국어)",
   "fixes": [
     {{
-      "handle":   "원본 handle 그대로",
-      "type":     "entity 타입 (LINE/BLOCK/MTEXT 등)",
-      "layer":    "현재 레이어",
+      "handle":   "원본 handle",
+      "type":     "객체 타입",
       "reason":   "수정 이유",
-      "action":   "LAYER|MOVE|DELETE|...",
-      "auto_fix": {{
-        "type":      "LAYER",
-        "new_layer": "P-PIPE"
-      }}
+      "action":   "수정 종류 (LAYER, MOVE 등)",
+      "auto_fix": {{ "type": "MOVE", "delta_x": 100, "delta_y": 0 }}
     }}
   ],
-  "message": "사용자에게 보여줄 요약 메시지"
+  "message": "사용자 요약 메시지"
 }}"""
 
-        user_prompt = f"""[선택된 객체 ({len(selected)}개)]:
+        user_prompt = f"""[검토 대상 객체 ({len(selected)}개)]:
 {json.dumps(selected, ensure_ascii=False, indent=2)}
 
-[주변 도면 컨텍스트 (참고용, 최대 15개)]:
-{json.dumps(surrounding[:15], ensure_ascii=False, indent=2)}
+[주변 참고 컨텍스트]:
+{json.dumps(surrounding[:10], ensure_ascii=False, indent=2) if surrounding else "없음"}
 
 [{domain_hint}]:
 {law_text}
 
-선택된 객체들이 법규 및 주변 도면과 비교해 수정이 필요한지 판단하고 수정 명령을 JSON으로 출력하세요."""
+대상 객체들이 법규에 비추어 수정이 필요한지 판단하고 수정 명령을 JSON으로 출력하세요."""
 
         try:
             result = await generate_answer(

@@ -24,10 +24,11 @@ class SearchAgent:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def execute(self, query: str, org_id: str, limit: int = 5) -> list[dict]:
+    async def execute(self, query: str, org_id: str, spec_guid: str | None = None, limit: int = 5) -> list[dict]:
         """
         전기 도메인 하이브리드 검색 (표준 규정 + 현장 임시 시방서 병합)
         :param org_id: 테넌트 격리를 위한 고객사 고유 ID
+        :param spec_guid: 특정 임시 시방서 ID (None이면 org 전체 검색)
         """
         chunks_all = []
 
@@ -58,6 +59,7 @@ class SearchAgent:
                 temp_results = await vector_service.hybrid_search_temp_chunks(
                     self.db,
                     query,
+                    spec_guid=spec_guid,
                     org_id=org_id,
                     limit=limit,
                 )

@@ -85,7 +85,11 @@ PIPING_SUB_AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "get_cad_entity_info",
-            "description": "CAD 도면에서 특정 handle의 엔티티 정보를 조회합니다.",
+            "description": (
+                "CAD 도면에서 특정 handle의 엔티티 정보를 상세 조회합니다. "
+                "반드시 context에 존재하는 실제 handle 값을 입력하세요. "
+                "추측하거나 '선의 핸들값을 입력하세요'와 같은 플레이스홀더를 넣지 마세요."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

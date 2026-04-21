@@ -102,3 +102,11 @@ class S3Manager:
     async def upload_file_async(self, s3_key: str, file_obj: UploadFile, use_kms: bool = False) -> str:
         """비동기 파일 업로드 래퍼"""
         return await asyncio.to_thread(self._upload_file_sync, s3_key, file_obj, use_kms)
+
+    def generate_presigned_url(self, s3_key: str, expiration: int = 600) -> str:
+        """RunPod 워커가 PDF를 다운로드할 수 있도록 임시 HTTPS URL 생성 (기본 10분)"""
+        return self.s3_client.generate_presigned_url(
+            'get_object',
+            Params={'Bucket': self.bucket_name, 'Key': s3_key},
+            ExpiresIn=expiration,
+        )
