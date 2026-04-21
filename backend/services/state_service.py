@@ -250,6 +250,46 @@ async def confirm_pending_fixes(
     return await load_confirmed_fixes(db, session_id)
 
 
+async def apply_single_fix(db: AsyncSession, session_id: str, fix_id: str) -> None:
+    """단일 fix를 APPLIED 상태로 변경합니다."""
+    await db.execute(
+        text("""
+            UPDATE review_results
+            SET status = 'APPLIED', updated_at = NOW()
+            WHERE session_id = :session_id AND id = :fix_id
+        """),
+        {"session_id": session_id, "fix_id": fix_id},
+    )
+    await db.commit()
+
+
+async def apply_all_pending(db: AsyncSession, session_id: str) -> int:
+    """세션의 모든 PENDING fix를 APPLIED로 변경합니다. 변경된 행 수 반환."""
+    result = await db.execute(
+        text("""
+            UPDATE review_results
+            SET status = 'APPLIED', updated_at = NOW()
+            WHERE session_id = :session_id AND status = 'PENDING'
+        """),
+        {"session_id": session_id},
+    )
+    await db.commit()
+    return result.rowcount
+
+
+async def reject_single_fix(db: AsyncSession, session_id: str, fix_id: str) -> None:
+    """단일 fix를 REJECTED 상태로 변경합니다."""
+    await db.execute(
+        text("""
+            UPDATE review_results
+            SET status = 'REJECTED', updated_at = NOW()
+            WHERE session_id = :session_id AND id = :fix_id
+        """),
+        {"session_id": session_id, "fix_id": fix_id},
+    )
+    await db.commit()
+
+
 async def load_confirmed_fixes(db: AsyncSession, session_id: str) -> list:
     """CONFIRMED 상태 수정 항목을 불러옵니다 (ActionAgent 실행용)."""
     query = text(

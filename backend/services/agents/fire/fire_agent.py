@@ -259,3 +259,4 @@ class FireAgent(BaseAgent):
                 "proposed_fix": fix.get("proposed_fix"),
             })
         return result
+

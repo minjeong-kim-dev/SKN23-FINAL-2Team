@@ -1,4 +1,4 @@
-﻿/*
+/*
  * File    : CadSllmAgent/Services/ApiClient.cs
  * Author  : 김지우
  * Date : 2026-04-12
@@ -11,11 +11,12 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.Models;
-using CadSllmAgent.Extraction; // ✨ 추가: CadDataExtractor 사용
+using CadSllmAgent.Extraction;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
 {
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class ApiClient
     {
         private static readonly HttpClient _httpClient = new HttpClient
@@ -36,25 +37,26 @@ namespace CadSllmAgent.Services
 
             try
             {
-                // ✨ 1. 현재 도면에서 선택된 객체들의 Handle 추출
                 var activeIds = CadDataExtractor.GetActiveSelectionHandles();
 
-                // ✨ 2. Python 백엔드 규격에 맞게 payload 뎁스 구성
                 var requestBody = new
                 {
-                    session_id = Guid.NewGuid().ToString(), // 필요시 React가 발급한 Session ID 연동 고려
+                    session_id = Guid.NewGuid().ToString(),
                     action = "CAD_DATA_EXTRACTED",
-                    payload = new 
+                    payload = new
                     {
                         drawing_data = data,
-                        active_object_ids = activeIds // 추출된 ID 리스트 포함
+                        active_object_ids = activeIds,
+                        org_id     = PluginEntry.OrgId,
+                        device_id  = PluginEntry.DeviceId,
+                        machine_id = PluginEntry.MachineId,
                     }
                 };
 
                 string json = JsonSerializer.Serialize(requestBody, _jsonOptions);
                 var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-                ed?.WriteMessage("\n[CAD-Agent] AI 서버로 도면 데이터 전송 중...");
+                ed?.WriteMessage($"\n[CAD-Agent] AI 서버로 도면 데이터 전송 중... (MachineId: {PluginEntry.MachineId})");
 
                 var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content);
 

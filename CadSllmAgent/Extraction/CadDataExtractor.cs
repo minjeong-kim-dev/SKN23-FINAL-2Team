@@ -42,7 +42,6 @@
  *   - 2026-04-19 (김지우) : C# active_object_ids 추출 로직 추가
  */
 
-
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -60,7 +59,7 @@ namespace CadSllmAgent.Extraction
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class CadDataExtractor
     {
-        private const double MinBBoxArea = 0.01;
+        private const double MinBBoxDimension = 0.001;
         private const int MaxEntityCount = 1500;
 
         private static readonly HashSet<string> SupportedTypes = new(StringComparer.OrdinalIgnoreCase)
@@ -70,7 +69,51 @@ namespace CadSllmAgent.Extraction
             "SPLINE", "ELLIPSE", "SOLID", "HATCH", "MLEADER"
         };
 
-        // 선택된 객체의 Handle 목록을 추출합니다. (추가된 메서드)
+        private static HashSet<string> _cachedSelectionHandles = new(StringComparer.OrdinalIgnoreCase);
+        private static bool _eventHooked = false;
+
+        public static void HookSelectionEvents()
+        {
+            if (_eventHooked) return;
+            try
+            {
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc != null)
+                {
+                    doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
+                    _eventHooked = true;
+                }
+            }
+            catch { }
+        }
+
+        private static void OnImpliedSelectionChanged(object? sender, EventArgs e)
+        {
+            try
+            {
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc == null) return;
+
+                var ed = doc.Editor;
+                PromptSelectionResult res = ed.SelectImplied();
+
+                if (res.Status == PromptStatus.OK && res.Value.Count > 0)
+                {
+                    _cachedSelectionHandles.Clear();
+                    foreach (ObjectId id in res.Value.GetObjectIds())
+                    {
+                        _cachedSelectionHandles.Add(id.Handle.ToString());
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void ClearCachedSelection()
+        {
+            _cachedSelectionHandles.Clear();
+        }
+
         public static List<string> GetActiveSelectionHandles()
         {
             var doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -78,24 +121,29 @@ namespace CadSllmAgent.Extraction
 
             var ed = doc.Editor;
             PromptSelectionResult selectionResult = ed.SelectImplied();
-            var handles = new List<string>();
-
-            if (selectionResult.Status == PromptStatus.OK)
+            if (selectionResult.Status == PromptStatus.OK && selectionResult.Value.Count > 0)
             {
+                var handles = new List<string>();
                 using var tr = doc.Database.TransactionManager.StartTransaction();
                 foreach (ObjectId id in selectionResult.Value.GetObjectIds())
                 {
                     handles.Add(id.Handle.ToString());
                 }
                 tr.Commit();
+
+                _cachedSelectionHandles = new HashSet<string>(handles, StringComparer.OrdinalIgnoreCase);
+                return handles;
             }
 
-            return handles;
+            if (_cachedSelectionHandles.Count > 0)
+            {
+                ed.WriteMessage($"\n[CAD-Agent] 캐시된 선택 사용: {_cachedSelectionHandles.Count}개 객체\n");
+                return new List<string>(_cachedSelectionHandles);
+            }
+
+            return new List<string>();
         }
 
-        /// <summary>
-        /// 현재 선택된 객체만 추출합니다. 선택이 없으면 null을 반환합니다.
-        /// </summary>
         public static CadDrawingData? ExtractSelected()
         {
             var doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -104,13 +152,21 @@ namespace CadSllmAgent.Extraction
             var db = doc.Database;
             var ed = doc.Editor;
 
-            PromptSelectionResult selResult = ed.SelectImplied();
-            if (selResult.Status != PromptStatus.OK || selResult.Value.Count == 0)
-                return null;
-
             var selectedHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (ObjectId id in selResult.Value.GetObjectIds())
-                selectedHandles.Add(id.Handle.ToString());
+            PromptSelectionResult selResult = ed.SelectImplied();
+            if (selResult.Status == PromptStatus.OK && selResult.Value.Count > 0)
+            {
+                foreach (ObjectId id in selResult.Value.GetObjectIds())
+                    selectedHandles.Add(id.Handle.ToString());
+                _cachedSelectionHandles = new HashSet<string>(selectedHandles, StringComparer.OrdinalIgnoreCase);
+            }
+            else if (_cachedSelectionHandles.Count > 0)
+            {
+                selectedHandles = new HashSet<string>(_cachedSelectionHandles, StringComparer.OrdinalIgnoreCase);
+                ed.WriteMessage($"\n[CAD-Agent] 캐시된 선택 사용: {selectedHandles.Count}개 객체\n");
+            }
+
+            if (selectedHandles.Count == 0) return null;
 
             var result = new CadDrawingData { DrawingUnit = GetDrawingUnit(db) };
 
@@ -124,28 +180,38 @@ namespace CadSllmAgent.Extraction
                 layerState[lr.Name] = new[] { lr.IsOff, lr.IsFrozen };
             }
 
-            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
             foreach (ObjectId id in btr)
             {
-                if (!selectedHandles.Contains(id.Handle.ToString())) continue;
+                Entity? ent = null;
+                try
+                {
+                    if (!selectedHandles.Contains(id.Handle.ToString())) continue;
 
-                var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                if (ent == null) continue;
+                    ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                    if (ent == null) continue;
 
-                if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1])) continue;
+                    if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1])) continue;
 
-                var cadEnt = BuildCadEntity(tr, ent);
-                if (cadEnt == null) continue;
+                    var cadEnt = BuildCadEntity(tr, ent);
+                    if (cadEnt == null) continue;
 
-                result.Entities.Add(cadEnt);
+                    result.Entities.Add(cadEnt);
+                }
+                catch (Autodesk.AutoCAD.Runtime.Exception ex)
+                {
+                    string handleStr = ent != null ? ent.Handle.ToString() : id.Handle.ToString();
+                    string typeStr = ent != null ? ent.GetType().Name : "Unknown";
+                    ed.WriteMessage($"\n[EXT-SEL 예외 무시] 핸들: {handleStr}, 타입: {typeStr}, 사유: {ex.ErrorStatus}");
+                }
             }
 
             tr.Commit();
 
             result.EntityCount = result.Entities.Count;
-            result.LayerCount  = result.Layers.Count;
+            result.LayerCount = result.Layers.Count;
 
             ed.WriteMessage($"\n[EXT-SEL] 선택 추출 완료: {result.EntityCount}개 entity\n");
             return result;
@@ -153,10 +219,10 @@ namespace CadSllmAgent.Extraction
 
         public static CadDrawingData Extract()
         {
-            var sw  = Stopwatch.StartNew();
+            var sw = Stopwatch.StartNew();
             var doc = AcApp.DocumentManager.MdiActiveDocument;
-            var db  = doc.Database;
-            var ed  = doc.Editor;
+            var db = doc.Database;
+            var ed = doc.Editor;
 
             var result = new CadDrawingData
             {
@@ -174,35 +240,51 @@ namespace CadSllmAgent.Extraction
                 layerState[lr.Name] = new[] { lr.IsOff, lr.IsFrozen };
             }
 
-            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
             var layerCountMap = new Dictionary<string, int>();
-            var rawEntities   = new List<(CadEntity ent, double area)>();
+            var rawEntities = new List<(CadEntity ent, double area)>();
 
-            int skippedLayer = 0, skippedArea = 0;
+            int skippedLayer = 0, skippedArea = 0, errorCount = 0;
 
             foreach (ObjectId id in btr)
             {
-                var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                if (ent == null) continue;
-
-                if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1]))
-                { skippedLayer++; continue; }
-
-                var cadEnt = BuildCadEntity(tr, ent);
-                if (cadEnt == null) continue;
-
-                double area = 0;
-                if (cadEnt.BBox != null)
+                Entity? ent = null;
+                try
                 {
-                    area = (cadEnt.BBox.X2 - cadEnt.BBox.X1) * (cadEnt.BBox.Y2 - cadEnt.BBox.Y1);
-                    if (area < MinBBoxArea) { skippedArea++; continue; }
-                }
+                    ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                    if (ent == null) continue;
 
-                rawEntities.Add((cadEnt, area));
-                layerCountMap.TryGetValue(ent.Layer, out int cnt);
-                layerCountMap[ent.Layer] = cnt + 1;
+                    if (layerState.TryGetValue(ent.Layer, out var ls) && (ls[0] || ls[1]))
+                    { skippedLayer++; continue; }
+
+                    var cadEnt = BuildCadEntity(tr, ent);
+                    if (cadEnt == null) continue;
+
+                    double bboxW = 0, bboxH = 0;
+                    if (cadEnt.BBox != null)
+                    {
+                        bboxW = Math.Abs(cadEnt.BBox.X2 - cadEnt.BBox.X1);
+                        bboxH = Math.Abs(cadEnt.BBox.Y2 - cadEnt.BBox.Y1);
+                        if (bboxW < MinBBoxDimension && bboxH < MinBBoxDimension)
+                        { skippedArea++; continue; }
+                    }
+                    double area = Math.Max(bboxW, bboxH);
+
+                    rawEntities.Add((cadEnt, area));
+                    layerCountMap.TryGetValue(ent.Layer, out int cnt);
+                    layerCountMap[ent.Layer] = cnt + 1;
+                }
+                catch (Autodesk.AutoCAD.Runtime.Exception ex)
+                {
+                    // ✨ 핵심 방어 로직: 에러가 나면 멈추지 않고 핸들 번호를 출력한 뒤 다음 객체로 넘어감
+                    errorCount++;
+                    string handleStr = ent != null ? ent.Handle.ToString() : id.Handle.ToString();
+                    string typeStr = ent != null ? ent.GetType().Name : "Unknown";
+                    ed.WriteMessage($"\n[EXT-01 오류 건너뜀] 핸들: {handleStr}, 타입: {typeStr}, 사유: {ex.ErrorStatus}");
+                    continue;
+                }
             }
 
             IEnumerable<CadEntity> finalEntities = rawEntities.Count <= MaxEntityCount
@@ -221,14 +303,14 @@ namespace CadSllmAgent.Extraction
                 {
                     Autodesk.AutoCAD.Colors.ColorMethod.ByLayer => "BYLAYER",
                     Autodesk.AutoCAD.Colors.ColorMethod.ByBlock => "BYBLOCK",
-                    _                                           => lr.Color.ColorIndex.ToString()
+                    _ => lr.Color.ColorIndex.ToString()
                 };
 
                 string lwStr = lr.LineWeight switch
                 {
                     LineWeight.ByLayer => "BYLAYER",
                     LineWeight.ByBlock => "BYBLOCK",
-                    _                  => (int)lr.LineWeight < 0 ? "DEFAULT" : $"{(int)lr.LineWeight / 100.0:F2}mm"
+                    _ => (int)lr.LineWeight < 0 ? "DEFAULT" : $"{(int)lr.LineWeight / 100.0:F2}mm"
                 };
 
                 string? linetypeName = null;
@@ -244,13 +326,13 @@ namespace CadSllmAgent.Extraction
 
                 result.Layers.Add(new CadLayer
                 {
-                    Name        = lr.Name,
+                    Name = lr.Name,
                     EntityCount = count,
-                    IsOn        = !lr.IsOff && !lr.IsFrozen,
-                    IsLocked    = lr.IsLocked,
-                    Color       = colorStr,
-                    Linetype    = linetypeName,
-                    Lineweight  = lwStr,
+                    IsOn = !lr.IsOff && !lr.IsFrozen,
+                    IsLocked = lr.IsLocked,
+                    Color = colorStr,
+                    Linetype = linetypeName,
+                    Lineweight = lwStr,
                     IsPlottable = lr.IsPlottable,
                 });
             }
@@ -259,12 +341,12 @@ namespace CadSllmAgent.Extraction
             sw.Stop();
 
             result.EntityCount = result.Entities.Count;
-            result.LayerCount  = result.Layers.Count;
+            result.LayerCount = result.Layers.Count;
 
             ed.WriteMessage(
                 $"\n[EXT-01] 추출 완료: {result.EntityCount}개 entity, " +
                 $"{result.LayerCount}개 레이어, {result.DrawingUnit}, {sw.ElapsedMilliseconds}ms\n" +
-                $"  제거: 레이어OFF={skippedLayer}, 면적미달={skippedArea}, 수량캡={skippedCap}\n");
+                $"  제외됨: 레이어OFF={skippedLayer}, 면적미달={skippedArea}, 수량캡={skippedCap}, 오류={errorCount}\n");
 
             return result;
         }
@@ -272,7 +354,7 @@ namespace CadSllmAgent.Extraction
         public static string ToJson(CadDrawingData data) =>
             JsonSerializer.Serialize(data, new JsonSerializerOptions
             {
-                WriteIndented          = false,
+                WriteIndented = false,
                 DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
             });
 
@@ -286,12 +368,12 @@ namespace CadSllmAgent.Extraction
 
             var cadEnt = new CadEntity
             {
-                Handle     = ent.Handle.ToString(),
-                Type       = typeName,
-                Layer      = ent.Layer,
-                BBox       = bbox,
-                Color      = GetColorString(ent),
-                Linetype   = ent.Linetype,
+                Handle = ent.Handle.ToString(),
+                Type = typeName,
+                Layer = ent.Layer,
+                BBox = bbox,
+                Color = GetColorString(ent),
+                Linetype = ent.Linetype,
                 Lineweight = GetLineweightString(ent),
             };
 
@@ -350,25 +432,25 @@ namespace CadSllmAgent.Extraction
 
         private static void FillLine(CadEntity c, Line l)
         {
-            c.Start  = Pt(l.StartPoint);
-            c.End    = Pt(l.EndPoint);
+            c.Start = Pt(l.StartPoint);
+            c.End = Pt(l.EndPoint);
             c.Length = Math.Round(l.Length, 4);
-            c.Angle  = Math.Round(l.Angle * 180.0 / Math.PI, 4);
+            c.Angle = Math.Round(l.Angle * 180.0 / Math.PI, 4);
         }
 
         private static void FillCircle(CadEntity c, Circle ci)
         {
-            c.Center   = Pt(ci.Center);
-            c.Radius   = Math.Round(ci.Radius, 4);
+            c.Center = Pt(ci.Center);
+            c.Radius = Math.Round(ci.Radius, 4);
             c.Diameter = Math.Round(ci.Radius * 2, 4);
         }
 
         private static void FillArc(CadEntity c, Arc a)
         {
-            c.Center     = Pt(a.Center);
-            c.Radius     = Math.Round(a.Radius, 4);
+            c.Center = Pt(a.Center);
+            c.Radius = Math.Round(a.Radius, 4);
             c.StartAngle = Math.Round(a.StartAngle * 180.0 / Math.PI, 4);
-            c.EndAngle   = Math.Round(a.EndAngle   * 180.0 / Math.PI, 4);
+            c.EndAngle = Math.Round(a.EndAngle * 180.0 / Math.PI, 4);
             double centralAngle = a.EndAngle > a.StartAngle
                 ? a.EndAngle - a.StartAngle
                 : (Math.PI * 2 - a.StartAngle + a.EndAngle);
@@ -383,13 +465,13 @@ namespace CadSllmAgent.Extraction
                 var p = pl.GetPoint2dAt(i);
                 verts.Add(new CadVertex
                 {
-                    X     = Math.Round(p.X, 4),
-                    Y     = Math.Round(p.Y, 4),
+                    X = Math.Round(p.X, 4),
+                    Y = Math.Round(p.Y, 4),
                     Bulge = Math.Round(pl.GetBulgeAt(i), 6)
                 });
             }
-            c.Vertices  = verts;
-            c.IsClosed  = pl.Closed;
+            c.Vertices = verts;
+            c.IsClosed = pl.Closed;
             try { c.Perimeter = Math.Round(pl.Length, 4); } catch { }
             try { if (pl.Closed) c.Area = Math.Round(pl.Area, 4); } catch { }
             if (pl.ConstantWidth > 0)
@@ -410,99 +492,101 @@ namespace CadSllmAgent.Extraction
 
         private static void FillEllipse(CadEntity c, Ellipse el)
         {
-            c.Center     = Pt(el.Center);
-            c.MajorAxis  = new CadPoint
+            c.Center = Pt(el.Center);
+            c.MajorAxis = new CadPoint
             {
                 X = Math.Round(el.MajorAxis.X, 4),
                 Y = Math.Round(el.MajorAxis.Y, 4)
             };
-            c.MinorRatio  = Math.Round(el.RadiusRatio, 6);
-            c.StartAngle  = Math.Round(el.StartAngle * 180.0 / Math.PI, 4);
-            c.EndAngle    = Math.Round(el.EndAngle   * 180.0 / Math.PI, 4);
+            c.MinorRatio = Math.Round(el.RadiusRatio, 6);
+            c.StartAngle = Math.Round(el.StartAngle * 180.0 / Math.PI, 4);
+            c.EndAngle = Math.Round(el.EndAngle * 180.0 / Math.PI, 4);
         }
 
         private static void FillBlock(Transaction tr, CadEntity c, BlockReference bref)
         {
-            c.BlockName  = bref.Name;
+            c.BlockName = bref.Name;
             c.InsertPoint = new CadPoint
             {
                 X = Math.Round(bref.Position.X, 4),
                 Y = Math.Round(bref.Position.Y, 4)
             };
             c.Rotation = Math.Round(bref.Rotation * 180.0 / Math.PI, 4);
-            c.ScaleX   = Math.Round(bref.ScaleFactors.X, 6);
-            c.ScaleY   = Math.Round(bref.ScaleFactors.Y, 6);
-            c.ScaleZ   = Math.Round(bref.ScaleFactors.Z, 6);
+            c.ScaleX = Math.Round(bref.ScaleFactors.X, 6);
+            c.ScaleY = Math.Round(bref.ScaleFactors.Y, 6);
+            c.ScaleZ = Math.Round(bref.ScaleFactors.Z, 6);
             c.Attributes = ExtractAttributes(tr, bref);
         }
 
         private static void FillMText(CadEntity c, MText mt)
         {
-            c.Text       = mt.Text;
+            c.Text = mt.Text;
             c.InsertPoint = new CadPoint
             {
                 X = Math.Round(mt.Location.X, 4),
                 Y = Math.Round(mt.Location.Y, 4)
             };
-            c.TextHeight      = Math.Round(mt.TextHeight, 4);
-            c.TextWidth       = Math.Round(mt.Width, 4);
-            c.Rotation        = Math.Round(mt.Rotation * 180.0 / Math.PI, 4);
+            c.TextHeight = Math.Round(mt.TextHeight, 4);
+            c.TextWidth = Math.Round(mt.Width, 4);
+            c.Rotation = Math.Round(mt.Rotation * 180.0 / Math.PI, 4);
             c.AttachmentPoint = mt.Attachment.ToString();
         }
 
         private static void FillText(CadEntity c, DBText dt)
         {
-            c.Text       = dt.TextString;
+            c.Text = dt.TextString;
             c.InsertPoint = new CadPoint
             {
                 X = Math.Round(dt.Position.X, 4),
                 Y = Math.Round(dt.Position.Y, 4)
             };
             c.TextHeight = Math.Round(dt.Height, 4);
-            c.Rotation   = Math.Round(dt.Rotation * 180.0 / Math.PI, 4);
+            c.Rotation = Math.Round(dt.Rotation * 180.0 / Math.PI, 4);
         }
 
         private static void FillDimension(CadEntity c, Dimension dim)
         {
-            c.Measurement = Math.Round(dim.Measurement, 4);
-            c.DimText     = string.IsNullOrEmpty(dim.DimensionText) ? null : dim.DimensionText;
-            c.DimStyle    = dim.DimensionStyleName;
+            // ✨ 치수선 값 추출 시 예외 방어
+            try { c.Measurement = Math.Round(dim.Measurement, 4); } catch { c.Measurement = 0; }
+
+            c.DimText = string.IsNullOrEmpty(dim.DimensionText) ? null : dim.DimensionText;
+            c.DimStyle = dim.DimensionStyleName;
 
             try { c.TextPosition = Pt(dim.TextPosition); } catch { }
 
             switch (dim)
             {
                 case RotatedDimension rd:
-                    c.DimType      = "LINEAR";
-                    c.Xline1Point  = Pt(rd.XLine1Point);
-                    c.Xline2Point  = Pt(rd.XLine2Point);
-                    c.DimLinePoint = Pt(rd.DimLinePoint);
+                    c.DimType = "LINEAR";
+                    try { c.Xline1Point = Pt(rd.XLine1Point); } catch { }
+                    try { c.Xline2Point = Pt(rd.XLine2Point); } catch { }
+                    try { c.DimLinePoint = Pt(rd.DimLinePoint); } catch { }
                     break;
                 case AlignedDimension ad:
-                    c.DimType      = "ALIGNED";
-                    c.Xline1Point  = Pt(ad.XLine1Point);
-                    c.Xline2Point  = Pt(ad.XLine2Point);
-                    c.DimLinePoint = Pt(ad.DimLinePoint);
+                    c.DimType = "ALIGNED";
+                    try { c.Xline1Point = Pt(ad.XLine1Point); } catch { }
+                    try { c.Xline2Point = Pt(ad.XLine2Point); } catch { }
+                    try { c.DimLinePoint = Pt(ad.DimLinePoint); } catch { }
                     break;
                 case RadialDimension rad:
-                    c.DimType      = "RADIAL";
-                    c.Xline1Point  = Pt(rad.Center);
-                    c.Xline2Point  = Pt(rad.ChordPoint);
+                    c.DimType = "RADIAL";
+                    try { c.Xline1Point = Pt(rad.Center); } catch { }
+                    try { c.Xline2Point = Pt(rad.ChordPoint); } catch { }
                     break;
                 case RadialDimensionLarge radl:
-                    c.DimType      = "RADIAL_LARGE";
-                    c.Xline1Point  = Pt(radl.Center);
-                    c.Xline2Point  = Pt(radl.ChordPoint);
+                    c.DimType = "RADIAL_LARGE";
+                    try { c.Xline1Point = Pt(radl.Center); } catch { }
+                    try { c.Xline2Point = Pt(radl.ChordPoint); } catch { }
                     break;
                 case LineAngularDimension2 ang:
-                    c.DimType      = "ANGULAR";
-                    c.Xline1Point  = Pt(ang.XLine1Start);
-                    c.Xline2Point  = Pt(ang.XLine2Start);
+                    c.DimType = "ANGULAR";
+                    try { c.Xline1Point = Pt(ang.XLine1Start); } catch { }
+                    try { c.Xline2Point = Pt(ang.XLine2Start); } catch { }
                     break;
                 case OrdinateDimension ord:
-                    c.DimType      = "ORDINATE";
-                    c.Xline1Point  = Pt(ord.Origin);
-                    c.Xline2Point  = Pt(ord.DefiningPoint);
+                    c.DimType = "ORDINATE";
+                    try { c.Xline1Point = Pt(ord.Origin); } catch { }
+                    try { c.Xline2Point = Pt(ord.DefiningPoint); } catch { }
                     break;
                 default:
                     c.DimType = "UNKNOWN";
@@ -512,9 +596,9 @@ namespace CadSllmAgent.Extraction
 
         private static void FillHatch(CadEntity c, Hatch h)
         {
-            c.PatternName   = h.PatternName;
-            c.PatternScale  = Math.Round(h.PatternScale, 4);
-            c.PatternAngle  = Math.Round(h.PatternAngle * 180.0 / Math.PI, 4);
+            c.PatternName = h.PatternName;
+            c.PatternScale = Math.Round(h.PatternScale, 4);
+            c.PatternAngle = Math.Round(h.PatternAngle * 180.0 / Math.PI, 4);
             c.BoundaryCount = h.NumberOfLoops;
             try { c.HatchArea = Math.Round(h.Area, 4); } catch { }
         }
@@ -555,10 +639,10 @@ namespace CadSllmAgent.Extraction
             {
                 UnitsValue.Millimeters => "mm",
                 UnitsValue.Centimeters => "cm",
-                UnitsValue.Meters      => "m",
-                UnitsValue.Inches      => "inch",
-                UnitsValue.Feet        => "feet",
-                _                      => "unknown"
+                UnitsValue.Meters => "m",
+                UnitsValue.Inches => "inch",
+                UnitsValue.Feet => "feet",
+                _ => "unknown"
             };
         }
 
@@ -596,7 +680,7 @@ namespace CadSllmAgent.Extraction
             {
                 Autodesk.AutoCAD.Colors.ColorMethod.ByLayer => "BYLAYER",
                 Autodesk.AutoCAD.Colors.ColorMethod.ByBlock => "BYBLOCK",
-                _                                           => ent.Color.ColorIndex.ToString()
+                _ => ent.Color.ColorIndex.ToString()
             };
         }
 
@@ -606,7 +690,7 @@ namespace CadSllmAgent.Extraction
             {
                 LineWeight.ByLayer => "BYLAYER",
                 LineWeight.ByBlock => "BYBLOCK",
-                _                  => (int)ent.LineWeight < 0
+                _ => (int)ent.LineWeight < 0
                                         ? "DEFAULT"
                                         : $"{(int)ent.LineWeight / 100.0:F2}mm"
             };
@@ -617,19 +701,19 @@ namespace CadSllmAgent.Extraction
 
         private static string GetTypeName(Entity ent) => ent switch
         {
-            Line           => "LINE",
-            Arc            => "ARC",
-            Circle         => "CIRCLE",
-            Polyline       => "POLYLINE",
-            Polyline2d     => "POLYLINE",
-            Polyline3d     => "POLYLINE",
+            Line => "LINE",
+            Arc => "ARC",
+            Circle => "CIRCLE",
+            Polyline => "POLYLINE",
+            Polyline2d => "POLYLINE",
+            Polyline3d => "POLYLINE",
             BlockReference => "INSERT",
-            MText          => "MTEXT",
-            DBText         => "TEXT",
-            Dimension      => "DIMENSION",
-            Spline         => "SPLINE",
-            Ellipse        => "ELLIPSE",
-            _              => ent.GetType().Name.ToUpper()
+            MText => "MTEXT",
+            DBText => "TEXT",
+            Dimension => "DIMENSION",
+            Spline => "SPLINE",
+            Ellipse => "ELLIPSE",
+            _ => ent.GetType().Name.ToUpper()
         };
     }
 }

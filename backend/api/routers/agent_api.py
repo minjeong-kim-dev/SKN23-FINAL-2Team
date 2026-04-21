@@ -1,24 +1,7 @@
 """
 File    : backend/api/routers/agent_api.py
-Author  : 양창일
-Create  : 2026-04-07
+Author  : 양창일, 김지우
 Description : 도메인별 agent 실행 요청을 받고 LangGraph review workflow 를 호출하는 API 라우터
-
-Modification History :
-    - 2026-04-07 (양창일) : 초기 구조 생성
-    - 2026-04-08 (양창일) : 응답 스키마 및 고정 도메인 검증 적용
-    - 2026-04-13 (양창일) : 세션 상태 로드 저장 및 최근 문맥 반영 추가
-    - 2026-04-13 (양창일) : assistant 응답 저장 및 턴 요약 누적 추가
-    - 2026-04-13 (양창일) : payload 정규화 및 session state 병합 추가
-    - 2026-04-13 (양창일) : retrieved_laws 세션 컨텍스트 업데이트 API 추가
-    - 2026-04-14 (양창일) : agent execute 가 LangGraph review workflow 를 호출하도록 수정
-    - 2026-04-14 (양창일) : fixes confirm 및 pending_fixes 응답을 유지하도록 충돌 해결
-    - 2026-04-15 (양창일) : TEXT 메모리 구조에 맞게 laws 영속 저장 전제를 제거
-    - 2026-04-17 (김민정) : KPI 지표 측정(eval_tracker) 연동
-    - 2026-04-18 (김지우) : 프론트 REST 규격에 맞춘 /agent/start 라우터 추가 및 하이브리드 RAG 연동
-    - 2026-04-19 (김지우) : 체크리스트 생성 API 추가
-    - 2026-04-19 (김지우) : AsyncSession 대응을 위해 state_service 함수들(await load_agent_state 등) 비동기 마이그레이션 적용
-    - 2026-04-19 (김지우) : WebSocket 엔티티 매핑 시 TAG_NAME 속성 인지 로직 보강
 """
 
 import time
@@ -27,8 +10,6 @@ from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
-# from sqlalchemy.orm import Session (제거)
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.api.schemas.agent import (
     AgentExecuteRequest,
@@ -59,29 +40,30 @@ from backend.services.state_service import (
     save_agent_state,
 )
 from backend.services.evaluation import eval_tracker
-from backend.services.llm_service import generate_answer  # LLM 서비스 임포트 추가
+from backend.services.llm_service import generate_answer
 
 router = APIRouter()
 agent_service = AgentService()
 
 class AgentReviewRequest(BaseModel):
     session_id: str
+    cad_cache_id: Optional[str] = None
     domain: str
     active_object_ids: List[str]
     spec_document_ids: Optional[List[str]] = None
     review_mode: str = "KEC_ONLY"
     user_prompt: Optional[str] = None
+    org_id: Optional[str] = None
+    machine_id: Optional[str] = None
 
 class AgentReviewResponse(BaseModel):
     status: str
     job_id: str
     message: str
 
-# 체크리스트 요청 규격
 class ChecklistRequest(BaseModel):
     spec_document_ids: List[str]
 
-# 체크리스트 생성 엔드포인트 추가
 @router.post("/agent/checklist/generate")
 async def generate_checklist(body: ChecklistRequest, db: AsyncSession = Depends(get_db)):
     try:
@@ -166,27 +148,39 @@ async def start_agent_review(
                     for chunk in chunks
                 ])
 
+        org_id = body.org_id or ""
+        if not org_id and body.machine_id:
+            from backend.api.routers.cad_interop import _resolve_org_device
+            resolved_org, _ = await _resolve_org_device(db, body.machine_id)
+            org_id = resolved_org
+            logging.info(f"[agent/start] org_id 누락 → machine_id='{body.machine_id}'로 DB 조회 → org_id='{org_id}'")
+
+        # ✨ [핵심 수정] LangGraph가 인식할 수 있도록 session_id, device_id 등 필수 정보 명시적 포장
         payload = {
+            "session_id": body.session_id,
+            "device_id": body.machine_id or "unknown",
             "active_object_ids": body.active_object_ids,
             "message": body.user_prompt,
             "retrieved_specs": retrieved_specs,
             "review_mode": body.review_mode,
+            "org_id": org_id,
         }
 
-        # 세션이 DB에 있을 때만 상태 저장
         try:
             await save_agent_state(db, body.session_id, state)
         except Exception:
             pass
 
         job_id = f"job_{body.session_id}_{int(time.time())}"
+        cad_cache_id = body.cad_cache_id or body.session_id
         
         background_tasks.add_task(
             run_agent_background_task,
             session_id=body.session_id,
             domain=body.domain,
             payload=payload,
-            job_id=job_id
+            job_id=job_id,
+            cad_cache_id=cad_cache_id,
         )
 
         return AgentReviewResponse(
@@ -200,10 +194,10 @@ async def start_agent_review(
         logging.exception("[/agent/start] 예기치 않은 오류")
         raise HTTPException(status_code=500, detail=str(exc))
 
-async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str):
+
+async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str, cad_cache_id: str | None = None):
     async with SessionLocal() as db:
         try:
-            # 세션이 DB에 없으면(C# GUID 등) 자동 생성 후 DB에 영구 저장
             try:
                 state = await load_agent_state(db, session_id)
             except ValueError:
@@ -222,15 +216,24 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             normalized_payload = normalize_agent_payload(payload)
             normalized_payload = merge_agent_payload_with_state(state, normalized_payload)
 
+            org_id = payload.get("org_id") or ""
+            device_id = payload.get("device_id") or "unknown"
+            
+            if org_id:
+                state["runtime_meta"] = {**(state.get("runtime_meta") or {}), "org_id": org_id, "device_id": device_id}
+            else:
+                print(f"[Agent DEBUG] ⚠ org_id 비어있음 — 프론트엔드 localStorage(skn23_org_id) 확인 필요")
+
             user_request = str(normalized_payload.get("message") or "")
             active_object_ids = list(normalized_payload.get("active_object_ids") or [])
 
             state = apply_user_request(state, user_request, active_object_ids)
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
-            # /agent/start는 drawing_data를 payload에 포함하지 않으므로 Redis 캐시에서 복원
+            cache_key = cad_cache_id or session_id
             if not runtime_drawing_data:
-                runtime_drawing_data = await cad_service.get_drawing_data(session_id)
+                runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
+                
             runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
             state["drawing_data"] = runtime_drawing_data
             state["retrieved_laws"] = runtime_retrieved_laws
@@ -301,16 +304,17 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
                 reviewed_object_ids=state.get("active_object_ids", []),
                 retrieved_law_refs=[law.get("legal_reference", "") for law in state.get("retrieved_laws", [])],
                 violations_found=[item.get("reason", "") for item in state.get("review_result", {}).get("violations", [])],
-                suggested_actions=state.get("review_result", {}).get("suggestions", []),
+                suggest_actions=state.get("review_result", {}).get("suggestions", []),
             )
             if _persist:
                 await save_agent_state(db, session_id, state)
 
-            # WebSocket으로 결과 전송 (C# RevCloud + React UI)
             await _send_review_websocket(session_id, state, assistant_message)
 
         except Exception as e:
-            logging.error(f"Agent Graph Execution Failed [{job_id}]: {str(e)}")
+            import traceback
+            print(f"[Agent ERROR] [{job_id}]: {e}")
+            traceback.print_exc()
             await manager.send_to_group(
                 {"action": "ERROR", "session_id": session_id, "message": str(e)}, "ui"
             )
@@ -465,21 +469,12 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# ── WebSocket 결과 전송 헬퍼 ──────────────────────────────────────────────────
-
 async def _send_review_websocket(session_id: str, state: dict, reply: str) -> None:
-    """
-    에이전트 실행 결과를 WebSocket으로 C#(cad)과 React(ui) 양쪽에 전송합니다.
-
-    - C# : REVIEW_RESULT → SocketMessageHandler → RevCloudDrawer + DrawingPatcher
-    - React : REVIEW_RESULT_UI → useSocket → agentStore.setReviewResults()
-    """
     drawing_data = state.get("drawing_data") or {}
     entities: list = drawing_data.get("entities") or drawing_data.get("elements") or []
     violations: list = (state.get("review_result") or {}).get("violations") or []
     pending_fixes: list = state.get("pending_fixes") or []
 
-    # 엔티티 조회 테이블 (handle / id / block_name / TAG_NAME 순으로 매핑)
     entity_by: dict = {}
     for ent in entities:
         tags = (ent.get("attributes") or {}).get("TAG_NAME")
@@ -532,10 +527,6 @@ def _severity(violation_type: str) -> str:
 
 
 def _to_autofix(action: str, proposed: dict) -> dict | None:
-    """
-    Python PendingFix.proposed_fix → C# AutoFix 스키마 변환.
-    처리 불가 액션(ADD_HANGER, ADJUST_SLOPE 등)은 None 반환 → RevCloud만 표시.
-    """
     a = action.upper()
 
     if a in ("MOVE", "MOVE_ENTITY"):
@@ -551,5 +542,4 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
     if a in ("SCALE", "RESIZE"):
         sf = proposed.get("scale_factor", 1.0)
         return {"type": "SCALE", "scale_x": proposed.get("scale_x", sf), "scale_y": proposed.get("scale_y", sf)}
-
-    return None  # ADD_HANGER / ADJUST_SLOPE 등 → 수동 검토
+    return None

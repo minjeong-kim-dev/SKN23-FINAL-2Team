@@ -17,11 +17,13 @@ import axios from 'axios';
 
 export interface AgentReviewRequest {
   sessionId: string;
+  cadCacheId?: string;
   domain: string;
   activeObjectIds: string[];
   specDocumentIds?: string[];
   reviewMode: 'KEC_ONLY' | 'HYBRID';
   userPrompt?: string;
+  orgId?: string;
 }
 
 export interface AgentReviewResponse {
@@ -50,13 +52,18 @@ export const agentApi = {
   /** AI 에이전트에게 도면 검토 작업을 요청 */
   startReview: async (payload: AgentReviewRequest): Promise<AgentReviewResponse> => {
     try {
+      const orgId = payload.orgId || localStorage.getItem("skn23_org_id") || "";
+      const machineId = localStorage.getItem("skn23_machine_id") || "";
       const serverPayload = {
         session_id: payload.sessionId,
+        cad_cache_id: payload.cadCacheId || payload.sessionId,
         domain: payload.domain,
         active_object_ids: payload.activeObjectIds,
         spec_document_ids: payload.specDocumentIds,
         review_mode: payload.reviewMode,
         user_prompt: payload.userPrompt,
+        org_id: orgId,
+        machine_id: machineId,
       };
       const response = await axios.post<AgentReviewResponse>(`${BASE_URL}/start`, serverPayload);
       return response.data;

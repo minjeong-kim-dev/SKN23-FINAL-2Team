@@ -72,10 +72,17 @@ export const useSocket = () => {
           setAnalyzing(true);
           break;
 
-        case 'REVIEW_RESULT_UI':
+        case 'REVIEW_RESULT_UI': {
+          const entities = data.payload?.annotated_entities || [];
           setReviewResults(data.payload);
           setAnalyzing(false);
+          if (entities.length > 0) {
+            addMessage({ id: Date.now().toString(), sender: 'agent', text: `${entities.length}건의 규격 위반이 검출되었습니다.` });
+          } else {
+            addMessage({ id: Date.now().toString(), sender: 'agent', text: '검토 완료: 위반 사항이 없습니다.' });
+          }
           break;
+        }
 
         case 'ERROR':
           alert(`서버 에러: ${data.message}`);

@@ -101,14 +101,27 @@ namespace CadSllmAgent.UI
                         {
                             try
                             {
-                                using var doc = System.Text.Json.JsonDocument.Parse(
-                                    args.TryGetWebMessageAsString());
+                                var raw = args.TryGetWebMessageAsString();
+                                if (string.IsNullOrEmpty(raw)) return;
+
+                                using var doc = System.Text.Json.JsonDocument.Parse(raw);
                                 string action = doc.RootElement
                                     .GetProperty("action").GetString() ?? "";
+
                                 if (action == "REACT_READY")
                                     OnReactReady();
+                                else if (action == "SESSION_INFO")
+                                {
+                                    var p = doc.RootElement.GetProperty("payload");
+                                    PluginEntry.OrgId    = p.TryGetProperty("org_id",    out var o) ? (o.GetString() ?? "") : "";
+                                    PluginEntry.DeviceId = p.TryGetProperty("device_id", out var d) ? (d.GetString() ?? "") : "";
+                                    Log($"[CAD-Agent] SESSION_INFO 수신 → OrgId={PluginEntry.OrgId}, DeviceId={PluginEntry.DeviceId}");
+                                }
                             }
-                            catch { }
+                            catch (System.Exception ex)
+                            {
+                                Log($"[CAD-Agent] WebMessage 파싱 오류: {ex.Message}");
+                            }
                         };
 
                         _webView.Source = new Uri("http://localhost:5173/");

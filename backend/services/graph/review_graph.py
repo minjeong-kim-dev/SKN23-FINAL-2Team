@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
 from backend.services.graph.state import AgentState
+from backend.services.agents.electric.schemas import ElectricAgentState
 
 # 공통 및 일반 도메인 노드 임포트
 from backend.services.graph.nodes.memory_summary_node import memory_summary_node
@@ -31,23 +32,16 @@ from backend.services.graph.nodes.piping_review_node import piping_review_node
 # 전기(elec) 전용 노드 및 툴 임포트
 from backend.services.graph.nodes.electric_review_node import (
     mapping_node as elec_mapping,
-    agent_node as elec_agent,
-    finalize_node as elec_finalize,
-    modification_node as elec_mod
+    retrieval_node as elec_retrieval,
+    interpretation_node as elec_interpretation,
+    evaluation_node as elec_evaluation,
+    planning_node as elec_planning,
+    approval_node as elec_approval,
+    query_node as elec_query
 )
 from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
 
-# 1. 전기 도메인용 라우팅 함수
-def route_post_review(state: AgentState):
-    if state.get("current_step") == "finalize_retry":
-        return "retry"
-    
-    review_result = state.get("review_result", {})
-    if review_result.get("is_violation") or state.get("pending_fixes"):
-        return "modify"
-    return "end"
-
-# 2. 선형 워크플로우 빌더 (건축, 소방, 배관용)
+# 1. 선형 워크플로우 빌더 (건축, 소방, 배관용)
 def build_review_graph(node_fn: Callable = review_agent_node):
     workflow = StateGraph(AgentState)
     workflow.add_node("domain_node", node_fn)
@@ -58,32 +52,32 @@ def build_review_graph(node_fn: Callable = review_agent_node):
     workflow.add_edge("memory_summary_node", END)
     return workflow.compile()
 
-# 3. 도구 호출 루프 포함 워크플로우 빌더 (전기용)
+# 2. 신규 전기 도메인 워크플로우 빌더
+def route_electric_start(state: ElectricAgentState):
+    if getattr(state, "user_query", None) and not getattr(state, "raw_drawing_data", None):
+        return "query"
+    return "mapping"
+
 def build_electric_graph():
-    workflow = StateGraph(AgentState)
+    workflow = StateGraph(ElectricAgentState)
     
     workflow.add_node("mapping", elec_mapping)
-    workflow.add_node("agent", elec_agent)
-    workflow.add_node("tools", ToolNode(ELECTRIC_TOOLS))
-    workflow.add_node("finalize", elec_finalize)
-    workflow.add_node("modification", elec_mod)
+    workflow.add_node("retrieval", elec_retrieval)
+    workflow.add_node("interpretation", elec_interpretation)
+    workflow.add_node("evaluation", elec_evaluation)
+    workflow.add_node("planning", elec_planning)
+    workflow.add_node("approval", elec_approval)
+    workflow.add_node("query", elec_query)
     
-    workflow.add_edge(START, "mapping")
-    workflow.add_edge("mapping", "agent")
+    workflow.add_conditional_edges(START, route_electric_start)
+    workflow.add_edge("mapping", "retrieval")
+    workflow.add_edge("retrieval", "interpretation")
+    workflow.add_edge("interpretation", "evaluation")
+    workflow.add_edge("evaluation", "planning")
+    workflow.add_edge("planning", "approval")
+    workflow.add_edge("approval", END)
+    workflow.add_edge("query", END)
     
-    workflow.add_conditional_edges(
-        "agent",
-        tools_condition,
-        {"tools": "tools", "__end__": "finalize"}
-    )
-    workflow.add_edge("tools", "agent")
-    
-    workflow.add_conditional_edges(
-        "finalize",
-        route_post_review,
-        {"retry": "finalize", "modify": "modification", "end": END}
-    )
-    workflow.add_edge("modification", END)
     return workflow.compile()
 
 

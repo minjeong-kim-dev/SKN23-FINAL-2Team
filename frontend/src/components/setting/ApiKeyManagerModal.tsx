@@ -16,7 +16,7 @@
  *   - 2026-04-20 : MACHINE_INFO 수신 + 실 API 연동 + 디바이스 목록 실 DB 조회로 전환
  */
 
-import React, { useState, useEffect, useCallback } from "react";
+import React78, { useState, useEffect, useCallback } from "react";
 import {
   Key, Eye, EyeOff, Info, Check, AlertCircle, X, Trash2,
   Monitor, RefreshCw,
@@ -135,29 +135,31 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
     isOpen: false, title: "", message: "", type: "info",
   });
 
-  // ── machine_id 초기화: localStorage(App.tsx에서 저장) → 폴백 ──────
+  // ── machine_id 초기화: 서버 API에서 실제 Windows GUID 가져오기 ──────
   useEffect(() => {
-    const savedMid  = localStorage.getItem("skn23_machine_id");
-    const savedHost = localStorage.getItem("skn23_hostname");
-    const savedUser = localStorage.getItem("skn23_os_user");
-
-    if (savedMid) {
-      setMachineInfo({
-        machine_id: savedMid,
-        hostname:   savedHost || "",
-        os_user:    savedUser || "",
+    fetch(`${API_BASE}/licenses/machine-info`)
+      .then(res => res.json())
+      .then(data => {
+        const info: MachineInfo = {
+          machine_id: data.machine_id || "",
+          hostname:   data.hostname   || "",
+          os_user:    data.os_user    || "",
+        };
+        setMachineInfo(info);
+        localStorage.setItem("skn23_machine_id", info.machine_id);
+        localStorage.setItem("skn23_hostname",   info.hostname);
+        localStorage.setItem("skn23_os_user",    info.os_user);
+      })
+      .catch(() => {
+        const saved = localStorage.getItem("skn23_machine_id");
+        if (saved && !saved.startsWith("browser-")) {
+          setMachineInfo({
+            machine_id: saved,
+            hostname:   localStorage.getItem("skn23_hostname") || "",
+            os_user:    localStorage.getItem("skn23_os_user")  || "",
+          });
+        }
       });
-      return;
-    }
-
-    // C# WebView2도 localStorage도 없으면 브라우저 폴백
-    const fallbackId = `browser-${crypto.randomUUID?.() ?? Date.now()}`;
-    localStorage.setItem("skn23_machine_id", fallbackId);
-    setMachineInfo({
-      machine_id: fallbackId,
-      hostname:   navigator.userAgent.includes("Windows") ? "Windows-PC" : "Browser",
-      os_user:    "user",
-    });
   }, []);
 
   // ── 디바이스 목록 조회 ────────────────────────────────────────────────
@@ -235,6 +237,13 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
       setMyDeviceId(data.device_id ?? "");
       setPlanInfo({ plan: data.plan ?? "basic", maxSeats: data.max_seats ?? 5, companyName: data.company_name ?? "" });
       setIsKeyRegistered(true);
+      // 등록 완료 즉시 C#에 SESSION_INFO 전달 (S3 경로 정상화)
+      if (data.org_id && data.device_id && window.chrome?.webview) {
+        window.chrome.webview.postMessage(JSON.stringify({
+          action: "SESSION_INFO",
+          payload: { org_id: data.org_id, device_id: data.device_id },
+        }));
+      }
       setShowConfirmModal(false);
       setShowKey(false);
       setActiveTab("manage");

@@ -29,23 +29,37 @@ class ElectricAgent(BaseAgent):
         super().__init__()
         self.state_manager = RedisStateManager()
 
-    async def run_audit(self, session_id: str, org_id: str, device_id: str, raw_drawing_data: Dict[str, Any], user_request: Optional[str] = None) -> Dict[str, Any]:
+    async def run_audit(
+        self, 
+        session_id: str, 
+        org_id: str, 
+        device_id: str, 
+        raw_drawing_data: Dict[str, Any], # FastAPI가 받은 원본 데이터
+        user_request: Optional[str] = None
+    ) -> Dict[str, Any]:
         """FastAPI 라우터로부터 요청을 받아 전기 도면 검토 워크플로우를 실행합니다."""
         logger.info(f"[{session_id}] Starting Electric Audit for Org: {org_id}")
 
         try:
-            initial_state = ElectricAgentState(
-                session_id=session_id,
-                org_id=org_id,
-                device_id=device_id,
-                current_phase=WorkflowPhase.INIT,
-                raw_drawing_data=raw_drawing_data,
-                user_request=user_request or "KEC 규정에 따른 전기 설비 배치 검토를 수행해줘."
-            )
+            # 1. 초기 상태(Initial State) 딕셔너리 생성
+            # ✨ LangGraph는 스키마(schemas.py)에 명시된 키를 정확히 요구합니다.
+            initial_state_dict = {
+                "session_id": session_id,
+                "org_id": org_id,
+                "device_id": device_id,
+                "current_phase": WorkflowPhase.INIT,
+                "raw_drawing_data_path": f"s3://{org_id}/{device_id}/cad/raw/{session_id}.json", 
+                "user_query": user_request or "KEC 규정에 따른 전기 설비 배치 검토를 수행해줘."
+            }
             
-            await self.state_manager.set_state(session_id, initial_state)
-            final_output = await electric_agent_graph.ainvoke(initial_state.model_dump())
+            # Redis에 상태 저장 (딕셔너리를 Pydantic 모델로 변환하여 저장)
+            initial_state_model = ElectricAgentState(**initial_state_dict)
+            await self.state_manager.set_state(session_id, initial_state_model)
 
+            # 2. LangGraph 워크플로우 실행
+            # ✨ 딕셔너리를 그대로 ainvoke에 넘겨주어 키 누락 에러 방지
+            final_output = await electric_agent_graph.ainvoke(initial_state_dict)
+            
             return {
                 "status": "success",
                 "session_id": session_id,

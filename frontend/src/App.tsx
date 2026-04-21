@@ -57,7 +57,7 @@ function ChatApp() {
   const { sendMessage, isConnected } = useSocket();
   const {
     messages: chat, reviewResults: violations, isAnalyzing: reviewing, setAnalyzing,
-    addMessage, clearResults, activeObjectIds, selectedSpecIds, cadEvent,
+    addMessage, setMessages, clearResults, activeObjectIds, selectedSpecIds, cadEvent,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -72,12 +72,12 @@ function ChatApp() {
 
   const endRef = useRef<HTMLDivElement>(null);
   // CAD_DATA_READY 수신 후 /agent/start 호출에 필요한 파라미터 임시 저장
-  const pendingReviewRef = useRef<{ domain: string; mode: string; prompt: string } | null>(null);
+  const pendingReviewRef = useRef<{ domain: string; mode: 'KEC_ONLY' | 'HYBRID'; prompt: string } | null>(null);
 
+  // 위반 결과가 도착하면 위반사항 탭으로 자동 전환
   useEffect(() => {
     if (violations && violations.length > 0) {
       setActiveTab("violations");
-      pushAgent(`${violations.length}건의 규격 위반이 검출되었습니다.`);
     }
   }, [violations]);
 
@@ -88,11 +88,27 @@ function ChatApp() {
   const openAgent = useCallback(async (id: string, file: string) => {
     setAgent(id); setDwg(file); setSessionId("");
     clearResults(); setResolved(new Set()); setActiveTab("chat");
+    setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
     const list = await fetchSessionList(id).catch(() => []);
-    setSessions(list); setView("sessions");
-  }, [clearResults]);
+    setSessions(list);
+    setView("sessions");
+  }, [clearResults, setMessages]);
 
   useEffect(() => {
+    const sendSessionInfoToCSharp = () => {
+      const orgId = localStorage.getItem("skn23_org_id") || "";
+      const deviceId = localStorage.getItem("skn23_device_id") || "";
+      if (orgId && deviceId && window.chrome?.webview) {
+        window.chrome.webview.postMessage(JSON.stringify({
+          action: "SESSION_INFO",
+          payload: { org_id: orgId, device_id: deviceId },
+        }));
+        console.log("[App] SESSION_INFO 전송 완료:", orgId, deviceId);
+      } else {
+        console.warn("[App] SESSION_INFO 전송 불가 — org_id:", orgId, "device_id:", deviceId);
+      }
+    };
+
     const handleCSharpMessage = (event: Event) => {
       try {
         const msg = JSON.parse((event as any).data);
@@ -101,21 +117,34 @@ function ChatApp() {
           localStorage.setItem("skn23_machine_id", msg.payload.machine_id || "");
           localStorage.setItem("skn23_hostname", msg.payload.hostname || "");
           localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
+          sendSessionInfoToCSharp();
         }
       } catch { }
     };
     if (window.chrome?.webview) {
       window.chrome.webview.addEventListener("message", handleCSharpMessage);
       window.chrome.webview.postMessage(JSON.stringify({ action: "REACT_READY" }));
+
+      // REACT_READY 직후 localStorage에 이미 저장된 org_id/device_id를 즉시 C#에 전달
+      sendSessionInfoToCSharp();
     }
     return () => window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
   }, [openAgent]);
 
   const pickSession = useCallback(async (sid: string) => {
     setSessionId(sid); clearResults(); setResolved(new Set()); setActiveTab("chat");
-    await fetchSessionMessages(sid).catch(() => []);
+    const dbMessages = await fetchSessionMessages(sid).catch(() => []);
+    if (dbMessages.length > 0) {
+      setMessages(dbMessages.map((m) => ({
+        id: m.id,
+        sender: m.role === "agent" ? "agent" : m.role === "user" ? "user" : "agent",
+        text: m.content,
+      })));
+    } else {
+      setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+    }
     setView("chat");
-  }, [clearResults]);
+  }, [clearResults, setMessages]);
 
   const send = useCallback(async (txt: string) => {
     if (!txt.trim() || !agent || !isConnected) return;
@@ -128,8 +157,10 @@ function ChatApp() {
     addMessage({ id: Date.now().toString(), sender: "user", text: txt });
     await apiAddMessage(sid, "user", txt);
     setInput(""); setView("chat");
+
     const domainMap: Record<string, string> = { "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire" };
     const chatDomain = domainMap[agent] || "pipe";
+
     sendMessage("USER_CHAT", { text: txt, domain: chatDomain, session_id: sid });
   }, [sessionId, agent, dwg, sendMessage, addMessage]);
 
@@ -140,15 +171,19 @@ function ChatApp() {
     if (!cadEvent || !pendingReviewRef.current) return;
     const { domain, mode, prompt } = pendingReviewRef.current;
     pendingReviewRef.current = null;
-    const sid = cadEvent.sessionId;
-    setSessionId(sid);
+    // 이미 세션이 열려있으면 기존 세션 유지, 없으면 CAD가 생성한 ID 사용
+    const sid = sessionId || cadEvent.sessionId;
+    const cadCacheId = cadEvent.sessionId;
+    if (!sessionId) setSessionId(sid);
     agentApi.startReview({
       sessionId: sid,
+      cadCacheId,
       domain,
       activeObjectIds,
       reviewMode: mode,
       userPrompt: prompt,
       specDocumentIds: selectedSpecIds,
+      orgId: localStorage.getItem("skn23_org_id") || "",
     }).catch(() => {
       pushAgent("분석 요청 중 오류가 발생했습니다.");
       setAnalyzing(false);
@@ -172,10 +207,10 @@ function ChatApp() {
   /** ✨ 수정: 수정 승인 시 DB 영구 저장 후 C#에 명령 전달 */
   const approve = async (vid: string) => {
     if (!sessionId) return;
-    
+
     try {
       // 1. 대상 위반 사항 ID 리스트 추출 (전체 승인 대응)
-      const fixIds = vid === "ALL" 
+      const fixIds = vid === "ALL"
         ? violations.map((v: any) => v.violation?.id).filter(Boolean)
         : [vid];
 
@@ -230,7 +265,7 @@ function ChatApp() {
                 onClick={async () => {
                   const id = deleteTarget;
                   setDeleteTarget(null);
-                  await deleteSession(id).catch(() => {});
+                  await deleteSession(id).catch(() => { });
                   setSessions((prev) => prev.filter((x) => x.id !== id));
                 }}
                 className="px-3 py-1 rounded text-[12px] font-medium transition-colors"
