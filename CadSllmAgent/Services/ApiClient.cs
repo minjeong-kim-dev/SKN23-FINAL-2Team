@@ -11,11 +11,12 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.Models;
-using CadSllmAgent.Extraction; // ✨ 추가: CadDataExtractor 사용
+using CadSllmAgent.Extraction;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
 {
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class ApiClient
     {
         private static readonly HttpClient _httpClient = new HttpClient

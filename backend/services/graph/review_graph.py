@@ -37,7 +37,6 @@ from backend.services.graph.nodes.electric_review_node import (
     evaluation_node as elec_evaluation,
     planning_node as elec_planning,
     approval_node as elec_approval,
-    solver_drawing_node as elec_solver,
     query_node as elec_query
 )
 from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
@@ -68,7 +67,6 @@ def build_electric_graph():
     workflow.add_node("evaluation", elec_evaluation)
     workflow.add_node("planning", elec_planning)
     workflow.add_node("approval", elec_approval)
-    workflow.add_node("solver", elec_solver)
     workflow.add_node("query", elec_query)
     
     workflow.add_conditional_edges(START, route_electric_start)
@@ -77,8 +75,7 @@ def build_electric_graph():
     workflow.add_edge("interpretation", "evaluation")
     workflow.add_edge("evaluation", "planning")
     workflow.add_edge("planning", "approval")
-    workflow.add_edge("approval", "solver")
-    workflow.add_edge("solver", END)
+    workflow.add_edge("approval", END)
     workflow.add_edge("query", END)
     
     return workflow.compile()

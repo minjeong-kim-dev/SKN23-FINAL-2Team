@@ -43,8 +43,8 @@ class ElectricAgentState(BaseModel):
     ai_response: Optional[str] = None     # AI의 답변
     chat_history: List[Dict[str, str]] = Field(default_factory=list) # 대화 이력
     
-    # 데이터 파이프라인
-    raw_drawing_data: Dict[str, Any] = Field(default_factory=dict)
+    # 데이터 파이프라인 (OOM 방지 클레임 체크 패턴)
+    raw_drawing_data_path: Optional[str] = None  # S3 경로 (원본 데이터)
     mapped_entities: List[Dict[str, Any]] = Field(default_factory=list)
     topology_graph: Dict[str, Any] = Field(default_factory=dict)
     
