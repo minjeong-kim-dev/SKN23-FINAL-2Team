@@ -189,7 +189,9 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         # 4b. 위치 매핑 (Branching)
         should_fast_map = (intent == "action") or (len(active_ids) < 50)
         if should_fast_map:
+            print(f"[PipingNode MAP] Fast Mode 활성화 (의도={intent}) -> LLM fallback 생략")
 
+        session_id = str(state.get("session_id") or "")
         context["object_mapping"] = await _run_object_mapping(
             drawing_data, session_id, db, fast_mode=should_fast_map
         )
