@@ -38,11 +38,22 @@ class RedisStateManager:
         도면 JSON을 받아 Redis에 초기 상태를 캐싱합니다.
         테넌트 격리를 위해 org_id와 device_id를 상태에 포함합니다.
         """
+        # 1. 무거운 원본 데이터를 S3에 우선 업로드 (OOM 방지 핵심)
+        s3_key = self.s3_manager.get_s3_key(
+            data_type='raw',
+            org_id=org_id,
+            device_id=device_id,
+            uuid=session_id
+        )
+        await self.s3_manager.upload_json_async(s3_key, raw_data, use_kms=False)
+        s3_path = f"s3://{self.s3_manager.bucket_name}/{s3_key}"
+
+        # 2. Redis 상태 객체에는 도면 데이터 대신 S3 경로만 저장
         state = ElectricAgentState(
             session_id=session_id, 
             org_id=org_id, 
             device_id=device_id, 
-            raw_drawing_data=raw_data
+            raw_drawing_data_path=s3_path
         )
         
         await self.redis.setex(
@@ -50,7 +61,7 @@ class RedisStateManager:
             time=self.ttl_seconds,
             value=state.model_dump_json()
         )
-        logger.info(f"[State] Session {session_id} initialized in Redis for {org_id}/{device_id}.")
+        logger.info(f"[State] Session {session_id} initialized. Raw data offloaded to S3.")
         return state
 
     async def get_state(self, session_id: str) -> ElectricAgentState:
