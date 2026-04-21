@@ -73,7 +73,7 @@ export const agentApi = {
     }
   },
 
-  /** ✨ 추가: 사용자가 승인한 수정 사항을 DB에 영구 저장 */
+  /** 사용자가 승인한 수정 사항을 DB에 영구 저장 */
   confirmFixes: async (payload: FixConfirmRequest): Promise<any> => {
     try {
       const response = await axios.post(`${BASE_URL}/fixes/confirm`, payload);

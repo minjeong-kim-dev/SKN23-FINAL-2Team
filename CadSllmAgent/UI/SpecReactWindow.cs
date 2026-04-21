@@ -58,7 +58,7 @@ namespace CadSllmAgent.UI
                 this.Left = ((screenWidth - this.Width) / 2) - 50;
                 this.Top = (screenHeight - this.Height) / 2;
 
-                string folder = Path.Combine(Path.GetTempPath(), "CadSllm_SpecModal");
+                string folder = Path.Combine(Path.GetTempPath(), "CadSllmAgent_WebView2");
                 var env = await CoreWebView2Environment.CreateAsync(null, folder, null);
                 await _webView.EnsureCoreWebView2Async(env);
 
