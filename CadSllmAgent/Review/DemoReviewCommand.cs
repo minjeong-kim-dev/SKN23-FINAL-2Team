@@ -227,7 +227,7 @@ namespace CadSllmAgent.Review
 
             try
             {
-                var data = CadDataExtractor.Extract();
+                var data = CadDataExtractor.Extract(maxEntityCount: null);
 
                 // 타입별 카운트 출력
                 var typeCounts = new System.Collections.Generic.Dictionary<string, int>();

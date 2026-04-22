@@ -13,14 +13,16 @@ Modification History :
     - 2026-04-17 (김지우) : AI 분석 로직 제거 (UI의 WebSocket 트리거 방식으로 흐름 일원화)
     - 2026-04-18 (김지우) : active_object_ids 추출 및 WebSocket 페이로드에 포함
     - 2026-04-20 (김지우) : 매핑 디버그 API 추가 (GET /debug/mapping/{session_id})
+    - 2026-04-22 : extraction_chunk 분할 업로드 — Redis 누적, 마지막 청크에서 S3·CAD_DATA_READY
 """
 
 import json
 import logging
+from copy import deepcopy
 from typing import Any
 
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text as sa_text
 
@@ -30,6 +32,7 @@ from backend.services.payload_service import (
     CONTEXT_MODE_FULL,
     CONTEXT_MODE_FULL_WITH_FOCUS,
     normalize_drawing_data,
+    recompute_layer_entity_counts,
 )
 from backend.services.cad_service import cad_service
 
@@ -79,12 +82,11 @@ async def _resolve_org_device(
 @router.post("/analyze")
 async def analyze_cad(
     payload: dict,
-    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     """
     C# 플러그인으로부터 도면 데이터를 수신하는 메인 엔드포인트.
-    수신된 데이터는 Redis에 캐싱되고 S3에 저장되며, UI에 완료 알림을 보냅니다.
+    수신 데이터는 S3에 저장한 뒤 Redis에는 경로(포인터)만 두고, UI에 완료 알림을 보냅니다.
     """
     action = payload.get("action")
     raw_payload = payload.get("payload") or {}
@@ -92,6 +94,18 @@ async def analyze_cad(
     focus_raw = raw_payload.get("focus_drawing_data")
     active_object_ids = raw_payload.get("active_object_ids", [])
     session_id = payload.get("session_id")
+    # C# ApiClient: piping_tool, domain_type, dwg_compare_mode (추적용)
+    _pt = raw_payload.get("piping_tool")
+    _dc = raw_payload.get("dwg_compare_mode")
+    _dt = raw_payload.get("domain_type")
+    if _pt or _dc or _dt:
+        logging.info(
+            "[CAD Interop][client] piping_tool=%s domain_type=%s dwg_compare_mode=%s session_id=%s",
+            _pt,
+            _dt,
+            _dc,
+            session_id,
+        )
 
     # 1. 유효성 검사
     if action != "CAD_DATA_EXTRACTED" or not cad_data:
@@ -99,9 +113,81 @@ async def analyze_cad(
         raise HTTPException(status_code=400, detail="Invalid CAD payload.")
 
     try:
-        # 2. 데이터 정규화 (MTEXT 정리, 좌표 데이터 구조화 등)
+        # 1b) C# 분할 전송(entities 청크) — Redis에 누적, 마지막 청크에서 S3+WS
+        extraction_chunk = raw_payload.get("extraction_chunk")
+        if isinstance(extraction_chunk, dict) and extraction_chunk.get("count") is not None:
+            c_t = int(extraction_chunk.get("count") or 0)
+            i_x = int(
+                extraction_chunk.get("index")
+                if extraction_chunk.get("index") is not None
+                else extraction_chunk.get("Index", 0)
+            )
+            if c_t < 1 or i_x < 0 or i_x >= c_t:
+                raise HTTPException(
+                    status_code=400, detail="Invalid extraction_chunk index/count",
+                )
+            if not isinstance(cad_data, dict):
+                raise HTTPException(
+                    status_code=400, detail="Invalid drawing_data for extraction chunk.",
+                )
+            if i_x == 0:
+                merged0 = deepcopy(cad_data)
+                st0 = {
+                    "merged_cad": merged0,
+                    "staged_focus": raw_payload.get("focus_drawing_data"),
+                }
+                await cad_service.set_extraction_staging(str(session_id), st0)
+            else:
+                st_in = await cad_service.get_extraction_staging(str(session_id))
+                if not st_in or not isinstance(st_in.get("merged_cad"), dict):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="청크 순서 오류(이전 구간 누락). 동일 session_id로 순차 전송하세요.",
+                    )
+                m = st_in["merged_cad"]
+                m["entities"] = (m.get("entities") or []) + (cad_data.get("entities") or [])
+                st_in["merged_cad"] = m
+                await cad_service.set_extraction_staging(str(session_id), st_in)
+
+            if i_x < c_t - 1:
+                logging.info(
+                    "[CAD Interop] extraction chunk %s/%s staged (S3·CAD_DATA_READY는 마지막) session=%s",
+                    i_x + 1,
+                    c_t,
+                    session_id,
+                )
+                return {
+                    "status": "chunk_staged",
+                    "session_id": session_id,
+                    "chunk_index": i_x,
+                    "chunk_count": c_t,
+                }
+
+            st_final = await cad_service.get_extraction_staging(str(session_id))
+            await cad_service.clear_extraction_staging(str(session_id))
+            if not st_final or not isinstance(st_final.get("merged_cad"), dict):
+                raise HTTPException(
+                    status_code=500,
+                    detail="청크 병합 실패(스테이징 없음).",
+                )
+            cad_data = st_final["merged_cad"]
+            recompute_layer_entity_counts(cad_data)
+            # 첫 청크에서만 보낸 focus를 사용(마지막 POST에는 없을 수 있음)
+            focus_raw = st_final.get("staged_focus")
+            logging.info(
+                "[CAD Interop] extraction chunks merged n_entities=%s session=%s",
+                len(cad_data.get("entities") or []),
+                session_id,
+            )
+
+        # 2. DWG JSON: 전체 정규화 → (선택 시) 부분 정규화 후 병합 — 에이전트는 S3 본문에서 둘 다 사용
         drawing_data = normalize_drawing_data({"cad_data": cad_data})
         entity_count = drawing_data.get("entity_count", 0)
+        logging.info(
+            "[CAD Interop][DWG] step1_full_normalized entities=%s session=%s",
+            entity_count,
+            session_id,
+        )
 
         # 전체 도면 + 선택 구간 스냅샷 동시 전송 시: LLM이 전체 맥락과 관심 영역을 비교·검토
         if focus_raw:
@@ -109,36 +195,46 @@ async def analyze_cad(
             drawing_data["focus_extraction"] = focus_norm
             drawing_data["context_mode"] = CONTEXT_MODE_FULL_WITH_FOCUS
             fe_cnt = focus_norm.get("entity_count", 0)
+            await cad_service.cache_focus_drawing(str(session_id), focus_norm)
             logging.info(
-                f"[CAD Interop] full_with_focus: 전체 엔티티={entity_count}, "
-                f"focus 엔티티={fe_cnt}, active_handles={len(active_object_ids)}"
+                "[CAD Interop][DWG] step2_focus_normalized focus_entities=%s (vs full=%s) active_handles=%s session=%s",
+                fe_cnt,
+                entity_count,
+                len(active_object_ids),
+                session_id,
+            )
+            logging.info(
+                "[CAD Interop] full_with_focus: 전체 엔티티=%s, "
+                "focus 엔티티=%s, active_handles=%s",
+                entity_count,
+                fe_cnt,
+                len(active_object_ids),
             )
         else:
             drawing_data["context_mode"] = CONTEXT_MODE_FULL
+            logging.info("[CAD Interop][DWG] step2_no_focus context=full_only session=%s", session_id)
 
-        # 3. Redis 캐시는 즉시 저장 (agent/start가 drawing_data를 즉시 읽을 수 있도록)
+        # 3. OOM 방지: Redis에는 S3 키(또는 s3:// URI)만 — 본문 JSON은 S3 단일 소스.
+        #    에이전트가 get_drawing_data로 읽을 때 S3에 객체가 있어야 하므로 업로드를 먼저 await.
         org_id    = raw_payload.get("org_id", "")
         device_id = raw_payload.get("device_id", "")
         machine_id = raw_payload.get("machine_id", "")
 
-        # org_id/device_id가 비어있으면 machine_id로 DB에서 직접 조회
         if (not org_id or not device_id) and machine_id:
             logging.info(f"[CAD Interop] org_id/device_id 누락 — machine_id='{machine_id}'로 DB 조회")
             org_id, device_id = await _resolve_org_device(db, machine_id)
 
         logging.info(f"[CAD Interop] org_id='{org_id}', device_id='{device_id}' (machine_id='{machine_id}')")
 
-        # S3 경로를 미리 계산해서 포인터만 Redis에 저장 (OOM 방지)
-        s3_path = (
-            f"org/{org_id}/{device_id}/cad/raw/{session_id}.json"
-            if org_id and device_id
-            else f"raw/{session_id}.json"
-        )
-        await cad_service.cache_drawing_path(session_id, s3_path)
-        # S3 실제 업로드는 백그라운드
-        background_tasks.add_task(
-            cad_service.save_to_s3, session_id, drawing_data, org_id, device_id
-        )
+        o = (org_id or "unknown").strip() or "unknown"
+        d = (device_id or "unknown").strip() or "unknown"
+        s3_uri = await cad_service.save_to_s3(str(session_id), drawing_data, o, d)
+        if not s3_uri:
+            raise HTTPException(
+                status_code=502,
+                detail="S3에 도면을 저장하지 못했습니다. 자격 증명·버킷·네트워크를 확인하세요.",
+            )
+        await cad_service.cache_drawing_path(str(session_id), s3_uri)
 
         # 4. React UI에 도면 수신 완료 알림 전송 (WebSocket)
         # UI는 이 신호를 받고 '분석 시작' 버튼을 활성화하거나 사용자에게 알립니다.
@@ -192,10 +288,10 @@ async def debug_standard_terms(
     """
     result = await db.execute(
         sa_text("""
-            SELECT id, domain_type, category, standard_name, aliases,
+            SELECT id, domain, category, standard_name, aliases,
                    unit_type, legal_reference, is_active
             FROM standard_terms
-            WHERE domain_type = :domain AND is_active = true
+            WHERE domain = :domain AND is_active = true
             ORDER BY category, standard_name
         """),
         {"domain": domain},
@@ -231,12 +327,12 @@ async def debug_mapping_rules(
     if org_id:
         result = await db.execute(
             sa_text("""
-                SELECT mr.id, mr.org_id, mr.domain_type, mr.rule_type,
+                SELECT mr.id, mr.org_id, mr.domain, mr.rule_type,
                        mr.source_key, mr.style_config, mr.is_active,
                        st.standard_name, st.category, st.aliases
                 FROM mapping_rules mr
                 JOIN standard_terms st ON mr.standard_term_id = st.id
-                WHERE mr.domain_type = :domain AND mr.org_id = :org_id AND mr.is_active = true
+                WHERE mr.domain = :domain AND mr.org_id = :org_id AND mr.is_active = true
                 ORDER BY mr.rule_type, mr.source_key
             """),
             {"domain": domain, "org_id": org_id},
@@ -244,12 +340,12 @@ async def debug_mapping_rules(
     else:
         result = await db.execute(
             sa_text("""
-                SELECT mr.id, mr.org_id, mr.domain_type, mr.rule_type,
+                SELECT mr.id, mr.org_id, mr.domain, mr.rule_type,
                        mr.source_key, mr.style_config, mr.is_active,
                        st.standard_name, st.category, st.aliases
                 FROM mapping_rules mr
                 JOIN standard_terms st ON mr.standard_term_id = st.id
-                WHERE mr.domain_type = :domain AND mr.is_active = true
+                WHERE mr.domain = :domain AND mr.is_active = true
                 ORDER BY mr.org_id, mr.rule_type, mr.source_key
             """),
             {"domain": domain},

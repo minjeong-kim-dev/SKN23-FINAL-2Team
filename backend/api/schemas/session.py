@@ -11,7 +11,7 @@ Modification History :
 """
 
 from uuid import UUID
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel
 
@@ -56,3 +56,10 @@ class ChatMessageResponse(BaseModel):
     role: str                # "user" | "agent"
     content: str
     created_at: str
+    active_object_ids: list[str] = []
+    tool_calls: list[Any] = []
+    token_count: int = 0
+    agent_name: Optional[str] = None
+    tool_call_id: Optional[str] = None
+    approval_status: str = "completed"
+    metadata: Optional[dict[str, Any]] = None

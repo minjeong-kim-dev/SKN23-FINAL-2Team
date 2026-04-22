@@ -31,11 +31,43 @@
  *       POLYLINE→ new_vertices[]
  */
 
+using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace CadSllmAgent.Models
 {
+    /// <summary>JSON new_color: 숫자/문자열( LLM ) 모두 C# int? 로 (역직렬화 실패 → 색 미적용 방지)</summary>
+    public sealed class NullableAciIntConverter : JsonConverter<int?>
+    {
+        public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.Null: return null;
+                case JsonTokenType.String:
+                {
+                    var s = reader.GetString();
+                    if (string.IsNullOrWhiteSpace(s)) return null;
+                    return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : null;
+                }
+                case JsonTokenType.Number:
+                    if (reader.TryGetInt32(out int i)) return i;
+                    if (reader.TryGetDouble(out double d)) return (int)Math.Round(d);
+                    return null;
+                default: return null;
+            }
+        }
+
+        public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+        {
+            if (value == null) writer.WriteNullValue();
+            else writer.WriteNumberValue(value.Value);
+        }
+    }
+
     /// <summary>
     /// Python ChatResponse.annotated_entities 의 각 항목.
     /// EXT-01이 추출한 원본 entity 구조에 violation 필드를 추가한 형태.
@@ -98,7 +130,9 @@ namespace CadSllmAgent.Models
 
         // ── COLOR ─────────────────────────────────────────────────────
         /// <summary>새 색상 ACI 인덱스 (COLOR 타입. 1=빨강, 2=노랑, 3=초록, ...)</summary>
-        [JsonPropertyName("new_color")]     public int?    NewColor     { get; set; }
+        [JsonPropertyName("new_color")]
+        [JsonConverter(typeof(NullableAciIntConverter))]
+        public int? NewColor { get; set; }
 
         // ── LINETYPE ─────────────────────────────────────────────────
         /// <summary>새 선종류 (LINETYPE 타입. "CONTINUOUS", "DASHED", "CENTER" 등)</summary>

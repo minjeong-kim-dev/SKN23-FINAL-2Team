@@ -18,8 +18,8 @@ class QueryAgent:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    # DB에 저장된 배관 관련 도메인 값 목록
-    PIPING_DOMAINS = ("배관&용접", "배관&용접 시방서")
+    # document_chunks.domain 값 (S3 standards/pipe/... 와 정합)
+    PIPING_DOMAINS = ("pipe",)
 
     async def execute(
         self,
@@ -28,6 +28,7 @@ class QueryAgent:
         org_id: str | None = None,
         domain: str = "piping",
         limit: int = 5,
+        permanent_category: str | None = None,
     ) -> list[dict]:
         """
         배관 시방서를 하이브리드 RAG(Dense + Sparse RRF)로 검색합니다.
@@ -38,13 +39,19 @@ class QueryAgent:
         """
         results: list[dict] = []
 
-        # 1. 영구 시방서 검색 — 배관 관련 도메인 순차 검색 후 병합
+        # 1. 영구 시방서 검색 — document_chunks.domain=pipe (및 선택적 category)
+        # spec_guid 는 temp_documents 쪽 ID이므로 영구 청크 검색의 document_id 로 쓰지 않음
         # (AsyncSession은 동시 쿼리 불가 — asyncio.gather 사용 불가)
         search_domains = self.PIPING_DOMAINS if domain in ("piping", "pipe") else (domain,)
         perm_chunks_all = []
         for d in search_domains:
             chunks = await vector_service.hybrid_search_permanent_chunks(
-                self.db, query, document_id=spec_guid, domain=d, limit=limit,
+                self.db,
+                query,
+                document_id=None,
+                domain=d,
+                category=permanent_category,
+                limit=limit,
             )
             perm_chunks_all.extend(chunks)
         # 중복 제거 (chunk_index + document_id 기준) 후 limit 적용
@@ -59,6 +66,7 @@ class QueryAgent:
         for chunk in perm_chunks:
             results.append({
                 "source": "permanent",
+                "id": chunk.id,
                 "document_id": chunk.document_id,
                 "chunk_index": chunk.chunk_index,
                 "content": chunk.content,

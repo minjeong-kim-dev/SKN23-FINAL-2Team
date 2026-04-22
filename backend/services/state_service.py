@@ -14,9 +14,13 @@ Modification History :
     - 2026-04-15 (양창일) : JSONB context_state 제거 후 TEXT 메모리 저장 방식으로 리팩토링
     - 2026-04-15 (송주엽) : chat_messages JSONB → TEXT, pending_fixes DB 저장/로드 추가
     - 2026-04-19 (김지우) : AsyncSession 대응을 위한 load_agent_state 등 DB I/O 함수 비동기화 적용
+    - 2026-04-23 : review_results INSERT — violation_level 기본 'WARNING' (스키마 NOT NULL·문서 3.16 정합)
+    - 2026-04-23 : review_results id 는 DB IDENTITY — INSERT 생략, 저장 후 load_pending_fixes로 fix_id 갱신
+    - 2026-04-23 : confirm_pending_fixes — ANY(:ids) 는 asyncpg 에서 int[] 필요(문자열 배열이면 DataError)
 """
 
 import json
+import uuid
 from typing import Any, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +29,17 @@ from sqlalchemy import text
 from backend.services.graph.nodes.memory_summary_node import build_combined_memory
 from backend.services.graph.state import AgentState, ChatMessageRef, TurnSummary
 from backend.services.memory_service import update_recent_chat, update_summary_text
+
+
+def _coerce_review_result_ids_for_any(raw: list[str]) -> list[int]:
+    """API는 fix_id를 문자열로 보낼 수 있음. review_results.id 는 INTEGER·ANY(:ids) 는 int[] 바인딩이 필요."""
+    out: list[int] = []
+    for x in raw:
+        try:
+            out.append(int(str(x).strip()))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"invalid review_results id: {x!r}") from e
+    return out
 
 
 def build_initial_state(
@@ -125,6 +140,8 @@ async def save_agent_state(db: AsyncSession, session_id: str, state: AgentState)
     pending = state.get("pending_fixes") or []
     if pending is not None:
         await sync_pending_fixes(db, session_id, pending)
+        # id 는 DB IDENTITY — INSERT 후 fix_id(노출값) 를 DB id 와 맞춤
+        state["pending_fixes"] = await load_pending_fixes(db, session_id)
 
 
 # ── pending_fixes DB 저장/로드 ────────────────────────────────────────────────
@@ -138,14 +155,15 @@ async def load_pending_fixes(db: AsyncSession, session_id: str) -> list:
     """
     query = text(
         """
-        SELECT id             AS fix_id,
-               target_handle  AS equipment_id,
+        SELECT id                 AS fix_id,
+               target_handle      AS equipment_id,
                violation_type,
                violation_level,
                action,
                description,
                proposed_fix,
-               status
+               status,
+               reference_chunk_id
         FROM review_results
         WHERE session_id = :session_id
           AND status IN ('PENDING', 'CONFIRMED')
@@ -163,7 +181,7 @@ async def load_pending_fixes(db: AsyncSession, session_id: str) -> list:
                 proposed = json.loads(raw)
         except Exception:
             pass
-        result.append({
+        row = {
             "fix_id":         str(r["fix_id"]),
             "equipment_id":   str(r["equipment_id"] or ""),
             "violation_type": str(r["violation_type"] or ""),
@@ -171,7 +189,14 @@ async def load_pending_fixes(db: AsyncSession, session_id: str) -> list:
             "description":    str(r["description"] or ""),
             "proposed_fix":   proposed,
             "status":         str(r.get("status") or "PENDING"),
-        })
+        }
+        rci = r.get("reference_chunk_id")
+        if rci is not None:
+            try:
+                row["reference_chunk_id"] = int(rci)
+            except (TypeError, ValueError):
+                pass
+        result.append(row)
     return result
 
 
@@ -189,25 +214,30 @@ async def sync_pending_fixes(db: AsyncSession, session_id: str, pending_fixes: l
         await db.commit()
         return
 
+    # id: PostgreSQL GENERATED ALWAYS AS IDENTITY — 수동 UUID 삽입 불가(앱 fix_id 는 INSERT 생략 후 SELECT id)
     insert_query = text(
         """
         INSERT INTO review_results
-            (id, session_id, target_handle, violation_type, action,
-             description, proposed_fix, status)
+            (session_id, target_handle, violation_type, violation_level, action,
+             description, proposed_fix, status, reference_chunk_id)
         VALUES
-            (:fix_id, :session_id, :equipment_id, :violation_type, :action,
-             :description, :proposed_fix, 'PENDING')
+            (:session_id, :equipment_id, :violation_type, :violation_level, :action,
+             :description, :proposed_fix, 'PENDING', :reference_chunk_id)
         """
     )
     for fix in pending_fixes:
+        ref_c = fix.get("reference_chunk_id")
         await db.execute(insert_query, {
-            "fix_id":         str(fix.get("fix_id", "")),
             "session_id":     session_id,
             "equipment_id":   str(fix.get("equipment_id", "")),
             "violation_type": str(fix.get("violation_type", "")),
+            "violation_level": str(
+                (fix.get("violation_level") or "WARNING") or "WARNING"
+            ),
             "action":         str(fix.get("action", "")),
             "description":    str(fix.get("description", "")),
             "proposed_fix":   json.dumps(fix.get("proposed_fix") or {}, ensure_ascii=False),
+            "reference_chunk_id": int(ref_c) if ref_c is not None else None,
         })
     await db.commit()
 
@@ -222,6 +252,7 @@ async def confirm_pending_fixes(
     반환: CONFIRMED 상태 fix 목록
     """
     if selected_fix_ids:
+        ids_int = _coerce_review_result_ids_for_any(selected_fix_ids)
         confirm_query = text(
             """
             UPDATE review_results
@@ -233,7 +264,7 @@ async def confirm_pending_fixes(
         )
         await db.execute(confirm_query, {
             "session_id": session_id,
-            "ids": selected_fix_ids,
+            "ids": ids_int,
         })
 
     reject_query = text(
@@ -252,13 +283,17 @@ async def confirm_pending_fixes(
 
 async def apply_single_fix(db: AsyncSession, session_id: str, fix_id: str) -> None:
     """단일 fix를 APPLIED 상태로 변경합니다."""
+    try:
+        fid = int(str(fix_id).strip())
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"invalid review_results id: {fix_id!r}") from e
     await db.execute(
         text("""
             UPDATE review_results
             SET status = 'APPLIED', updated_at = NOW()
             WHERE session_id = :session_id AND id = :fix_id
         """),
-        {"session_id": session_id, "fix_id": fix_id},
+        {"session_id": session_id, "fix_id": fid},
     )
     await db.commit()
 
@@ -279,13 +314,17 @@ async def apply_all_pending(db: AsyncSession, session_id: str) -> int:
 
 async def reject_single_fix(db: AsyncSession, session_id: str, fix_id: str) -> None:
     """단일 fix를 REJECTED 상태로 변경합니다."""
+    try:
+        fid = int(str(fix_id).strip())
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"invalid review_results id: {fix_id!r}") from e
     await db.execute(
         text("""
             UPDATE review_results
             SET status = 'REJECTED', updated_at = NOW()
             WHERE session_id = :session_id AND id = :fix_id
         """),
-        {"session_id": session_id, "fix_id": fix_id},
+        {"session_id": session_id, "fix_id": fid},
     )
     await db.commit()
 
@@ -324,19 +363,98 @@ async def load_confirmed_fixes(db: AsyncSession, session_id: str) -> list:
     return result
 
 
+def _json_or_null(obj: list | dict | None) -> str | None:
+    if obj is None:
+        return None
+    if isinstance(obj, (list, dict)) and not obj and isinstance(obj, list):
+        return "[]"
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def tool_calls_from_workflow_steps(invoked: list | None) -> list[dict[str, Any]]:
+    """
+    response_meta.invoked_workflow → DB tool_calls JSON.
+    단계마다 `id`를 붙여 추적(및 스키마 tool_call_id와 1차 연동)에 사용.
+    """
+    if not invoked:
+        return []
+    return [
+        {
+            "id": f"wf_{uuid.uuid4().hex[:12]}",
+            "type": "workflow_step",
+            "agent": str(a),
+        }
+        for a in invoked if a
+    ]
+
+
+def _tool_calls_for_db(invoked: list | None) -> str:
+    return json.dumps(tool_calls_from_workflow_steps(invoked), ensure_ascii=False)
+
+
 async def append_chat_message(
     db: AsyncSession,
     session_id: str,
     role: str,
     content: str,
-    tool_calls: list[str] | None = None,
+    *,
+    tool_calls: list | None = None,
     active_object_ids: list[str] | None = None,
+    token_count: int | None = None,
+    agent_name: str | None = None,
+    tool_call_id: str | None = None,
+    approval_status: str | None = "completed",
+    message_metadata: dict | None = None,
 ) -> str:
-    # tool_calls, active_object_ids 는 TEXT 컬럼 — JSON 직렬화 문자열로 저장
+    """
+    chat_messages 전 컬럼을 채웁니다.
+    - tool_calls: OpenAI tool_calls 형태 list[dict] 또는 workflow 단계(내부에서 JSON 문자열)
+    - tool_call_id: OpenAI 'tool' 역할 응답이 특정 assistant tool_calls.id를 가리킬 때 사용.
+      미지정이면 assistant 메시지이고 tool_calls[0]에 `id`가 있으면 그 값을 사용(상관 id).
+    - active_object_ids: 이 메시지를 남길 당시 도면에 선택(포커스)된 엔티티 ID (JSON list 문자열).
+    - message_metadata: DB 컬럼 metadata (응답 response_meta, 도메인 등)
+    """
+    if tool_calls is None:
+        tc_s = "[]"
+    elif isinstance(tool_calls, list) and (not tool_calls or isinstance(tool_calls[0], dict)):
+        tc_s = json.dumps(tool_calls, ensure_ascii=False)
+    elif isinstance(tool_calls, list) and isinstance(tool_calls[0], str):
+        tc_s = json.dumps(
+            [{"type": "legacy_string", "name": n} for n in tool_calls],
+            ensure_ascii=False,
+        )
+    else:
+        tc_s = json.dumps(list(tool_calls) if tool_calls else [], ensure_ascii=False)
+    if tool_call_id is None and role == "assistant" and tc_s not in ("", "[]", "null"):
+        try:
+            arr = json.loads(tc_s)
+            if (
+                isinstance(arr, list)
+                and arr
+                and isinstance(arr[0], dict)
+                and (tid := (arr[0].get("id") or arr[0].get("tool_call_id")))
+            ):
+                tool_call_id = str(tid)[:100]
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            pass
+    aoi_s = _json_or_null(active_object_ids or [])
+    meta_s = _json_or_null(message_metadata) if message_metadata is not None else None
+    tc_val = int(token_count) if token_count is not None else 0
+    if tc_val <= 0 and content:
+        tc_val = max(1, len((content or "").encode("utf-8")) // 4)
+
     query = text(
         """
-        INSERT INTO chat_messages (session_id, role, content, tool_calls, active_object_ids)
-        VALUES (:session_id, :role, :content, :tool_calls, :active_object_ids)
+        INSERT INTO chat_messages (
+            session_id, role, content,
+            tool_calls, active_object_ids,
+            token_count, agent_name, tool_call_id, approval_status, metadata
+        )
+        VALUES (
+            :session_id, :role, :content,
+            :tool_calls, :active_object_ids,
+            :token_count, :agent_name, :tool_call_id, :approval_status, :metadata
+        )
         RETURNING id
         """
     )
@@ -346,8 +464,13 @@ async def append_chat_message(
             "session_id":        session_id,
             "role":              role,
             "content":           content,
-            "tool_calls":        json.dumps(tool_calls or [], ensure_ascii=False),
-            "active_object_ids": json.dumps(active_object_ids or [], ensure_ascii=False),
+            "tool_calls":        tc_s,
+            "active_object_ids": aoi_s or "[]",
+            "token_count":       tc_val,
+            "agent_name":        agent_name,
+            "tool_call_id":      tool_call_id,
+            "approval_status":   approval_status or "completed",
+            "metadata":          meta_s,
         },
     )
     await db.commit()
@@ -410,6 +533,8 @@ def append_turn_summary(
 def apply_agent_execution_result(state: AgentState, result: dict[str, Any]) -> AgentState:
     state["drawing_data"] = result.get("drawing_data") or {}
     state["retrieved_laws"] = result.get("retrieved_laws") or []
+    if result.get("retrieved_specs") is not None:
+        state["retrieved_specs"] = result.get("retrieved_specs") or []
     state["review_result"] = result.get("review_result") or state["review_result"]
     state["current_step"] = result.get("current_step") or state["current_step"]
     state["active_object_ids"] = result.get("active_object_ids") or state["active_object_ids"]
@@ -424,6 +549,8 @@ def apply_agent_execution_result(state: AgentState, result: dict[str, Any]) -> A
         or result.get("assistant_response")
         or state.get("assistant_response", "")
     )
+    if "response_meta" in result:
+        state["response_meta"] = result.get("response_meta") or {}
     if result.get("pending_fixes") is not None:
         state["pending_fixes"] = result.get("pending_fixes", [])
     return state

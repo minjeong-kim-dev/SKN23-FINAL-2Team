@@ -3,6 +3,10 @@ File    : backend/api/routers/websocket.py
 Author  : 김지우
 Description : 4대 도메인(전기, 배관, 건축, 소방) 통합 Dispatcher 및 실시간 연동
 
+- EXTRACT_DATA: "cad" 그룹(AutoCAD 플러그인)으로 중계 — SocketMessageHandler.EXTRACT_DATA 와 쌍.
+- USER_CHAT: cad_service / agent_service 와 연동(세션·도면 캐시).
+- C# /cad Interop(REST) + 본 WebSocket이 CAD 데이터·승인 흐름의 두 축.
+
 Modification History :
     - 2026-04-17 (김지우) : 4개 도메인 Translator(DrawingAgent/ActionAgent) 통합 매핑 및 연동
 """

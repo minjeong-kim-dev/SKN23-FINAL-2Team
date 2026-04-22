@@ -4,6 +4,12 @@ Author  : 송주엽
 Create  : 2026-04-09
 Description : 배관 도메인 서브 에이전트 호출용 OpenAI Tool 스키마 정의.
 
+C# AutoCAD 플러그인과의 대응(이름은 CadSllmAgent/PipingToolBridge.cs 의 PipingToolNames 와 동일):
+  - call_query_agent: 서버 RAG(python) 전용, 플러그인이 직접 호출하지 않음.
+  - call_review_agent: ApiClient + CadDataExtractor 로 전송된 JSON이 입력(백엔드 워크플로).
+  - call_action_agent: C# 쪽 Socket(REVIEW_RESULT/APPROVE) 및 수정 JSON 소비.
+  - get_cad_entity_info: handle 기준 — 도면 JSON과 동일 스키마(CadDataExtractor).
+
               ── 사용 예 ──────────────────────────────────────────────────
               from backend.services.agents.common.tools.piping_tools import (
                   PIPING_SUB_AGENT_TOOLS,

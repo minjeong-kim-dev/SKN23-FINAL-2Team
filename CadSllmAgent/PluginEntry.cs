@@ -26,6 +26,7 @@ namespace CadSllmAgent
         public void Initialize()
         {
             MachineId = ReadMachineGuid();
+            CadDebugLog.Info($"PluginEntry.Initialize MachineId={MachineId}");
             AcApp.DocumentManager.DocumentActivated += OnDocumentActivated;
             AcApp.Idle += Application_Idle;
         }
@@ -46,7 +47,10 @@ namespace CadSllmAgent
                 if (!string.IsNullOrEmpty(dir))
                     AgentPalette.SyncTempSpecLinkFromDisk(dir);
             }
-            catch { }
+            catch (System.Exception ex)
+            {
+                CadDebugLog.Exception("OnDocumentActivated", ex);
+            }
         }
 
         /// <summary>
@@ -119,6 +123,8 @@ namespace CadSllmAgent
                 // 시방서 모달 항목 추가
                 agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
                 agentMenu.AddMenuItem(agentMenu.Count, "API키 관리...", "AGENT_KEY_MANAGE ");
+                agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (명령창)…", "CADAGENTLOG ");
+                agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (메모장)", "CADAGENTLOGOPEN ");
 
                 // 상단 메뉴바 맨 끝에 삽입
                 agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);
@@ -127,6 +133,7 @@ namespace CadSllmAgent
             }
             catch (System.Exception ex)
             {
+                CadDebugLog.Exception("CreateTopMenuBar", ex);
                 Log($"[CAD-Agent] 메뉴 로드 오류: {ex.Message}");
             }
         }

@@ -25,7 +25,7 @@ db_url = settings.DATABASE_URL
 # USE_SSH_TUNNEL=True
 if settings.USE_SSH_TUNNEL:
     from sshtunnel import SSHTunnelForwarder
-    
+
     # SSH 키 파일 존재 여부 확인
     if not os.path.exists(settings.SSH_KEY_PATH):
         print(f"SSH 키 파일을 찾을 수 없습니다: {settings.SSH_KEY_PATH}")
@@ -36,16 +36,19 @@ if settings.USE_SSH_TUNNEL:
                 ssh_username=settings.SSH_USER,
                 ssh_pkey=settings.SSH_KEY_PATH,
                 remote_bind_address=(settings.DB_HOST, settings.DB_PORT),
-                local_bind_address=('127.0.0.1', 0) # 가용한 포트 자동 할당
+                local_bind_address=('127.0.0.1', 0)  # 가용한 포트 자동 할당
             )
             tunnel.start()
-            
+
             # 터널을 통한 새로운 DB 접속 URL 생성
             db_url = (
                 f"postgresql://{settings.DB_USER}:{settings.DB_PASSWORD}@"
                 f"127.0.0.1:{tunnel.local_bind_port}/{settings.DB_NAME}"
             )
-            print(f"SSH 터널 활성화: 127.0.0.1:{tunnel.local_bind_port} -> {settings.DB_HOST}:{settings.DB_PORT}")
+            print(
+                f"SSH 터널 활성화: 127.0.0.1:{tunnel.local_bind_port} -> "
+                f"{settings.DB_HOST}:{settings.DB_PORT}"
+            )
         except Exception as e:
             print(f"SSH 터널 시작 실패: {e}")
 

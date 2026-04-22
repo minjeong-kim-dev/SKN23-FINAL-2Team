@@ -55,6 +55,7 @@ class LawReference(TypedDict):
     snippet: str
     score: float
     source_type: str
+    document_chunk_id: NotRequired[int]  # document_chunks.id (RAG DB FK)
 
 class ViolationItem(TypedDict):
     object_id: str
@@ -88,7 +89,8 @@ class PendingFix(TypedDict):
     action: str
     description: str
     proposed_fix: dict
-    handle: NotRequired[str]   
+    handle: NotRequired[str]
+    reference_chunk_id: NotRequired[int]  # review_results.reference_chunk_id → document_chunks.id 
 
 class AgentState(TypedDict):
     session_meta: SessionMeta
@@ -127,3 +129,7 @@ class AgentState(TypedDict):
     session_extra: NotRequired[dict]
     runtime_meta: NotRequired[dict]
     pending_fixes: NotRequired[list[PendingFix]]
+    # 배관: RAG/직접응답 구분, 출처 청크 메타(프론트·로그용)
+    response_meta: NotRequired[dict[str, Any]]
+    # /api/v1/agent/start 등: LLM 의도분류를 건너뛰고 review로 고정 (도면검토 버튼)
+    intent_hint: NotRequired[str]

@@ -8,6 +8,7 @@ Modification History :
     - 2026-04-13 (양창일) : drawing_data 및 retrieved_laws 정규화 함수 추가
 """
 
+from collections import Counter
 from typing import Any
 
 # C#에서 전체 + 선택 구간 동시 전송 시 cad_interop가 drawing_data에 설정
@@ -26,6 +27,27 @@ def normalize_agent_payload(payload: dict[str, Any]) -> dict[str, Any]:
     normalized_payload["retrieved_laws"] = normalize_retrieved_laws(payload)
     normalized_payload["active_object_ids"] = normalize_active_object_ids(payload)
     return normalized_payload
+
+
+def recompute_layer_entity_counts(cad_data: dict[str, Any]) -> None:
+    """
+    C#에서 청크로 쪼개 전송한 뒤 엔티티를 합친 경우, layers[].entity_count 를 entities 기준으로 다시 맞춘다.
+    """
+    if not isinstance(cad_data, dict):
+        return
+    entities = cad_data.get("entities") or []
+    c = Counter()
+    for e in entities:
+        if not isinstance(e, dict):
+            continue
+        layer = e.get("layer")
+        c[str(layer) if layer is not None else ""] += 1
+    for layer in cad_data.get("layers") or []:
+        if not isinstance(layer, dict):
+            continue
+        name = layer.get("name")
+        if name is not None:
+            layer["entity_count"] = c.get(str(name), 0)
 
 
 def normalize_drawing_data(payload: dict[str, Any]) -> dict[str, Any]:

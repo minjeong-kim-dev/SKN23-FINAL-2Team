@@ -12,6 +12,7 @@ namespace CadSllmAgent.Review
     /// <summary>
     /// RES-03: 위반 entity 주변에 RevCloud 폴리라인 생성 (AI_REVIEW 레이어)
     /// RES-04: RevCloud 옆에 MText 주석 자동 삽입
+    /// 배관: `PipingToolNames.CallReviewAgent` 결과(위반+handle)의 시각화 단계. (PipingToolBridge.cs)
     /// </summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class RevCloudDrawer

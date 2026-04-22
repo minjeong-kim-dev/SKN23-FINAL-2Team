@@ -39,9 +39,9 @@ async def _run_migrations():
     ]
     # skn23 시드: api_key='1234' → org(skn23) + license 보장
     # device는 API 등록 시 machine_id 기반 자동 생성
+    # devices가 licenses.id를 FK로 참조할 수 있으므로 license 행은 DELETE하지 않고 upsert만 수행
     demo_seed = [
         "DELETE FROM devices WHERE machine_id LIKE 'browser-%'",
-        "DELETE FROM licenses WHERE api_key = '1234'",
         """
         INSERT INTO organizations (id, company_name, admin_email, password_hash, plan, max_seats, is_active)
         VALUES ('00000000-0000-0000-0000-000000000001', 'skn23', 'admin@skn23.local', '', 'pro', 10, true)
@@ -52,6 +52,10 @@ async def _run_migrations():
         VALUES ('00000000-0000-0000-0000-000000000002',
                 '00000000-0000-0000-0000-000000000001',
                 '1234', 'active')
+        ON CONFLICT (id) DO UPDATE SET
+            org_id = EXCLUDED.org_id,
+            api_key = EXCLUDED.api_key,
+            status = EXCLUDED.status
         """,
     ]
     # 각 SQL을 독립 트랜잭션으로 실행 (하나 실패해도 나머지 진행)

@@ -3,6 +3,10 @@
  * Author  : 김지우
  * Date : 2026-04-12
  * Description : Python FastAPI 서버와 REST 통신을 담당하는 클라이언트
+ *
+ * 배관 LangGraph tool 정합: `PipingToolNames.CallReviewAgent`에 해당하는
+ * CAD 기하 데이터(전체+선택)를 `/api/v1/cad/analyze`로 보내 `call_review_agent` 입력이 된다.
+ * (C# PipingToolBridge.cs 참고)
  */
 using System;
 using System.Net.Http;
@@ -10,10 +14,12 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.Models;
 using CadSllmAgent.Extraction;
 using CadSllmAgent.UI;
+using static CadSllmAgent.PipingToolNames;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
@@ -43,20 +49,146 @@ namespace CadSllmAgent.Services
                 var content = new StringContent(json, Encoding.UTF8, "application/json");
                 using var resp = await _httpClient.PostAsync("/api/v1/cad/selection", content);
             }
-            catch
+            catch (Exception ex)
             {
-                /* UI 동기화 실패는 도면 작업을 막지 않음 */
+                CadDebugLog.Exception("ApiClient.BroadcastSelectionAsync", ex);
             }
         }
 
-        /// <param name="focusDrawing">선택 구간만 담은 스냅샷. 있으면 서버가 전체(<paramref name="fullDrawing"/>)와 비교·국소 검토에 사용.</param>
+        /// <summary>엔티티 N개당 1 POST — HTTP/Redis 한도·메모리 보호(전수 도면은 여러 청크로 머지).</summary>
+        public const int ExtractionEntityChunkSize = 800;
+
+        /// <param name="focusDrawing">DWG에서 부분 추출(선택 스냅샷). 있으면 서버가 S3 풀 JSON과 맞춰 <c>context_mode=full_with_focus</c>로 병합·비교.</param>
         public static async Task SendCadDataAsync(CadDrawingData fullDrawing, CadDrawingData? focusDrawing = null)
+        {
+            int n = fullDrawing.Entities?.Count ?? 0;
+            int f = focusDrawing?.EntityCount ?? 0;
+            if (n <= ExtractionEntityChunkSize && f <= ExtractionEntityChunkSize)
+            {
+                await SendCadDataSinglePostAsync(fullDrawing, focusDrawing);
+                return;
+            }
+            await SendCadDataChunkedAsync(fullDrawing, focusDrawing);
+        }
+
+        private static async Task SendCadDataChunkedAsync(
+            CadDrawingData fullDrawing, CadDrawingData? focusDrawing)
+        {
+            var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
+            var activeIds = CadDataExtractor.GetActiveSelectionHandles();
+            var sessionId = Guid.NewGuid().ToString();
+            var all = fullDrawing.Entities ?? new List<CadEntity>();
+            int total = (int)Math.Ceiling(all.Count / (double)ExtractionEntityChunkSize);
+            CadDrawingData? focus0 = focusDrawing;
+            if (focus0 != null && focus0.EntityCount > ExtractionEntityChunkSize)
+            {
+                ed?.WriteMessage(
+                    $"\n[CAD-Agent] 경고: 선택 스냅샷 {focus0.EntityCount}개 → HTTP 한도로 앞 {ExtractionEntityChunkSize}개만 전송합니다.\n");
+                var slim = new CadDrawingData
+                {
+                    DrawingUnit = focus0.DrawingUnit,
+                    LayerCount  = focus0.LayerCount,
+                    EntityCount = ExtractionEntityChunkSize,
+                    Layers      = focus0.Layers,
+                    Entities    = focus0.Entities.Take(ExtractionEntityChunkSize).ToList(),
+                };
+                focus0 = slim;
+            }
+            var hasFocus = focus0 != null && focus0.EntityCount > 0;
+            var dwgCompareMode = hasFocus ? "full_with_focus" : "full_only";
+            if (hasFocus)
+                CadDebugLog.Info($"SendCadDataChunked: focus는 첫 청크에만 동봉 full_chunks={total}");
+
+            for (int i = 0; i < total; i++)
+            {
+                var slice = all.Skip(i * ExtractionEntityChunkSize).Take(ExtractionEntityChunkSize).ToList();
+                CadDrawingData part = i == 0
+                    ? new CadDrawingData
+                    {
+                        DrawingUnit = fullDrawing.DrawingUnit,
+                        LayerCount = fullDrawing.LayerCount,
+                        EntityCount = slice.Count,
+                        Layers = fullDrawing.Layers,
+                        Entities = slice,
+                    }
+                    : new CadDrawingData
+                    {
+                        DrawingUnit = fullDrawing.DrawingUnit,
+                        EntityCount = slice.Count,
+                        Entities = slice,
+                    };
+
+                var payload = new
+                {
+                    drawing_data = part,
+                    focus_drawing_data = (i == 0 && hasFocus) ? focus0 : null,
+                    active_object_ids = activeIds,
+                    org_id = PluginEntry.OrgId,
+                    device_id = PluginEntry.DeviceId,
+                    machine_id = PluginEntry.MachineId,
+                    piping_tool = CallReviewAgent,
+                    domain_type = "pipe",
+                    dwg_compare_mode = dwgCompareMode,
+                    extraction_chunk = new { index = i, count = total },
+                };
+
+                var requestBody = new
+                {
+                    session_id = sessionId,
+                    action = "CAD_DATA_EXTRACTED",
+                    payload = payload,
+                };
+
+                string json = JsonSerializer.Serialize(requestBody, _jsonOptions);
+                var content = new StringContent(json, Encoding.UTF8, "application/json");
+                if (i == 0)
+                    ed?.WriteMessage(
+                        $"\n[CAD-Agent] 도면 청크 전송 1/{total} (총 엔티티 {all.Count}개, {ExtractionEntityChunkSize}개/회)…");
+
+                var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content);
+                if (!response.IsSuccessStatusCode)
+                {
+                    string err = await response.Content.ReadAsStringAsync();
+                    CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} HTTP {(int)response.StatusCode}: {err}");
+                    ed?.WriteMessage($"\n[CAD-Agent] 청크 전송 실패 ({i + 1}/{total}): {response.StatusCode}");
+                    ed?.WriteMessage($"\n[상세]: {err}");
+                    return;
+                }
+
+                ed?.WriteMessage(
+                    (i < total - 1)
+                        ? $"\n[CAD-Agent] 청크 {i + 1}/{total} OK — 이어서 전송…"
+                        : $"\n[CAD-Agent] 마지막 청크 {total}/{total} OK. 서버가 병합·저장합니다.");
+            }
+
+            try
+            {
+                var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = sessionId };
+                AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
+            }
+            catch (Exception exb)
+            {
+                CadDebugLog.Exception("ApiClient PostMessage CAD_ANALYZE_COMPLETE (chunked)", exb);
+            }
+            int fN = focus0?.EntityCount ?? 0;
+            CadDebugLog.Info(
+                $"SendCadDataAsync chunked OK session={sessionId} full={all.Count} " +
+                $"focus={fN} active={activeIds.Count} chunks={total} compare={dwgCompareMode}"
+            );
+            ed?.WriteMessage(
+                $"\n[CAD-Agent] 전체 {all.Count}개 엔티티 {total}회 분할 전송 완료. AI 쪽 세션: {sessionId}");
+        }
+
+        private static async Task SendCadDataSinglePostAsync(
+            CadDrawingData fullDrawing, CadDrawingData? focusDrawing)
         {
             var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
 
             try
             {
                 var activeIds = CadDataExtractor.GetActiveSelectionHandles();
+                var hasFocus = focusDrawing != null && focusDrawing.EntityCount > 0;
+                var dwgCompareMode = hasFocus ? "full_with_focus" : "full_only";
 
                 var cacheSessionId = Guid.NewGuid().ToString();
                 var requestBody = new
@@ -68,9 +200,12 @@ namespace CadSllmAgent.Services
                         drawing_data = fullDrawing,
                         focus_drawing_data = focusDrawing,
                         active_object_ids = activeIds,
-                        org_id     = PluginEntry.OrgId,
-                        device_id  = PluginEntry.DeviceId,
+                        org_id = PluginEntry.OrgId,
+                        device_id = PluginEntry.DeviceId,
                         machine_id = PluginEntry.MachineId,
+                        piping_tool = CallReviewAgent,
+                        domain_type = "pipe",
+                        dwg_compare_mode = dwgCompareMode,
                     }
                 };
 
@@ -83,13 +218,19 @@ namespace CadSllmAgent.Services
 
                 if (response.IsSuccessStatusCode)
                 {
-                    // WebSocket CAD_DATA_READY를 놓쳐도(재연결 등) Redis 키와 React cad_session 동기화
+                    CadDebugLog.Info(
+                        $"SendCadDataAsync OK session={cacheSessionId} full={fullDrawing.EntityCount} " +
+                        $"focus={(focusDrawing?.EntityCount ?? 0)} active={activeIds.Count} compare={dwgCompareMode}"
+                    );
                     try
                     {
                         var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = cacheSessionId };
                         AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
                     }
-                    catch { /* noop */ }
+                    catch (Exception exb)
+                    {
+                        CadDebugLog.Exception("ApiClient PostMessage CAD_ANALYZE_COMPLETE", exb);
+                    }
 
                     if (focusDrawing != null && focusDrawing.EntityCount > 0)
                     {
@@ -110,13 +251,17 @@ namespace CadSllmAgent.Services
                 else
                 {
                     string errorDetail = await response.Content.ReadAsStringAsync();
+                    CadDebugLog.Error($"ApiClient POST /cad/analyze HTTP {(int)response.StatusCode}: {errorDetail}");
                     ed?.WriteMessage($"\n[CAD-Agent] 전송 실패: {response.StatusCode}");
                     ed?.WriteMessage($"\n[상세 원인]: {errorDetail}");
+                    ed?.WriteMessage($"\n[CAD-Agent] 전체 기록: CADAGENTLOG 명령 (로그: {CadDebugLog.GetLogFilePath()})");
                 }
             }
             catch (Exception ex)
             {
+                CadDebugLog.Exception("ApiClient.SendCadDataAsync", ex);
                 ed?.WriteMessage($"\n[CAD-Agent] 통신 오류: {ex.Message}");
+                ed?.WriteMessage($"\n[스택/파일] CADAGENTLOG | {ex.GetType().Name}: {ex.StackTrace}\n");
             }
         }
     }

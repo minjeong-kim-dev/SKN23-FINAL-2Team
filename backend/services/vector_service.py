@@ -165,6 +165,7 @@ async def search_permanent_chunks(
     query_vector: list,
     document_id: str | None = None,
     domain: str | None = None,
+    category: str | None = None,
     limit: int = 5,
 ) -> list[DocumentChunk]:
     q = select(DocumentChunk)
@@ -172,6 +173,8 @@ async def search_permanent_chunks(
         q = q.where(DocumentChunk.document_id == document_id)
     if domain:
         q = q.where(DocumentChunk.domain == domain)
+    if category:
+        q = q.where(DocumentChunk.category == category)
     q = q.order_by(DocumentChunk.dense_embedding.cosine_distance(query_vector)).limit(limit)
     result = await db.execute(q)
     return result.scalars().all()
@@ -229,6 +232,7 @@ async def search_permanent_chunks_lexical(
     query: str,
     document_id: str | None = None,
     domain: str | None = None,
+    category: str | None = None,
     limit: int = 5,
 ) -> list[DocumentChunk]:
     """tsvector(키워드) 및 pg_trgm(오타/유사도) 기반 영구 청크 검색"""
@@ -241,6 +245,9 @@ async def search_permanent_chunks_lexical(
     if domain:
         where_clauses.append("c.domain = :domain")
         params["domain"] = domain
+    if category:
+        where_clauses.append("c.category = :category")
+        params["category"] = category
 
     where_sql = " AND ".join(where_clauses)
     stmt = text(f"""
@@ -312,12 +319,17 @@ async def hybrid_search_permanent_chunks(
     query: str,
     document_id: str | None = None,
     domain: str | None = None,
+    category: str | None = None,
     limit: int = 5,
 ) -> list[DocumentChunk]:
     dense_vec = await get_embedding(query)
 
-    dense_results   = await search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=limit * 2)
-    lexical_results = await search_permanent_chunks_lexical(db, query, document_id=document_id, domain=domain, limit=limit * 2)
+    dense_results   = await search_permanent_chunks(
+        db, dense_vec, document_id=document_id, domain=domain, category=category, limit=limit * 2
+    )
+    lexical_results = await search_permanent_chunks_lexical(
+        db, query, document_id=document_id, domain=domain, category=category, limit=limit * 2
+    )
 
     return _rrf_merge(dense_results, lexical_results, limit=limit)
 
@@ -356,13 +368,18 @@ async def hybrid_search_permanent_chunks_with_rerank(
     query: str,
     document_id: str | None = None,
     domain: str | None = None,
+    category: str | None = None,
     rrf_limit: int = 20,
     final_limit: int = 5,
 ) -> list[DocumentChunk]:
     dense_vec = await get_embedding(query)
 
-    dense_results   = await search_permanent_chunks(db, dense_vec, document_id=document_id, domain=domain, limit=rrf_limit * 2)
-    lexical_results = await search_permanent_chunks_lexical(db, query, document_id=document_id, domain=domain, limit=rrf_limit * 2)
+    dense_results   = await search_permanent_chunks(
+        db, dense_vec, document_id=document_id, domain=domain, category=category, limit=rrf_limit * 2
+    )
+    lexical_results = await search_permanent_chunks_lexical(
+        db, query, document_id=document_id, domain=domain, category=category, limit=rrf_limit * 2
+    )
 
     rrf_results = _rrf_merge(dense_results, lexical_results, limit=rrf_limit)
     return await _rerank(query, rrf_results, limit=final_limit)

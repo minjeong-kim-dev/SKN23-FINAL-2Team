@@ -32,14 +32,18 @@
  *   [C# 필터링 3단계] LLM 토큰 절감:
  *     1 — OFF/FREEZE 레이어 제거       (EXE-02)
  *     2 — bbox 면적 < MinBBoxArea 제거 (점·마킹 노이즈)
- *     3 — MaxEntityCount 초과 시       bbox 면적 큰 순으로 자름
+ *     3 — maxEntityCount 제한(기본 1500) — null이면 전수 수집(분할 POST는 ApiClient)
  *
  *   handle: DWG 내 고유 16진수 ID. Python이 돌려주면 C#이 객체를 찾아 수정.
  *   bbox  : 도면 좌표 기준 최소/최대 x,y. RevCloud 위치 계산에 사용.
  *
+ * LangGraph: `PipingToolNames.GetCadEntityInfo` / `CallReviewAgent` 공통 JSON 소스
+ * (PipingToolBridge.cs).
+ *
  * Modification History :
  *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추출 추가 (SFT 거리 판단용)
  *   - 2026-04-19 (김지우) : C# active_object_ids 추출 로직 추가
+ *   - 2026-04-22 : Extract(maxEntityCount) — null이면 캡 없음(청크 업로드용)
  */
 
 using System;
@@ -62,7 +66,6 @@ namespace CadSllmAgent.Extraction
     public static class CadDataExtractor
     {
         private const double MinBBoxDimension = 0.001;
-        private const int MaxEntityCount = 1500;
 
         private static readonly HashSet<string> SupportedTypes = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -231,7 +234,8 @@ namespace CadSllmAgent.Extraction
             return result;
         }
 
-        public static CadDrawingData Extract()
+        /// <param name="maxEntityCount">null이면 모델스페이스 엔티티를 전수 수집(HTTP 분할은 ApiClient).지정 시 면적 큰 순으로 상한 적용(기본 1500).</param>
+        public static CadDrawingData Extract(int? maxEntityCount = 1500)
         {
             var sw = Stopwatch.StartNew();
             var doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -301,9 +305,10 @@ namespace CadSllmAgent.Extraction
                 }
             }
 
-            IEnumerable<CadEntity> finalEntities = rawEntities.Count <= MaxEntityCount
+            int cap = maxEntityCount ?? int.MaxValue;
+            IEnumerable<CadEntity> finalEntities = rawEntities.Count <= cap
                 ? rawEntities.Select(t => t.ent)
-                : rawEntities.OrderByDescending(t => t.area).Take(MaxEntityCount).Select(t => t.ent);
+                : rawEntities.OrderByDescending(t => t.area).Take(cap).Select(t => t.ent);
 
             foreach (var e in finalEntities) result.Entities.Add(e);
             int skippedCap = Math.Max(0, rawEntities.Count - result.Entities.Count);

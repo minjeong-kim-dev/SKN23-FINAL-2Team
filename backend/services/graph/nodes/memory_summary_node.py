@@ -10,6 +10,8 @@ Modification History :
 
 from __future__ import annotations
 
+import logging
+
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
@@ -65,6 +67,12 @@ async def summarize_oldest_turn(llm: ChatOpenAI, oldest_turn_text: str) -> str:
 
 
 async def memory_summary_node(state: AgentState) -> AgentState:
+    _sid = state.get("session_id") or (state.get("session_meta") or {}).get("session_id")
+    logging.info(
+        "[PipeGraph] memory_summary_node ENTER session=%s recent_turn_slots=%s",
+        _sid,
+        len(split_turns((state.get("recent_chat") or ""))),
+    )
     # llm = ChatOpenAI(
     #     model="qwen3.5-27b-qlora",
     #     temperature=0,
@@ -100,4 +108,10 @@ async def memory_summary_node(state: AgentState) -> AgentState:
     state["summary_text"] = summary_text
     state["recent_chat"] = recent_chat
     state["combined_memory"] = build_combined_memory(summary_text, recent_chat)
+    logging.info(
+        "[PipeGraph] memory_summary_node EXIT session=%s summary_chars=%s recent_chars=%s",
+        _sid,
+        len(summary_text or ""),
+        len(recent_chat or ""),
+    )
     return state

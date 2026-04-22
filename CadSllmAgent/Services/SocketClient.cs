@@ -1,4 +1,4 @@
-﻿/*
+/*
  * File    : CadSllmAgent/Services/SocketClient.cs
  * Author  : 김지우
  * Date : 2026-04-12
@@ -30,6 +30,7 @@ namespace CadSllmAgent.Services
                 _webSocket = new ClientWebSocket();
                 await _webSocket.ConnectAsync(new Uri(_wsUri), CancellationToken.None);
 
+                CadDebugLog.Info($"WebSocket connected {_wsUri}");
                 ed?.WriteMessage("\n[CAD-Agent] Python AI 서버에 연결되었습니다.\n");
 
                 // 수신 루프 백그라운드 실행
@@ -37,7 +38,9 @@ namespace CadSllmAgent.Services
             }
             catch (Exception ex)
             {
+                CadDebugLog.Exception("SocketClient.ConnectAsync", ex);
                 ed?.WriteMessage($"\n[CAD-Agent] 서버 연결 실패 (Python 서버가 켜져 있는지 확인): {ex.Message}\n");
+                ed?.WriteMessage($"[CAD-Agent] 자세한 내용: CADAGENTLOG → {CadDebugLog.GetLogFilePath()}\n");
             }
         }
 
@@ -73,8 +76,10 @@ namespace CadSllmAgent.Services
                     string message = Encoding.UTF8.GetString(messageBuffer.ToArray());
                     SocketMessageHandler.HandleMessage(message);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    CadDebugLog.Exception("SocketClient.ReceiveLoopAsync", ex);
+                    ed?.WriteMessage($"\n[CAD-Agent] WebSocket 수신 오류: {ex.Message} (CADAGENTLOG)\n");
                     break;
                 }
             }

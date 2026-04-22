@@ -86,9 +86,20 @@ export const useSocket = () => {
           setReviewResults(data.payload);
           setAnalyzing(false);
           if (entities.length > 0) {
-            addMessage({ id: Date.now().toString(), sender: 'agent', text: `${entities.length}건의 규격 위반이 검출되었습니다.` });
+            const n = entities.length;
+            const hasAutofix = entities.some(
+              (e: { violation?: { auto_fix?: unknown } }) => e?.violation?.auto_fix != null
+            );
+            const tail = hasAutofix
+              ? ' **수정 및 검토** 탭에서 **수정 승인**을 누르면 CAD에 반영됩니다.'
+              : ' **수정 및 검토** 탭에서 내용을 확인하세요.';
+            addMessage({
+              id: Date.now().toString(),
+              sender: 'agent',
+              text: `${n}건의 검토·수정 항목이 있습니다.${tail}`,
+            });
           } else {
-            addMessage({ id: Date.now().toString(), sender: 'agent', text: '검토 완료: 위반 사항이 없습니다.' });
+            addMessage({ id: Date.now().toString(), sender: 'agent', text: '검토 완료: 대기 항목이 없습니다.' });
           }
           break;
         }

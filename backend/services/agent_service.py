@@ -28,13 +28,18 @@ from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
 from backend.services.graph.review_graph import (
     review_graph,
     piping_review_graph,
-    electric_graph,
+    get_electric_graph,
     arch_review_graph,
     fire_review_graph,
 )
 from backend.services.graph.state import AgentState
 from backend.core.database import SessionLocal
-from backend.services.state_service import append_chat_message, load_agent_state
+from backend.services.state_service import (
+    append_chat_message,
+    load_agent_state,
+    save_agent_state,
+    tool_calls_from_workflow_steps,
+)
 from backend.services.memory_service import load_session_memory, update_recent_chat, update_summary_text
 from backend.services.graph.nodes.memory_summary_node import (
     format_turn_text, split_turns, join_turns, summarize_oldest_turn,
@@ -92,6 +97,8 @@ class AgentService:
         graph = self._get_domain_graph(domain)
 
         final_state = dict(graph_state)
+        # 이 턴 user 요청 직전의 선택 ID (DB user 행·assistant 행 fall-back)
+        active_ids_at_send = list(graph_state.get("active_object_ids") or [])
 
         async for event in graph.astream(graph_state):
             for node_name, state_values in event.items():
@@ -118,8 +125,29 @@ class AgentService:
                         {"sid": session_id},
                     )
                     if row.scalar_one_or_none() is not None:
-                        await append_chat_message(save_db, session_id, "user", user_request)
-                        await append_chat_message(save_db, session_id, "assistant", final_message)
+                        _rm = final_state.get("response_meta")
+                        resp_m = _rm if isinstance(_rm, dict) else {}
+                        wf = resp_m.get("invoked_workflow")
+                        await append_chat_message(
+                            save_db,
+                            session_id,
+                            "user",
+                            user_request,
+                            tool_calls=[],
+                            active_object_ids=active_ids_at_send,
+                            message_metadata={"source": "run_stream", "domain": str(domain)},
+                        )
+                        asst_ids = list(final_state.get("active_object_ids") or active_ids_at_send)
+                        await append_chat_message(
+                            save_db,
+                            session_id,
+                            "assistant",
+                            final_message,
+                            tool_calls=tool_calls_from_workflow_steps(wf),
+                            active_object_ids=asst_ids,
+                            agent_name=f"{str(domain)}_graph",
+                            message_metadata=resp_m if resp_m else None,
+                        )
             except Exception as e:
                 print(f"[run_stream DB 저장 실패] {e}")
 
@@ -167,7 +195,7 @@ class AgentService:
             if not drawing_data and draw_cache_id:
                 if (cad_session_id or "").strip():
                     logger.warning(
-                        "[AgentService] Redis/S3에 drawing:%s 없음 (TTL 만료 또는 추출 실패)",
+                        "[AgentService] drawing_path/S3에 session=%s 없음 (추출·S3 저장 실패 또는 TTL)",
                         draw_cache_id,
                     )
                 else:
@@ -231,8 +259,27 @@ class AgentService:
                         if row.scalar_one_or_none() is None:
                             raise ValueError("session not in DB")
                         
-                        await append_chat_message(db, session_id, "user", user_text)
-                        await append_chat_message(db, session_id, "assistant", ai_response)
+                        resp_m = result_dict.get("response_meta") or {}
+                        wf2 = (resp_m.get("invoked_workflow") if isinstance(resp_m, dict) else None)
+                        await append_chat_message(
+                            db,
+                            session_id,
+                            "user",
+                            user_text,
+                            tool_calls=[],
+                            active_object_ids=active_object_ids,
+                            message_metadata={"source": "agent_chat", "domain": str(domain)},
+                        )
+                        await append_chat_message(
+                            db,
+                            session_id,
+                            "assistant",
+                            ai_response,
+                            tool_calls=tool_calls_from_workflow_steps(wf2),
+                            active_object_ids=active_object_ids,
+                            agent_name=f"{str(domain)}_graph",
+                            message_metadata=resp_m if resp_m else None,
+                        )
 
                         turns = split_turns(recent_chat)
                         turns.append(format_turn_text(user_text, ai_response))
@@ -255,6 +302,32 @@ class AgentService:
                     pass 
                 except Exception as e:
                     print(f"[Chat DB 저장 실패] {e}")
+
+            # /agent/start 와 동일하게 REVIEW_RESULT 를 cad 그룹에 전송.
+            # USER_CHAT 전용 LLM 턴은 기존엔 WebSocket이 없어 C#이 pending_fix/RevCloud를 못 받음.
+            final_st: dict = dict(result_dict) if isinstance(result_dict, dict) else {}
+            final_st["recent_chat"] = recent_chat
+            final_st["summary_text"] = summary_text
+            rr0 = final_st.get("review_result") or {}
+            has_pending0 = bool(final_st.get("pending_fixes"))
+            has_viols0 = bool((rr0 if isinstance(rr0, dict) else {}).get("violations"))
+            if session_id and (has_pending0 or has_viols0):
+                if has_pending0:
+                    try:
+                        async with SessionLocal() as db:
+                            await save_agent_state(
+                                db, str(session_id), final_st
+                            )  # type: ignore[arg-type]
+                    except Exception as e:
+                        logger.warning("[Chat] save_agent_state 실패: %s", e)
+                try:
+                    from backend.api.routers import agent_api as _agent_api_mod
+
+                    await _agent_api_mod._send_review_websocket(
+                        str(session_id), final_st, ai_response
+                    )
+                except Exception as e:
+                    logger.warning("[Chat] REVIEW_RESULT 브로드캐스트 실패: %s", e)
 
             return ai_response
 
@@ -289,6 +362,11 @@ class AgentService:
         new_state = {**state}
         
         # 3. LangGraph 필수 스키마 키 덮어쓰기
+        ih = (payload.get("intent_hint") or state.get("intent_hint") or "")
+        if isinstance(ih, str):
+            ih = ih.strip() or None
+        else:
+            ih = None
         new_state.update({
             "session_id": str(session_id),
             "org_id": org_id,
@@ -311,12 +389,16 @@ class AgentService:
                 "spec_guid": payload.get("spec_guid") or (state.get("session_extra") or {}).get("spec_guid"),
             },
         })
+        if ih is not None:
+            new_state["intent_hint"] = ih
+        else:
+            new_state.pop("intent_hint", None)
         
         return new_state
 
     def _get_domain_graph(self, domain):
         if domain == "pipe": return piping_review_graph
-        if domain == "elec": return electric_graph
+        if domain == "elec": return get_electric_graph()
         if domain == "arch": return arch_review_graph
         if domain == "fire": return fire_review_graph
         return review_graph
@@ -327,8 +409,14 @@ class AgentService:
             "current_step": result_state.get("current_step", ""),
             "drawing_data": result_state.get("drawing_data", {}),
             "retrieved_laws": result_state.get("retrieved_laws", []),
+            "retrieved_specs": result_state.get("retrieved_specs", []),
             "review_result": result_state.get("review_result", {}),
             "active_object_ids": result_state.get("active_object_ids", []),
             "pending_fixes": result_state.get("pending_fixes", []),
+            "summary_text": result_state.get("summary_text", ""),
+            "recent_chat": result_state.get("recent_chat", ""),
+            "combined_memory": result_state.get("combined_memory", ""),
+            "assistant_response": result_state.get("assistant_response", ""),
+            "response_meta": result_state.get("response_meta") or {},
             "received_payload": payload,
         }

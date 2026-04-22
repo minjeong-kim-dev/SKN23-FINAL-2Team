@@ -14,11 +14,15 @@ Modification History :
     - 2026-04-16 (송주엽) : 공통 다중객체 매핑 모듈(common.multi_object_mapper) 연동.
                             map_texts_to_blocks() / async_map_texts_to_blocks() 메서드 추가.
                             배관 도메인 LayerBonusConfig(L4/TEX) 적용.
+    - 2026-04-23 : CAD_JSON_DEBUG 시 최상위 키·요소 샘plers(handle/type/attributes 키) INFO 로그
 """
 
 import json
+import logging
 import re
 from typing import Any
+
+from backend.core.config import settings
 
 from backend.services.agents.common.multi_object_mapper import (
     LayerBonusConfig,
@@ -90,7 +94,13 @@ class ParserAgent:
         """
         try:
             data = json.loads(layout_data) if isinstance(layout_data, str) else layout_data
-        except (json.JSONDecodeError, TypeError):
+        except (json.JSONDecodeError, TypeError) as e:
+            if settings.CAD_JSON_DEBUG:
+                logging.getLogger(__name__).info(
+                    "[ParserAgent] JSON decode/type error: %s input_type=%s",
+                    e,
+                    type(layout_data).__name__,
+                )
             return {"elements": [], "error": "layout_data 파싱 실패"}
 
         term_map: dict[str, str] = (mapping_table or {}).get("term_map", {})
@@ -98,10 +108,27 @@ class ParserAgent:
 
         # C# 형식("entities") 과 내부 형식("elements") 모두 허용
         raw_entities: list = data.get("entities") or data.get("elements") or []
+        _log = logging.getLogger(__name__)
+        if settings.CAD_JSON_DEBUG:
+            _log.info(
+                "[ParserAgent] layout top-level keys=%s entities_or_elements=%s",
+                list(data.keys()) if isinstance(data, dict) else type(data).__name__,
+                len(raw_entities),
+            )
 
-        parsed = []
+        parsed: list[dict] = []
+        skipped_no_required = 0
         for item in raw_entities:
+            if not isinstance(item, dict):
+                skipped_no_required += 1
+                continue
             if not self._REQUIRED.issubset(item.keys()):
+                skipped_no_required += 1
+                if settings.CAD_JSON_DEBUG:
+                    _log.info(
+                        "[ParserAgent] skip entity (need handle+type) keys=%s",
+                        list(item.keys())[:24],
+                    )
                 continue
 
             handle   = str(item["handle"])
@@ -167,6 +194,26 @@ class ParserAgent:
                 "material":     material,
                 "attributes":   attrs,
             })
+
+        if settings.CAD_JSON_DEBUG:
+            _log.info(
+                "[ParserAgent] parsed=%s skipped_missing_handle_type=%s",
+                len(parsed),
+                skipped_no_required,
+            )
+            for i, el in enumerate(parsed[:3]):
+                ak = list((el.get("attributes") or {}).keys())[:16]
+                _log.info(
+                    "[ParserAgent] element[%s] id=%r handle=%r type=%r layer=%r pos=%s mat=%r attr_keys=%s",
+                    i,
+                    el.get("id"),
+                    el.get("handle"),
+                    el.get("type"),
+                    el.get("layer"),
+                    el.get("position"),
+                    el.get("material"),
+                    ak,
+                )
 
         return {"elements": parsed}
 
