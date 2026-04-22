@@ -5,22 +5,15 @@ Create  : 2026-04-13
 Description : Cadence AI Agent 전체 시스템 데이터베이스 모델 (SQLAlchemy ORM)
 
 Modification History :
-    - 2026-04-14 (김지우) : DB 스키마 업데이트
-    - 2026-04-15 (양창일) : chat_sessions 기억 저장 구조를 TEXT 기반으로 리팩토링
-    - 2026-04-15 (송주엽) : chat_messages/review_results JSONB → TEXT, review_results action 컬럼 추가
-    - 2026-04-16 (송주엽) : Seat Add-on 과금 모델 반영
-                            payments — payment_type / added_seats / proration_days 추가
-                            organizations — daily_token_limit 추가
-                            subscription_plans 마스터 테이블 추가
-                            payments.payment_type — 'plan_upgrade' 값 추가
-                            api_usage_logs — (org_id, date_dt) 복합 인덱스 추가
-    - 2026-04-16 (김지우) : review_results 테이블 수정
-    - 2026-04-19 (김지우) : cad_entities 삭제, sparse_embedding 제거, search_vector(tsvector) 및 pg_trgm 인덱스 추가
+    - 2026-04-16 (송주엽) : Seat Add-on 과금 모델 반영, api_usage_logs 인덱스 추가
+    - 2026-04-19 (김지우) : cad_entities 삭제, search_vector(tsvector) 및 pg_trgm 인덱스 추가
+    - 2026-04-22 (김지우) : 대용량 테이블 PK Integer(Identity) 변환, sparse_embedding 제거
+    - 2026-04-22 (김지우) : 최신 DBeaver ERD 기준 스키마 완벽 동기화 (domain 컬럼명 통일, 길이 제한 적용, 미사용 컬럼 정리)
 """
 
 import enum
 import uuid
-from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text, Enum
+from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text, Enum, Identity, Date
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.sql import func
 
@@ -30,57 +23,52 @@ from backend.core.database import Base
 
 
 class SubscriptionPlan(Base):
-    """
-    요금제 마스터 테이블.
-    plan 코드별 가격·시트·주기 정보를 저장합니다.
-    업그레이드 차액(Proration) 계산 시 이 테이블을 조회합니다.
-    """
     __tablename__ = "subscription_plans"
-    plan_code               = Column(String(20), primary_key=True)   # 'basic', 'pro_yearly' 등
-    plan_name               = Column(String(50), nullable=False)      # UI 표시명 (예: "프로 연간 구독")
-    billing_cycle           = Column(String(20), nullable=False, default="yearly")  # 'monthly' | 'yearly'
-    base_price              = Column(Numeric(12, 2), nullable=False)  # 기본 구독 요금
-    base_seats              = Column(Integer, nullable=False)         # 기본 제공 시트 수
-    addon_price_per_seat    = Column(Numeric(12, 2), nullable=False)  # 추가 시트 1개당 단가
-    daily_token_limit       = Column(Integer, nullable=True)          # 플랜 기본 일일 토큰 한도 (NULL=무제한)
-    per_seat_token_bonus    = Column(Integer, nullable=True, default=0) # 시트 1개 추가 시 일일 토큰 추가분
-    is_active               = Column(Boolean, nullable=False, default=True)   # 현재 판매 중 여부
+    plan_code               = Column(String(20), primary_key=True)
+    plan_name               = Column(String(50), nullable=False)
+    billing_cycle           = Column(String(20), nullable=False, default="yearly")
+    base_price              = Column(Numeric(12, 2), nullable=False)
+    base_seats              = Column(Integer, nullable=False)
+    addon_price_per_seat    = Column(Numeric(12, 2), nullable=False)
+    daily_token_limit       = Column(Integer, nullable=True)
+    is_active               = Column(Boolean, nullable=False, default=True)
+    per_seat_token_bonus    = Column(Integer, nullable=True, default=0)
 
 
 class SystemAdmin(Base):
     __tablename__ = "system_admins"
-    id = Column(String, primary_key=True, index=True)
-    email = Column(String, unique=True, index=True)
-    password_hash = Column(String)
-    role = Column(String, default="super_admin")
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    email = Column(String(255), unique=True, index=True)
+    password_hash = Column(Text)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    role = Column(String(50), default="super_admin")
 
 
 class Organization(Base):
     __tablename__ = "organizations"
-    id = Column(String, primary_key=True, index=True)
-    company_name = Column(String)
-    admin_email = Column(String, unique=True)
-    password_hash = Column(String)
-    plan = Column(String, default="basic")
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    company_name = Column(String(200))
+    admin_email = Column(String(255), unique=True)
+    password_hash = Column(Text)
+    plan = Column(String(20), default="basic")
     max_seats = Column(Integer)
-    daily_token_limit = Column(Integer, nullable=True)          # 일일 자정 리셋의 기준이 되는 원발 한도 (플랜기본 + 추가시트보너스)
-    remaining_daily_tokens = Column(Integer, nullable=True)     # 사용 시 실시간 차감되는 잔여 토큰량 (0 이하 시 차단)
-    business_reg_number = Column(String)
-    business_reg_s3_url = Column(String)
-    verification_status = Column(String, default="pending")
+    business_reg_number = Column(String(50))
+    business_reg_s3_url = Column(Text)
+    verification_status = Column(String(20), default="pending")
     verified_by = Column(String, nullable=True)
     verified_at = Column(DateTime(timezone=True), nullable=True)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    daily_token_limit = Column(Integer, nullable=True)
+    remaining_daily_tokens = Column(Integer, nullable=True)
 
 
 class License(Base):
     __tablename__ = "licenses"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
-    api_key = Column(String, unique=True, index=True)
-    status = Column(String, default="active")
+    api_key = Column(String(64), unique=True, index=True)
+    status = Column(String(20), default="active")
     starts_at = Column(DateTime(timezone=True), server_default=func.now())
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -88,12 +76,9 @@ class License(Base):
 
 class Device(Base):
     __tablename__ = "devices"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     license_id = Column(String, ForeignKey("licenses.id", ondelete="CASCADE"))
-    machine_id = Column(String, unique=True)
-    hostname = Column(String, nullable=True)
-    os_user = Column(String, nullable=True)
-    display_name = Column(String, nullable=True)
+    machine_id = Column(String(128), unique=True)
     is_active = Column(Boolean, default=True)
     first_seen = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True), onupdate=func.now())
@@ -101,97 +86,93 @@ class Device(Base):
 
 class Payment(Base):
     __tablename__ = "payments"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(Integer, Identity(always=True), primary_key=True, index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
-    plan_name = Column(String)
-    payment_type = Column(String(20), nullable=False, default="subscription")  # 'subscription' | 'seat_addon' | 'plan_upgrade'
-    seats = Column(Integer, nullable=True)          # 해당 결제 시점 기준 기업 총 시트 수
-    added_seats = Column(Integer, nullable=True)    # 이번 결제로 순수하게 추가 구매한 시트 수 (seat_addon 전용)
-    proration_days = Column(Integer, nullable=True) # 일할 계산 적용 일수 (seat_addon 전용)
-    amount = Column(Integer)
-    payment_method = Column(String, nullable=True)
-    pg_provider = Column(String, nullable=True)
-    pg_transaction_id = Column(String, nullable=True)
-    status = Column(String, default="pending")
+    plan_name = Column(String(20))
+    seats = Column(Integer, nullable=True)
+    amount = Column(Numeric(12, 2))
+    payment_method = Column(String(50), nullable=True)
+    pg_provider = Column(String(50), nullable=True)
+    pg_transaction_id = Column(String(100), nullable=True)
+    status = Column(String(20), default="pending")
     generated_license_id = Column(String, nullable=True)
     billing_period_start = Column(DateTime(timezone=True), nullable=True)
     billing_period_end = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     completed_at = Column(DateTime(timezone=True), nullable=True)
+    payment_type = Column(String(20), nullable=False, default="subscription")
+    added_seats = Column(Integer, nullable=True)
+    proration_days = Column(Integer, nullable=True)
 
 
 class ApiUsageLog(Base):
     __tablename__ = "api_usage_logs"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(Integer, Identity(always=True), primary_key=True, index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
     license_id = Column(String, ForeignKey("licenses.id", ondelete="CASCADE"))
-    date_dt = Column(DateTime(timezone=True))
+    date_dt = Column(Date)
     total_requests = Column(Integer, default=0)
     total_tokens_used = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     __table_args__ = (
-        # 실시간 조직 단위 사용량 조회용 (SELECT SUM WHERE org_id=X AND date_dt=TODAY)
         Index("idx_api_usage_logs_org_date", "org_id", "date_dt"),
-        # 라이선스 단위 일별 단건 보장 (UPSERT 기준키)
         Index("idx_api_usage_logs_license_date", "license_id", "date_dt", unique=True),
     )
 
 
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     device_id = Column(String, ForeignKey("devices.id", ondelete="CASCADE"))
-    domain_type = Column(String)
-    session_title = Column(String, nullable=True)
-    summary_text = Column(Text, nullable=True, default="")
-    recent_chat = Column(Text, nullable=True, default="")
-    langgraph_thread_id = Column(String, nullable=True)
+    domain_type = Column(String(20))
+    session_title = Column(String(200), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    langgraph_thread_id = Column(String(100), nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=True)
+    summary_text = Column(Text, nullable=True, default="")
+    recent_chat = Column(Text, nullable=True, default="")
 
 
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(Integer, Identity(always=True), primary_key=True, index=True)
     session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"))
-    role = Column(String)
+    role = Column(String(20))
     content = Column(Text)
-    agent_name = Column(String, nullable=True)
-    tool_calls = Column(Text, nullable=True)           # JSON 직렬화 문자열
-    tool_call_id = Column(String, nullable=True)
-    approval_status = Column(String, nullable=True)
-    active_object_ids = Column(Text, nullable=True)    # JSON 직렬화 문자열
+    tool_calls = Column(Text, nullable=True)
+    active_object_ids = Column(Text, nullable=True)
     token_count = Column(Integer, default=0)
-    metadata_ = Column("metadata", Text, nullable=True) # JSON 직렬화 문자열
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    agent_name = Column(String(50), nullable=True)
+    tool_call_id = Column(String(100), nullable=True)
+    approval_status = Column(String(20), nullable=True)
+    metadata_ = Column("metadata", Text, nullable=True)
 
 
 class DocumentS3(Base):
     __tablename__ = "documents_s3"
-    id = Column(String, primary_key=True, index=True)
-    file_name = Column(String)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    file_name = Column(String(255))
     s3_url = Column(Text)
-    file_type = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    id = Column(Integer, Identity(always=True), primary_key=True)
     document_id = Column(String, ForeignKey("documents_s3.id", ondelete="CASCADE"))
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
     dense_embedding = Column(Vector(1024))
-    sparse_embedding = Column(JSONB, nullable=True)
+    domain = Column(Text, nullable=True)
+    category = Column(Text, nullable=True)
+    doc_name = Column(String(255), nullable=True)
+    effective_date = Column(Date, nullable=True)
+    section_id = Column(Text, nullable=True)
+    chunk_type = Column(Text, nullable=True)
     search_vector = Column(TSVECTOR, nullable=True)
-    domain = Column(String, nullable=True)
-    category = Column(String, nullable=True)
-    doc_name = Column(String, nullable=True)
-    effective_date = Column(DateTime, nullable=True)
-    section_id = Column(String, nullable=True)
-    chunk_type = Column(String, nullable=True)
     __table_args__ = (
         Index("idx_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
         Index("idx_document_chunks_section_trgm", "section_id", postgresql_using="gin", postgresql_ops={"section_id": "gin_trgm_ops"}),
@@ -207,33 +188,33 @@ class DocumentChunk(Base):
 
 class TempDocument(Base):
     __tablename__ = "temp_documents"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
     device_id = Column(String, ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
-    file_name = Column(String)
-    temp_s3_url = Column(String)
+    file_name = Column(String(255))
+    temp_s3_url = Column(Text)
     comment = Column(Text, nullable=True)
-    status = Column(String, default="pending")
+    status = Column(String(20), default="pending")
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    domain = Column(String(50), nullable=True)
 
 
 class TempDocumentChunk(Base):
     __tablename__ = "temp_document_chunks"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    id = Column(Integer, Identity(always=True), primary_key=True)
     temp_document_id = Column(String, ForeignKey("temp_documents.id", ondelete="CASCADE"))
-    org_id = Column(String, index=True)
     chunk_index = Column(Integer, nullable=True)
     content = Column(Text)
     dense_embedding = Column(Vector(1024))
-    sparse_embedding = Column(JSONB, nullable=True)
+    domain = Column(String(50), nullable=True)
+    category = Column(String(100), nullable=True)
+    doc_name = Column(String(255), nullable=True)
+    effective_date = Column(Date, nullable=True)
+    section_id = Column(String(50), nullable=True)
+    chunk_type = Column(String(50), nullable=True)
+    org_id = Column(String, index=True)
     search_vector = Column(TSVECTOR, nullable=True)
-    domain = Column(String, nullable=True)
-    category = Column(String, nullable=True)
-    doc_name = Column(String, nullable=True)
-    effective_date = Column(DateTime, nullable=True)
-    section_id = Column(String, nullable=True)
-    chunk_type = Column(String, nullable=True)
     __table_args__ = (
         Index("idx_temp_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
         Index("idx_temp_document_chunks_section_trgm", "section_id", postgresql_using="gin", postgresql_ops={"section_id": "gin_trgm_ops"}),
@@ -249,13 +230,13 @@ class TempDocumentChunk(Base):
 
 class StandardTerm(Base):
     __tablename__ = "standard_terms"
-    id = Column(String, primary_key=True, index=True)
-    domain_type = Column(String)
-    category = Column(String, nullable=True)
-    standard_name = Column(String)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    domain = Column(String(50))                      # ERD 기준: domain_type -> domain 변경
+    category = Column(String(100), nullable=True)
+    standard_name = Column(String(255))
     aliases = Column(JSONB, nullable=True)
-    unit_type = Column(String, nullable=True)
-    legal_reference = Column(String, nullable=True)
+    unit_type = Column(String(50), nullable=True)
+    legal_reference = Column(String(255), nullable=True)
     description = Column(Text, nullable=True)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -264,34 +245,34 @@ class StandardTerm(Base):
 
 class MappingRule(Base):
     __tablename__ = "mapping_rules"
-    id = Column(String, primary_key=True, index=True)
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
-    domain_type = Column(String)
-    rule_type = Column(String, nullable=True)
-    source_key = Column(String)
+    domain = Column(String(20))                      # ERD 기준: domain_type -> domain 변경
+    rule_type = Column(String(30), nullable=True)
+    source_key = Column(String(200))
     style_config = Column(JSONB, nullable=True)
-    standard_term_id = Column(String, ForeignKey("standard_terms.id", ondelete="RESTRICT"), nullable=True)
     is_active = Column(Boolean, default=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    standard_term_id = Column(String, ForeignKey("standard_terms.id", ondelete="RESTRICT"), nullable=True)
 
 
 class FixStatus(str, enum.Enum):
-    PENDING = "PENDING"       # AI 검토 완료, 사용자 대기 중
-    CONFIRMED = "CONFIRMED"   # 사용자가 승인함 (C# 실행 대기)
-    APPLIED = "APPLIED"       # C#에서 실제 도면 수정 완료
-    REJECTED = "REJECTED"     # 사용자가 거절함
+    PENDING = "PENDING"
+    CONFIRMED = "CONFIRMED"
+    APPLIED = "APPLIED"
+    REJECTED = "REJECTED"
 
 
 class ReviewResult(Base):
     __tablename__ = "review_results"
-    id = Column(String, primary_key=True, index=True, default=lambda: str(uuid.uuid4()))
+    id = Column(Integer, Identity(always=True), primary_key=True, index=True)
     session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False)
-    target_handle = Column(String, index=True, nullable=False)
-    violation_type = Column(String, nullable=False)
-    violation_level = Column(String, default="WARNING", index=True)
-    action = Column(String, nullable=True, default="")         
+    target_handle = Column(Text, index=True, nullable=False)
+    violation_type = Column(Text, nullable=False)
+    violation_level = Column(Text, default="WARNING", index=True)
+    action = Column(Text, nullable=True, default="")         
     description = Column(Text, nullable=True)
-    reference_chunk_id = Column(String, nullable=True, index=True)
+    reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True, index=True)
     proposed_fix = Column(Text, nullable=True)  
     status = Column(Enum(FixStatus), default=FixStatus.PENDING, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
