@@ -39,15 +39,15 @@ class S3Manager:
     ) -> str:
         """
         지우님의 최종 확정 아키텍처 (temp 제거 버전)
-        - spec: {org_id}/spec/{domain}/{uuid}.pdf
-        - cad:  {org_id}/{device_id}/cad/{type}/{uuid}.json
+        - spec: org/{org_id}/spec/{domain}/{uuid}.pdf
+        - cad:  org/{org_id}/{device_id}/cad/{type}/{uuid}.json
         """
         if data_type == 'spec':
             # 시방서는 장비(device_id)에 귀속되지 않고 조직(org_id) 레벨에서 공유
-            return f"{org_id}/spec/{domain}/{uuid}.{extension}"
+            return f"org/{org_id}/spec/{domain}/{uuid}.{extension}"
         
         # 도면 작업 데이터는 기기별 cad 폴더 하위로 관리
-        return f"{org_id}/{device_id}/cad/{data_type}/{uuid}.json"
+        return f"org/{org_id}/{device_id}/cad/{data_type}/{uuid}.json"
 
     def _upload_json_sync(self, s3_key: str, data: dict, use_kms: bool = False) -> str:
         """동기 방식의 S3 업로드 (보안 전략 적용)"""

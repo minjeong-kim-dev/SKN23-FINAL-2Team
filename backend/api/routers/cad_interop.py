@@ -128,13 +128,13 @@ async def analyze_cad(
 
         logging.info(f"[CAD Interop] org_id='{org_id}', device_id='{device_id}' (machine_id='{machine_id}')")
 
-        # S3 경로를 미리 계산해서 핫캐시와 함께 포인터도 저장
+        # S3 경로를 미리 계산해서 포인터만 Redis에 저장 (OOM 방지)
         s3_path = (
-            f"{org_id}/{device_id}/cad/raw/{session_id}.json"
+            f"org/{org_id}/{device_id}/cad/raw/{session_id}.json"
             if org_id and device_id
             else f"raw/{session_id}.json"
         )
-        await cad_service.cache_drawing(session_id, drawing_data, s3_path=s3_path)
+        await cad_service.cache_drawing_path(session_id, s3_path)
         # S3 실제 업로드는 백그라운드
         background_tasks.add_task(
             cad_service.save_to_s3, session_id, drawing_data, org_id, device_id
