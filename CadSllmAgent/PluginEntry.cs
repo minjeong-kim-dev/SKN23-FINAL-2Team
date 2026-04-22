@@ -39,6 +39,9 @@ namespace CadSllmAgent
         {
             try
             {
+                // 1. 도면이 바뀌었으니 React의 위반사항 UI를 비워라! (새 액션 추가 권장)
+                AgentPalette.PostMessage("{\"action\":\"CLEAR_REVIEW_UI\"}");
+
                 var dir = TempSpecLinkService.GetActiveDwgDirectory();
                 if (!string.IsNullOrEmpty(dir))
                     AgentPalette.SyncTempSpecLinkFromDisk(dir);

@@ -1,1 +1,1 @@
-"""Electric init"""
+# 전기
