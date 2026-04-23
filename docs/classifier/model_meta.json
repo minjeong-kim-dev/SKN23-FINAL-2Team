@@ -1,0 +1,15 @@
+{
+  "best_model": "SVM",
+  "test_accuracy": 1.0,
+  "test_f1_macro": 1.0,
+  "test_roc_auc": 1.0,
+  "per_class_f1": {
+    "건축": 1.0,
+    "배관": 1.0,
+    "소방": 1.0,
+    "전기": 1.0
+  },
+  "cv_f1_macro": 0.9968194577903079,
+  "feature_dim": 46,
+  "save_path": "/Users/gimdabin/SKN23-FINAL-2TEAM/backend/classifier_models/domain_classifier.pkl"
+}

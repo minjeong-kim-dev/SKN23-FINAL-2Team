@@ -18,8 +18,14 @@ const LS_KEY = "cad-agent-sessions";
 
 // 한글 에이전트명 → 도메인 코드 매핑
 const AGENT_TO_DOMAIN: Record<string, string> = {
-  "전기": "elec", "배관": "pipe", "건축": "arch", "소방": "fire",
-  "elec": "elec", "pipe": "pipe", "arch": "arch", "fire": "fire",
+  전기: "elec",
+  배관: "pipe",
+  건축: "arch",
+  소방: "fire",
+  elec: "elec",
+  pipe: "pipe",
+  arch: "arch",
+  fire: "fire",
 };
 
 // ── 타입 ─────────────────────────────────────────────────────────────
@@ -101,9 +107,9 @@ export async function fetchSessionList(
       }));
   }
 
-  const domain   = AGENT_TO_DOMAIN[agentType] ?? agentType;
+  const domain = AGENT_TO_DOMAIN[agentType] ?? agentType;
   const deviceId = localStorage.getItem("skn23_device_id") ?? "";
-  const params   = new URLSearchParams({ agent_type: domain });
+  const params = new URLSearchParams({ agent_type: domain });
   if (deviceId) params.set("device_id", deviceId);
 
   const res = await fetch(`${API_BASE}/sessions?${params}`);
@@ -159,12 +165,16 @@ export async function createSession(
     };
   }
 
-  const domain   = AGENT_TO_DOMAIN[agentType] ?? agentType;
+  const domain = AGENT_TO_DOMAIN[agentType] ?? agentType;
   const deviceId = localStorage.getItem("skn23_device_id") ?? "";
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ agent_type: domain, dwg_filename: dwgFilename, device_id: deviceId }),
+    body: JSON.stringify({
+      agent_type: domain,
+      dwg_filename: dwgFilename,
+      device_id: deviceId,
+    }),
   });
   if (!res.ok) throw new Error(`세션 생성 실패: ${res.status}`);
   return res.json();

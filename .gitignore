@@ -97,3 +97,23 @@ gemini.md
 .bak
 .dwl
 .dwl2
+*.dxf
+*.dwg
+
+# --- 데이터셋 / 학습 데이터 ---
+dataset/
+dataset_raw/
+ft01_dataset/
+ft01_dataset_augmented/
+ft01_dataset_test/
+ft01_dataset_train/
+
+# --- 도메인 분류기 임시 산출물 ---
+temp_dxf/
+catboost_info/
+
+# --- Jupyter 체크포인트 ---
+.ipynb_checkpoints/
+
+# --- Vite 자동 생성 캐시 ---
+frontend/.vite/
