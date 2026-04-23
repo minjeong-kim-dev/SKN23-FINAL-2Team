@@ -89,12 +89,7 @@
     "circle_dominance",
     "hatch_to_line_ratio"
   ],
-  "classes": [
-    "arch",
-    "elec",
-    "fire",
-    "pipe"
-  ],
+  "classes": ["arch", "elec", "fire", "pipe"],
   "domain_counts": {
     "arch": 91,
     "elec": 83,

@@ -10,9 +10,9 @@ Description :
     사용처: backend/services/agent_service.py
         → domain="auto" 처리 시 DomainClassifier.predict() 호출
 
-    모델 경로: backend/classifier_models/domain_classifier.pkl
-               backend/classifier_models/label_encoder.pkl
-               backend/classifier_models/domain_classifier_meta.json
+    모델 경로: backend/api/classifier_models/domain_classifier.pkl
+               backend/api/classifier_models/label_encoder.pkl
+               backend/api/classifier_models/domain_classifier_meta.json
 
 Modification History :
     2026-04-21 | 김다빈 | 최초 작성
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 
 # 모델 파일 기본 경로 (프로젝트 루트 기준)
 _PROJECT_ROOT = Path(__file__).resolve().parents[5]
-_MODEL_DIR    = _PROJECT_ROOT / "backend" / "classifier_models"
+_MODEL_DIR    = _PROJECT_ROOT / "backend" / "api" / "classifier_models"
 
 # 도메인 코드 → 도메인 문자열 매핑
 DOMAIN_LABELS = ["arch", "elec", "fire", "pipe"]

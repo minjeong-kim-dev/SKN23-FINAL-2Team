@@ -145,6 +145,7 @@ export const useSocket = () => {
 
         case "DOMAIN_MISMATCH": {
           const p = data.payload || {};
+          setAnalyzing(false);
           setDomainMismatch({
             predicted_domain: p.predicted_domain,
             predicted_domain_kr: p.predicted_domain_kr,
