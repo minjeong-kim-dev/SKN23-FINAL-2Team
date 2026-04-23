@@ -63,6 +63,7 @@ class AgentReviewRequest(BaseModel):
     user_prompt: Optional[str] = None
     org_id: Optional[str] = None
     machine_id: Optional[str] = None
+    skip_classification: bool = False
 
 class AgentReviewResponse(BaseModel):
     status: str
@@ -202,6 +203,7 @@ async def start_agent_review(
             "org_id": org_id,
             "spec_guid": spec_guid,
             "intent_hint": "review",
+            "skip_classification": body.skip_classification,
         }
 
         try:
@@ -219,6 +221,7 @@ async def start_agent_review(
             payload=payload,
             job_id=job_id,
             cad_cache_id=cad_cache_id,
+            skip_classification=body.skip_classification,
         )
 
         return AgentReviewResponse(
@@ -233,7 +236,10 @@ async def start_agent_review(
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str, cad_cache_id: str | None = None):
+# 도메인 코드 → 한글 매핑 (DOMAIN_MISMATCH 메시지용)
+_DOMAIN_KR = {"arch": "건축", "elec": "전기", "fire": "소방", "pipe": "배관"}
+
+async def run_agent_background_task(session_id: str, domain: str, payload: dict, job_id: str, cad_cache_id: str = None, skip_classification: bool = False):
     async with SessionLocal() as db:
         try:
             try:
@@ -307,6 +313,50 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             print(f"[Agent DEBUG] cache_key={cache_key}, entities={len(entities)}, "
                   f"active_ids={len(active_object_ids)}, specs={len(state['retrieved_specs'])}, "
                   f"laws={len(runtime_retrieved_laws)}")
+
+            # ── 도메인 분류기: 사용자 선택 도메인 vs 분류기 예측 비교 ──
+            if not skip_classification and runtime_drawing_data and entities:
+                try:
+                    from backend.services.agents.common.domain_classifier.classifier import DomainClassifier
+                    clf = DomainClassifier()
+                    if clf.is_loaded:
+                        probabilities = clf.predict_proba(runtime_drawing_data)
+                        predicted_domain = max(probabilities, key=probabilities.get)
+                        predicted_prob = probabilities.get(predicted_domain, 0.0)
+                        user_prob = probabilities.get(domain, 0.0)
+
+                        logging.info(
+                            f"[DomainClassifier] session={session_id} "
+                            f"user_domain={domain}({user_prob:.2%}), "
+                            f"predicted={predicted_domain}({predicted_prob:.2%}), "
+                            f"all={probabilities}"
+                        )
+
+                        if predicted_domain != domain and predicted_prob > user_prob:
+                            predicted_kr = _DOMAIN_KR.get(predicted_domain, predicted_domain)
+                            user_kr = _DOMAIN_KR.get(domain, domain)
+                            await manager.send_to_group(
+                                {
+                                    "action": "DOMAIN_MISMATCH",
+                                    "session_id": session_id,
+                                    "payload": {
+                                        "predicted_domain": predicted_domain,
+                                        "predicted_domain_kr": predicted_kr,
+                                        "original_domain": domain,
+                                        "original_domain_kr": user_kr,
+                                        "probabilities": probabilities,
+                                        "message": f"{predicted_kr} 도면으로 예측됩니다. 계속 진행하시겠습니까?",
+                                    },
+                                },
+                                "ui",
+                            )
+                            logging.info(
+                                f"[DomainClassifier] DOMAIN_MISMATCH 전송 — "
+                                f"{user_kr}({domain}) → {predicted_kr}({predicted_domain})"
+                            )
+                            return  # 에이전트 실행 중단, 사용자 확인 대기
+                except Exception as clf_err:
+                    logging.warning(f"[DomainClassifier] 분류 실패 (무시하고 계속): {clf_err}")
             if entities:
                 sample = entities[0]
                 print(f"[Agent DEBUG] entity sample: type={sample.get('type')}, layer={sample.get('layer')}, keys={list(sample.keys())[:8]}")
