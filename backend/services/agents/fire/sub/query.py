@@ -51,7 +51,7 @@ class QueryAgent:
             stmt = (
                 select(MappingRule.source_key, StandardTerm.standard_name)
                 .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
-                .where(MappingRule.domain_type == "fire")
+                .where(MappingRule.domain == "fire")
                 .where(MappingRule.is_active == True)
             )
             rows = db.execute(stmt).all()

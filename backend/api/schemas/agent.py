@@ -68,6 +68,10 @@ class AgentExecuteData(BaseModel):
     referenced_laws: list[str]
     review_result: AgentReviewResultResponse
     pending_fixes: list[PendingFixResponse]
+    response_meta: dict[str, Any] = Field(
+        default_factory=dict,
+        description="RAG vs LLM 직답, 인용 DB·청크 메타(배관 도메인)",
+    )
     received_payload: dict[str, Any] = Field(
         ...,
         description="이번 실행에서 실제로 사용한 런타임 payload 원본",

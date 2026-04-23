@@ -161,11 +161,11 @@
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
 | `id` | `UUID` | PK | N | `uuid_generate_v4()` | 세션 고유 식별자 |
-| `device_id` | `UUID` | FK | N | - | 단말기 ID |
+| `device_id` | `UUID` | FK | Y | - | 단말기 ID (앱/마이그레이션: nullable 허용) |
 | `domain_type` | `VARCHAR(20)` | - | N | - | 대화 도메인 |
 | `session_title` | `VARCHAR(200)` | - | Y | - | 노출 제목 |
-| `summary_text` | `TEXT` | - | Y | `''` | 누적 대화 요약 |
-| `recent_chat` | `TEXT` | - | Y | `''` | 최근 5턴 원문 |
+| `summary_text` | `TEXT` | - | N | `''` | 누적 대화 요약 |
+| `recent_chat` | `TEXT` | - | N | `''` | 최근 5턴 원문 |
 | `langgraph_thread_id`| `VARCHAR(100)` | - | Y | - | 스레드 ID |
 | `expires_at` | `TIMESTAMPTZ` | - | Y | - | 만료 시간 |
 | `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 생성 시간 |
@@ -291,17 +291,19 @@
 
 #### 3.16. `review_results` (AI 검토 결과 및 대기열)
 
+(실DB/DBeaver 기준 — `public` 스키마)
+
 | 컬럼명 | 데이터 타입 | PK/FK | Null | Default | 설명 |
 | :--- | :--- | :---: | :--: | :--- | :--- |
-| `id` | `INT` | PK | N | `IDENTITY` | 자동 증가 위반 식별자 |
-| `session_id` | `UUID` | FK | N | - | 소속 세션 |
-| `target_handle` | `TEXT` | - | N | - | 위반 객체 식별 Handle |
+| `id` | `int4` / `IDENTITY` **Always** | PK | N | (자동) | 앱 `INSERT`는 `id` 열 **생략** → DB 발급. `fix_id` = `id`를 문자열로 반환 |
+| `session_id` | `UUID` | FK | N | - | `chat_sessions` (동일 키 타입; 앱은 UUID 문자열 바인딩) |
+| `target_handle` | `TEXT` | - | N | - | 위반/수정 대상(핸들 등) |
 | `violation_type` | `TEXT` | - | N | - | 위반 종류 |
-| `violation_level` | `TEXT` | - | N | `'WARNING'` | 심각도 |
-| `reference_chunk_id` | `INT` | FK | Y | - | 근거 문서 청크 |
-| `description` | `TEXT` | - | Y | - | 위반 내용 |
+| `violation_level` | `TEXT` | - | Y | `'WARNING'` | DBeaver Not Null이 꺼진 경우도 있음 — 앱은 명시 `WARNING` |
 | `action` | `TEXT` | - | Y | `''` | 동작 유형 |
-| `proposed_fix` | `TEXT` | - | Y | - | C# 전달 파라미터 |
-| `status` | `VARCHAR(20)` | - | N | `'PENDING'` | 승인 상태 |
-| `created_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 생성 시간 |
-| `updated_at` | `TIMESTAMPTZ` | - | N | `CURRENT_TIMESTAMP` | 수정 시간 |
+| `description` | `TEXT` | - | Y | - | 위반 설명 |
+| `proposed_fix` | `TEXT` | - | Y | - | JSON 문자열(수정 제안) |
+| `status` | `public.fixstatus` (ENUM) | - | Y | `PENDING` | `PENDING` / `CONFIRMED` / `APPLIED` / `REJECTED` |
+| `created_at` | `timestamptz` | - | Y | `CURRENT_TIMESTAMP` | |
+| `updated_at` | `timestamptz` | - | Y | `CURRENT_TIMESTAMP` | |
+| `reference_chunk_id` | `int4` | FK? | Y | - | `document_chunks.id` 등 시방 근거 청크(마이그레이션 `add_review_results_reference_chunk_id.sql` 참고) |

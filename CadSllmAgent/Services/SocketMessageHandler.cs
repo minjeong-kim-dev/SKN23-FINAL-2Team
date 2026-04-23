@@ -5,9 +5,16 @@
  * Description : 
  * Python 백엔드로부터 수신한 WebSocket 메시지를 파싱하여 AutoCAD 명령을 실행.
  * 기존 WebViewMessageHandler의 로직을 계승하되, 통신 채널을 WebSocket으로 전환.
+ *
+ * E2E 연동(디버깅) 참고:
+ * 1) AutoCAD: Review/DemoReviewCommand RUNEXTRACT → /cad Interop (CAD_DATA_EXTRACTED) →
+ *    ApiClient / WebView 경로: Redis drawing_path + S3, 포커스 시 drawing_focus.
+ * 2) EXTRACT_DATA: 백엔드 websocket(websocket.py) → 본 핸들러 → Extract → 동일 /analyze 페이로드.
+ * 3) 백엔드 검토 완료 후 REJECT_FIX / APPROVE_FIX / REVIEW_RESULT: RevCloudDrawer(리비전 클라우드) 연동.
  */
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.EditorInput;
@@ -21,6 +28,11 @@ namespace CadSllmAgent.Services
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class SocketMessageHandler
     {
+        private static readonly System.Text.Json.JsonSerializerOptions _reviewResultJson = new()
+        {
+            PropertyNameCaseInsensitive = true,
+        };
+
         private static List<AnnotatedEntity> _pendingEntities = new();
 
         // 파이썬 서버에서 메시지가 오면 호출될 함수
@@ -64,7 +76,10 @@ namespace CadSllmAgent.Services
             }
             catch (Exception ex)
             {
-                ed?.WriteMessage($"\n[CAD-Agent] 메시지 처리 오류: {ex.Message}");
+                var jm = jsonMessage ?? "";
+                var preview = jm.Length > 200 ? jm.Substring(0, 200) + "…" : jm;
+                CadDebugLog.Exception("SocketMessageHandler.HandleMessage: " + preview, ex);
+                ed?.WriteMessage($"\n[CAD-Agent] 메시지 처리 오류: {ex.Message} (자세한 내용: CADAGENTLOG)");
             }
         }
 
@@ -76,7 +91,7 @@ namespace CadSllmAgent.Services
                 // 서버/LLM이 전체 맥락과 관심 영역을 함께 보도록 함.
                 ed?.WriteMessage("\n[CAD-Agent] 도면 전체 추출 중... (선택이 있으면 해당 구간 스냅샷도 함께 전송)\n");
                 var focus = CadDataExtractor.ExtractSelected();
-                var full = CadDataExtractor.Extract();
+                var full = CadDataExtractor.Extract(maxEntityCount: null);
                 if (focus != null && focus.EntityCount > 0)
                 {
                     ed?.WriteMessage($"[CAD-Agent] 선택 스냅샷: {focus.EntityCount}개 엔티티 (전체 {full.EntityCount}개와 병행 전송)\n");
@@ -89,19 +104,33 @@ namespace CadSllmAgent.Services
             }
             catch (Exception ex)
             {
-                ed?.WriteMessage($"\n[EXT-01 오류] {ex.Message}");
+                CadDebugLog.Exception("HandleExtractData", ex);
+                ed?.WriteMessage($"\n[EXT-01 오류] {ex.Message} | CADAGENTLOG");
             }
         }
 
         private static void HandleReviewResult(JsonElement root, Editor? ed)
         {
-            var payload = root.GetProperty("payload");
-            var result = JsonSerializer.Deserialize<ReviewResult>(payload.GetRawText());
-            if (result == null) return;
+            try
+            {
+                var payload = root.GetProperty("payload");
+                var result = JsonSerializer.Deserialize<ReviewResult>(payload.GetRawText(), _reviewResultJson);
+                if (result == null)
+                {
+                    CadDebugLog.Warn("HandleReviewResult: payload deserialized to null");
+                    return;
+                }
 
-            _pendingEntities = result.AnnotatedEntities;
-            RevCloudDrawer.DrawAll(_pendingEntities);
-            ed?.WriteMessage($"\n[CAD-Agent] AI 검토 결과 반영 완료 ({_pendingEntities.Count}건)");
+                _pendingEntities = result.AnnotatedEntities ?? new List<AnnotatedEntity>();
+                RevCloudDrawer.DrawAll(_pendingEntities);
+                CadDebugLog.Info($"REVIEW_RESULT entities={_pendingEntities.Count}");
+                ed?.WriteMessage($"\n[CAD-Agent] AI 검토 결과 반영 완료 ({_pendingEntities.Count}건)");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HandleReviewResult", ex);
+                ed?.WriteMessage($"\n[CAD-Agent] REVIEW_RESULT 오류: {ex.Message} (CADAGENTLOG)\n");
+            }
         }
 
         // ── [ActionAgent 연동 방향 결정] ──────────────────────────────────────────
@@ -118,17 +147,65 @@ namespace CadSllmAgent.Services
         // JSON pending_fix를 구성하는 역할이며, 실제 CAD 적용은 C#이 담당합니다.
         private static void HandleApproveFix(JsonElement root, Editor? ed)
         {
-            string violationId = root.GetProperty("payload").GetProperty("violation_id").GetString() ?? "";
-            var targets = violationId == "ALL"
-                ? _pendingEntities
-                : _pendingEntities.FindAll(e => e.Violation?.Id == violationId);
-
-            int success = 0;
-            foreach (var entity in targets)
+            try
             {
-                if (DrawingPatcher.ApplyFix(entity)) success++;
+                if (!root.TryGetProperty("payload", out var payload))
+                {
+                    ed?.WriteMessage("\n[CAD-Agent] APPROVE_FIX: payload 없음\n");
+                    return;
+                }
+                string violationId = ReadViolationIdFromPayload(payload);
+                var targets = violationId == "ALL"
+                    ? _pendingEntities
+                    : _pendingEntities.FindAll(e => e.Violation?.Id == violationId);
+
+                if (targets.Count == 0)
+                {
+                    if (_pendingEntities.Count == 0)
+                    {
+                        ed?.WriteMessage("\n[CAD-Agent] 승인 실패: CAD에 반영된 검토 결과가 없습니다. AI 검토 완료 후(리비전클라우드 표시) 다시 눌러 주세요.\n");
+                    }
+                    else
+                    {
+                        var sample = string.Join(", ", _pendingEntities.Take(5).Select(e => e.Violation?.Id ?? "?"));
+                        ed?.WriteMessage($"\n[CAD-Agent] 승인 실패: ID '{violationId}'와 일치하는 항목이 없습니다. (대기 id 예: {sample})\n");
+                    }
+                    CadDebugLog.Warn($"APPROVE_FIX no targets violationId={violationId} pending={_pendingEntities.Count}");
+                    return;
+                }
+
+                int success = 0;
+                foreach (var entity in targets)
+                {
+                    if (DrawingPatcher.ApplyFix(entity)) success++;
+                }
+                CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count}");
+                if (success == 0)
+                {
+                    ed?.WriteMessage("\n[CAD-Agent] 자동 수정 0건: auto_fix가 없거나, MATERIAL/SIZE 등은 블록(BlockReference)에만 적용됩니다. 대상이 선·원 등이면 수동으로 수정하세요. (자세한 로그: CADAGENTLOG)\n");
+                }
+                else
+                {
+                    ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: {success}건");
+                }
             }
-            ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: {success}건");
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HandleApproveFix", ex);
+                ed?.WriteMessage($"\n[CAD-Agent] APPROVE_FIX 오류: {ex.Message} (CADAGENTLOG)\n");
+            }
+        }
+
+        /// <summary>UI가 violation_id를 문자열·숫자 JSON 어느 쪽으로 보내든 동일 id로 맞춤.</summary>
+        private static string ReadViolationIdFromPayload(JsonElement payload)
+        {
+            if (!payload.TryGetProperty("violation_id", out var vid)) return "";
+            return vid.ValueKind switch
+            {
+                JsonValueKind.String => vid.GetString() ?? "",
+                JsonValueKind.Number => vid.GetRawText().Trim(),
+                _ => vid.ToString()
+            };
         }
 
         private static void HandleZoomToEntity(JsonElement root, Editor? ed)
@@ -152,16 +229,27 @@ namespace CadSllmAgent.Services
             }
             catch (Exception ex)
             {
-                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message}");
+                CadDebugLog.Exception("HandleZoomToEntity", ex);
+                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message} (CADAGENTLOG)\n");
             }
         }
 
         private static void HandleRejectFix(JsonElement root, Editor? ed)
         {
-            string violationId = root.GetProperty("payload").GetProperty("violation_id").GetString() ?? "";
+            try
+            {
+                if (!root.TryGetProperty("payload", out var payload)) return;
+                string violationId = ReadViolationIdFromPayload(payload);
 
-            RevCloudDrawer.RemoveCloud(violationId);
-            ed?.WriteMessage($"\n[CAD-Agent] 위반 {violationId} 거절 — RevCloud 제거 완료\n");
+                RevCloudDrawer.RemoveCloud(violationId);
+                CadDebugLog.Info($"REJECT_FIX id={violationId}");
+                ed?.WriteMessage($"\n[CAD-Agent] 위반 {violationId} 거절 — RevCloud 제거 완료\n");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HandleRejectFix", ex);
+                ed?.WriteMessage($"\n[CAD-Agent] REJECT_FIX 오류: {ex.Message}\n");
+            }
         }
 
     }

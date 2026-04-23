@@ -34,6 +34,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
@@ -105,7 +106,8 @@ namespace CadSllmAgent.Review
 
         private static bool ApplyByType(Document doc, Transaction tr, DBObject dbObj, AutoFix fix)
         {
-            switch (fix.Type)
+            var ft = (fix.Type ?? "").Trim().ToUpperInvariant();
+            switch (ft)
             {
                 case "ATTRIBUTE":
                     return ApplyAttribute(tr, dbObj, fix);
@@ -143,7 +145,7 @@ namespace CadSllmAgent.Review
                     return ApplyGeometry(dbObj, fix);
 
                 default:
-                    doc.Editor.WriteMessage($"\n[DrawingPatcher] 알 수 없는 fix type: {fix.Type}\n");
+                    doc.Editor.WriteMessage($"\n[DrawingPatcher] 알 수 없는 fix type: {ft}\n");
                     return false;
             }
         }
@@ -188,8 +190,10 @@ namespace CadSllmAgent.Review
         private static bool ApplyColor(DBObject obj, AutoFix fix)
         {
             if (obj is not Entity ent || fix.NewColor == null) return false;
+            int aci = fix.NewColor.Value;
+            if (aci < 0 || aci > 257) return false;
             ent.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                Autodesk.AutoCAD.Colors.ColorMethod.ByAci, (short)fix.NewColor.Value);
+                Autodesk.AutoCAD.Colors.ColorMethod.ByAci, (short)aci);
             return true;
         }
 
@@ -322,17 +326,32 @@ namespace CadSllmAgent.Review
 
         // ── 공통 헬퍼 ─────────────────────────────────────────────────────
 
-        /// <summary>16진수 handle 문자열 → ObjectId 변환.</summary>
-        private static bool TryGetObjectId(Database db, string hexHandle, out ObjectId objId)
+        /// <summary>handle 문자열(16진, 추출기와 동일) → ObjectId. 실패 시 10진 값 폴백.</summary>
+        private static bool TryGetObjectId(Database db, string handleStr, out ObjectId objId)
         {
             objId = ObjectId.Null;
+            if (string.IsNullOrWhiteSpace(handleStr)) return false;
+            var s = handleStr.Trim();
+            if (s.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+                s = s[2..];
             try
             {
-                long handleVal = Convert.ToInt64(hexHandle, 16);
-                var  handle    = new Handle(handleVal);
-                return db.TryGetObjectId(handle, out objId);
+                long h16 = Convert.ToInt64(s, 16);
+                var  h   = new Handle(h16);
+                if (db.TryGetObjectId(h, out objId) && !objId.IsNull)
+                    return true;
             }
-            catch { return false; }
+            catch { /* hex 실패 */ }
+            try
+            {
+                if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long d))
+                {
+                    var h2 = new Handle(d);
+                    return db.TryGetObjectId(h2, out objId) && !objId.IsNull;
+                }
+            }
+            catch { /* ignore */ }
+            return false;
         }
     }
 }

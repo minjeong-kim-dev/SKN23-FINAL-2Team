@@ -47,7 +47,7 @@ def check_db_connection():
 
     print(f"\n--- Unified DB Connection Test ---")
     print(f"Use SSH Tunnel: {use_ssh}")
-    
+
     if not db_host or not db_user or (use_ssh and not ssh_host):
         print("[FAIL] Missing required credentials.")
         return

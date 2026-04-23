@@ -10,6 +10,7 @@ Modification History :
     - 2026-04-08 (김민정) : vLLM 서버 및 SSH 터널 설정 추가
     - 2026-04-14 (양창일) : DB_HOST DB_PORT DB_NAME DB_USER 기반 연결을 우선 사용하도록 수정
     - 2026-04-15 (김지우) : RDS 배포 환경 대응 및 Langfuse 변수 충돌 원천 차단
+    - 2026-04-23 (김지우) : CAD_JSON_DEBUG — Parser/Compliance JSON 키·샘플 추적
 """
 
 from pydantic import Field
@@ -27,7 +28,10 @@ class Settings(BaseSettings):
     AWS_S3_BUCKET_NAME: str | None = None
     AWS_REGION: str = "ap-northeast-2"
     AWS_KMS_KEY_ID: str | None = None
-    # S3 경로 구조: {org_id}/spec/{domain}/*.pdf  |  {org_id}/{device_id}/cad/raw|analyzed/*.json
+    # S3(버킷 예: cadsllm-storage) — 코드: backend/utils/s3_manager.get_s3_key
+    #  - 테넌트 CAD: org/{org_id}/{device_id}/cad/raw|analyzed/{session_id}.json
+    #  - 조직 시방: org/{org_id}/spec/{domain}/*
+    #  - 공통 표준 standards/{arch|elec|fire|pipe}/spec|standard/ 는 별도 동기화·미구현
 
     VLLM_SERVER_URL: str = "http://localhost:8000/v1"
     VLLM_API_KEY: str = "token-unused"
@@ -56,6 +60,9 @@ class Settings(BaseSettings):
     # OpenAI 설정 추가 (테스트용)
     OPENAI_API_KEY: str | None = None
     OPENAI_MODEL_NAME: str = "gpt-4.1-mini"
+
+    # 도면 JSON 파싱·규정 LLM JSON 응답 디버그 (true 시 INFO 로그에 키/샘플 출력)
+    CAD_JSON_DEBUG: bool = False
 
     @property
     def REDIS_URL(self) -> str:

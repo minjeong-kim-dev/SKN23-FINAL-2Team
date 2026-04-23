@@ -9,17 +9,23 @@ Modification History :
     - 2026-04-19 (김지우) : cad_entities 삭제, search_vector(tsvector) 및 pg_trgm 인덱스 추가
     - 2026-04-22 (김지우) : 대용량 테이블 PK Integer(Identity) 변환, sparse_embedding 제거
     - 2026-04-22 (김지우) : 최신 DBeaver ERD 기준 스키마 완벽 동기화 (domain 컬럼명 통일, 길이 제한 적용, 미사용 컬럼 정리)
+    - 2026-04-23 : review_results.reference_chunk_id + 부분인덱스 (backend/sql/add_review_results_reference_chunk_id.sql 와 정합)
+    - 2026-04-23 : ReviewResult.id — DB가 GENERATED ALWAYS AS IDENTITY (sync_pending_fixes 는 id 열 생략)
+    - 2026-04-23 : DBeaver 기준 — organizations/licenses/devices/chat_sessions PK·FK 를 PostgreSQL UUID 와 정합 (as_uuid=False, 앱은 str)
 """
 
 import enum
 import uuid
-from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text, Enum, Identity, Date
-from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
+from sqlalchemy import Boolean, Column, DateTime, Numeric, ForeignKey, Index, Integer, String, Text, Enum, Identity, Date, text
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.sql import func
 
 from pgvector.sqlalchemy import Vector
 
 from backend.core.database import Base
+
+# 실 DB(Postgres uuid) ↔ Python str (asyncpg/HTTP 경로와 호환)
+PGUUID = UUID(as_uuid=False)
 
 
 class SubscriptionPlan(Base):
@@ -46,7 +52,7 @@ class SystemAdmin(Base):
 
 class Organization(Base):
     __tablename__ = "organizations"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     company_name = Column(String(200))
     admin_email = Column(String(255), unique=True)
     password_hash = Column(Text)
@@ -65,8 +71,8 @@ class Organization(Base):
 
 class License(Base):
     __tablename__ = "licenses"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
-    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
+    id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"))
     api_key = Column(String(64), unique=True, index=True)
     status = Column(String(20), default="active")
     starts_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -76,8 +82,8 @@ class License(Base):
 
 class Device(Base):
     __tablename__ = "devices"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
-    license_id = Column(String, ForeignKey("licenses.id", ondelete="CASCADE"))
+    id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    license_id = Column(PGUUID, ForeignKey("licenses.id", ondelete="CASCADE"))
     machine_id = Column(String(128), unique=True)
     is_active = Column(Boolean, default=True)
     first_seen = Column(DateTime(timezone=True), server_default=func.now())
@@ -87,7 +93,7 @@ class Device(Base):
 class Payment(Base):
     __tablename__ = "payments"
     id = Column(Integer, Identity(always=True), primary_key=True, index=True)
-    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
+    org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"))
     plan_name = Column(String(20))
     seats = Column(Integer, nullable=True)
     amount = Column(Numeric(12, 2))
@@ -108,8 +114,8 @@ class Payment(Base):
 class ApiUsageLog(Base):
     __tablename__ = "api_usage_logs"
     id = Column(Integer, Identity(always=True), primary_key=True, index=True)
-    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
-    license_id = Column(String, ForeignKey("licenses.id", ondelete="CASCADE"))
+    org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"))
+    license_id = Column(PGUUID, ForeignKey("licenses.id", ondelete="CASCADE"))
     date_dt = Column(Date)
     total_requests = Column(Integer, default=0)
     total_tokens_used = Column(Integer, default=0)
@@ -123,32 +129,50 @@ class ApiUsageLog(Base):
 
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
-    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
-    device_id = Column(String, ForeignKey("devices.id", ondelete="CASCADE"))
-    domain_type = Column(String(20))
+    id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    device_id = Column(PGUUID, ForeignKey("devices.id", ondelete="CASCADE"), nullable=True)
+    domain_type = Column(String(20), nullable=False)
     session_title = Column(String(200), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
-    langgraph_thread_id = Column(String(100), nullable=True)
-    expires_at = Column(DateTime(timezone=True), nullable=True)
-    summary_text = Column(Text, nullable=True, default="")
-    recent_chat = Column(Text, nullable=True, default="")
+    langgraph_thread_id = Column(
+        String(100), nullable=True, comment="예약(미사용): LangGraph thread id"
+    )
+    expires_at = Column(
+        DateTime(timezone=True), nullable=True, comment="예약(미사용): 세션 만료"
+    )
+    summary_text = Column(Text, nullable=False, server_default=text("''"), default="")
+    recent_chat = Column(Text, nullable=False, server_default=text("''"), default="")
 
 
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
     id = Column(Integer, Identity(always=True), primary_key=True, index=True)
-    session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"))
+    session_id = Column(PGUUID, ForeignKey("chat_sessions.id", ondelete="CASCADE"))
     role = Column(String(20))
     content = Column(Text)
     tool_calls = Column(Text, nullable=True)
-    active_object_ids = Column(Text, nullable=True)
+    active_object_ids = Column(
+        Text,
+        nullable=True,
+        comment="JSON 배열: 해당 메시지 시점에 도면에서 선택(포커스)되었던 엔티티 ID 목록",
+    )
     token_count = Column(Integer, default=0)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
-    agent_name = Column(String(50), nullable=True)
-    tool_call_id = Column(String(100), nullable=True)
-    approval_status = Column(String(20), nullable=True)
-    metadata_ = Column("metadata", Text, nullable=True)
+    agent_name = Column(
+        String(50), nullable=True, comment="예약(미사용): 호출한 서브에이전트명"
+    )
+    tool_call_id = Column(
+        String(100),
+        nullable=True,
+        comment="OpenAI: tool 응답이 가리킬 id; 내부: assistant 행이면 tool_calls[0].id(워크플로 1단계) 상관",
+    )
+    approval_status = Column(
+        String(20), nullable=True, comment="예약(미사용): HITL 승인 단계"
+    )
+    metadata_ = Column(
+        "metadata", Text, nullable=True, comment="예약(미사용): 메시지 부가 JSON"
+    )
 
 
 class DocumentS3(Base):
@@ -189,8 +213,8 @@ class DocumentChunk(Base):
 class TempDocument(Base):
     __tablename__ = "temp_documents"
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
-    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
-    device_id = Column(String, ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
+    org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"))
+    device_id = Column(PGUUID, ForeignKey("devices.id", ondelete="SET NULL"), nullable=True)
     file_name = Column(String(255))
     temp_s3_url = Column(Text)
     comment = Column(Text, nullable=True)
@@ -213,7 +237,7 @@ class TempDocumentChunk(Base):
     effective_date = Column(Date, nullable=True)
     section_id = Column(String(50), nullable=True)
     chunk_type = Column(String(50), nullable=True)
-    org_id = Column(String, index=True)
+    org_id = Column(PGUUID, index=True)
     search_vector = Column(TSVECTOR, nullable=True)
     __table_args__ = (
         Index("idx_temp_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
@@ -246,7 +270,7 @@ class StandardTerm(Base):
 class MappingRule(Base):
     __tablename__ = "mapping_rules"
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
-    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"))
+    org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"))
     domain = Column(String(20))                      # ERD 기준: domain_type -> domain 변경
     rule_type = Column(String(30), nullable=True)
     source_key = Column(String(200))
@@ -265,15 +289,28 @@ class FixStatus(str, enum.Enum):
 
 class ReviewResult(Base):
     __tablename__ = "review_results"
+    __table_args__ = (
+        Index(
+            "idx_review_results_reference_chunk_id",
+            "reference_chunk_id",
+            postgresql_where=text("reference_chunk_id IS NOT NULL"),
+        ),
+    )
+
     id = Column(Integer, Identity(always=True), primary_key=True, index=True)
-    session_id = Column(String, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False)
+    session_id = Column(PGUUID, ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False)
     target_handle = Column(Text, index=True, nullable=False)
     violation_type = Column(Text, nullable=False)
-    violation_level = Column(Text, default="WARNING", index=True)
-    action = Column(Text, nullable=True, default="")         
+    violation_level = Column(Text, default="WARNING", index=True, nullable=False)
+    action = Column(Text, nullable=True, default="")
     description = Column(Text, nullable=True)
-    reference_chunk_id = Column(Integer, ForeignKey("document_chunks.id", ondelete="SET NULL"), nullable=True, index=True)
-    proposed_fix = Column(Text, nullable=True)  
+    # 시방 RAG 근거: document_chunks.id (NULL 가능) — SQL 마이그레이션: backend/sql/add_review_results_reference_chunk_id.sql
+    reference_chunk_id = Column(
+        Integer,
+        ForeignKey("document_chunks.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    proposed_fix = Column(Text, nullable=True)
     status = Column(Enum(FixStatus), default=FixStatus.PENDING, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

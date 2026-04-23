@@ -1,6 +1,7 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Autodesk.AutoCAD.Runtime;
 
 // 어셈블리에 대한 일반 정보는 다음 특성 집합을 통해 
 // 제어됩니다. 어셈블리와 관련된 정보를 수정하려면
@@ -31,3 +32,7 @@ using System.Runtime.InteropServices;
 //
 [assembly: AssemblyVersion("1.0.0.0")]
 [assembly: AssemblyFileVersion("1.0.0.0")]
+
+// AutoCAD 명령 등록(플러그인 DLL 로드 시)
+[assembly: CommandClass(typeof(CadSllmAgent.commands.AgentCommands))]
+[assembly: CommandClass(typeof(CadSllmAgent.Review.DemoReviewCommand))]

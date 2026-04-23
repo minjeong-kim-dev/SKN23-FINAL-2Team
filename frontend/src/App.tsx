@@ -6,9 +6,11 @@
  *  2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가
  *  2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가
  *  2026-04-21 (Antigravity) : 부분 추출 및 수정 로직 일관성 개선
+ *  2026-04-23 : 채팅 본문 글꼴 축소(12px)
  */
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import ReactMarkdown from "react-markdown";
 import { useSocket, LAST_CAD_SESSION_STORAGE_KEY } from "./hooks/useSocket";
 import { useAgentStore } from "./store/agentStore";
 import {
@@ -67,6 +69,10 @@ function ChatApp() {
   const [activeTab, setActiveTab] = useState<TabId>("chat");
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [showApiAlert, setShowApiAlert] = useState(false);
+
+  const pendingFixCount = (violations as any[]).filter(
+    (v) => v?.violation?.id != null && v.violation.id !== "" && !resolved.has(String(v.violation.id))
+  ).length;
 
   const isApiRegistered = () => localStorage.getItem("skn23_api_key_registered") === "true";
 
@@ -239,9 +245,18 @@ function ChatApp() {
     const domainCode = domainMap[agent] || "elec";
     const hasSpecs = selectedSpecIds.length > 0 || selectedTempSpecIds.length > 0;
     const mode = hasSpecs ? "HYBRID" : "KEC_ONLY";
+    const nSel = activeObjectIds?.length || 0;
+    const defaultReview =
+      nSel > 0
+        ? `CAD에서 선택한 ${nSel}개 객체에 대해 시방·규정 위반이 있는지 검토해 주세요.`
+        : "도면 전체에 대해 시방·규정 위반을 전수 검토해 주세요.";
 
     // 파라미터 저장 → CAD_DATA_READY 수신 시 실행됨
-    pendingReviewRef.current = { domain: domainCode, mode, prompt: input };
+    pendingReviewRef.current = {
+      domain: domainCode,
+      mode,
+      prompt: (input && input.trim()) || defaultReview,
+    };
     setAnalyzing(true); clearResults(); setResolved(new Set()); setActiveTab("chat");
     sendMessage("EXTRACT_DATA", {});
     pushAgent("파이썬 AI 서버에 도면 추출 및 분석을 요청했습니다...");
@@ -255,7 +270,7 @@ function ChatApp() {
     try {
       // 1. 대상 위반 사항 ID 리스트 추출 (전체 승인 대응)
       const fixIds = vid === "ALL"
-        ? violations.map((v: any) => v.violation?.id).filter(Boolean)
+        ? violations.map((v: any) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)
         : [vid];
 
       // 2. 백엔드 DB에 승인 상태 기록 (REST API)
@@ -264,14 +279,18 @@ function ChatApp() {
         selected_fix_ids: fixIds
       });
 
-      // 3. C# 캐드 화면에 실제 수정 명령 하달 (WebSocket)
-      sendMessage("APPROVE_FIX", { violation_id: vid });
+      // 3. C# 캐드 화면에 실제 수정 명령 하달 (WebSocket) — id는 문자열로 통일(C# 매칭)
+      sendMessage("APPROVE_FIX", { violation_id: String(vid) });
 
       // 4. UI 상태 업데이트
       if (vid === "ALL") {
-        setResolved(new Set(violations.map((v: any) => v.violation?.id)));
+        setResolved(
+          new Set(
+            violations.map((v: any) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)
+          )
+        );
       } else {
-        setResolved((p) => new Set([...p, vid]));
+        setResolved((p) => new Set([...p, String(vid)]));
       }
     } catch (error) {
       console.error("승인 처리 중 오류 발생:", error);
@@ -280,8 +299,8 @@ function ChatApp() {
   };
 
   const reject = (vid: string) => {
-    sendMessage("REJECT_FIX", { violation_id: vid });
-    setResolved((p) => new Set([...p, vid]));
+    sendMessage("REJECT_FIX", { violation_id: String(vid) });
+    setResolved((p) => new Set([...p, String(vid)]));
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -379,16 +398,54 @@ function ChatApp() {
 
       {view === "chat" && (
         <>
-          <Header agent={agent} dwg={dwg} onBack={() => setView("sessions")} activeCount={activeObjectIds?.length || 0} onAgentChange={(id: string) => openAgent(id, dwg)} />
-          <TabBar activeTab={activeTab} onTabChange={setActiveTab} violationCount={violations?.filter((v: any) => v.violation && !resolved.has(v.violation.id)).length || 0} />
+          <Header
+            agent={agent}
+            dwg={dwg}
+            onBack={() => {
+              setView("sessions");
+              setSessionId("");
+              setMessages([{ id: "welcome", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+              clearResults();
+              setResolved(new Set());
+            }}
+            activeCount={activeObjectIds?.length || 0}
+            onAgentChange={(id: string) => openAgent(id, dwg)}
+          />
+          <TabBar activeTab={activeTab} onTabChange={setActiveTab} reviewPendingCount={pendingFixCount} />
           <div className="flex-1 overflow-y-auto">
             {activeTab === "chat" ? (
-              <div className="flex flex-col gap-3 px-4 py-4">
+              <div className="flex flex-col gap-3 px-4 py-3 max-w-2xl w-full mx-auto">
+                {pendingFixCount > 0 && (
+                  <div
+                    className="rounded-lg px-3 py-2.5 text-[12px] space-y-2"
+                    style={{ background: C.accentDim, border: `1px solid ${C.accent}` }}
+                  >
+                    <p className="leading-relaxed" style={{ color: C.textPrimary }}>
+                      <span className="font-semibold" style={{ color: C.accent }}>{pendingFixCount}건</span>의 수정이
+                      대기 중입니다. CAD에 반영하려면 <strong>수정 및 검토</strong>에서 승인하세요.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("violations")}
+                      className="w-full py-1.5 rounded text-[12px] font-medium transition-colors"
+                      style={{ background: C.accent, color: "#fff" }}
+                    >
+                      수정 및 검토로 이동
+                    </button>
+                  </div>
+                )}
                 {chat.map((m, i) => <ChatBubble key={i} sender={m.sender as any}>{m.text}</ChatBubble>)}
                 <div ref={endRef} />
               </div>
             ) : (
-              <ViolationPane violations={violations} resolved={resolved} onApprove={approve} onReject={reject} onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", e.bbox)} />
+              <ViolationPane
+                violations={violations}
+                resolved={resolved}
+                onApprove={approve}
+                onReject={reject}
+                onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", e.bbox)}
+                onApproveAll={() => approve("ALL")}
+              />
             )}
           </div>
           <div className="shrink-0" style={{ borderTop: `1px solid ${C.border}` }}>
@@ -457,13 +514,13 @@ function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange }: any) {
   );
 }
 
-function TabBar({ activeTab, onTabChange, violationCount }: any) {
+function TabBar({ activeTab, onTabChange, reviewPendingCount }: { activeTab: string; onTabChange: (t: TabId) => void; reviewPendingCount: number }) {
   return (
     <div className="flex border-b border-gray-700 bg-[#252526]">
-      {["chat", "violations"].map((tab) => (
+      {(["chat", "violations"] as const).map((tab) => (
         <button key={tab} onClick={() => onTabChange(tab)} className={`px-4 py-2 text-xs relative ${activeTab === tab ? "text-white" : "text-gray-400"}`}>
-          {tab === "chat" ? "채팅" : "위반 사항"}
-          {tab === "violations" && violationCount > 0 && <span className="ml-1 px-1.5 py-0.5 bg-red-500 text-white rounded text-[10px]">{violationCount}</span>}
+          {tab === "chat" ? "채팅" : "수정 및 검토"}
+          {tab === "violations" && reviewPendingCount > 0 && <span className="ml-1 px-1.5 py-0.5 bg-amber-600 text-white rounded text-[10px]">{reviewPendingCount}</span>}
           {activeTab === tab && <div className="absolute bottom-0 left-0 w-full h-[2px] bg-blue-500" />}
         </button>
       ))}
@@ -471,21 +528,81 @@ function TabBar({ activeTab, onTabChange, violationCount }: any) {
   );
 }
 
-function ViolationPane({ violations, resolved, onApprove, onReject, onZoom }: any) {
-  if (!violations || violations.length === 0) return <div className="p-4 text-center text-gray-500 text-sm">검토 결과가 없습니다.</div>;
+function ViolationPane({ violations, resolved, onApprove, onReject, onZoom, onApproveAll }: {
+  violations: any[];
+  resolved: Set<string>;
+  onApprove: (id: string) => void;
+  onReject: (id: string) => void;
+  onZoom: (e: any) => void;
+  onApproveAll: () => void;
+}) {
+  if (!violations || violations.length === 0) {
+    return <div className="p-4 text-center text-gray-500 text-sm">검토·수정 대기 항목이 없습니다.</div>;
+  }
+
+  const list = violations.map((ent, idx) => {
+    const rawId = ent.violation?.id;
+    const vid = rawId != null && rawId !== "" ? String(rawId) : null;
+    const isRes = vid ? resolved.has(vid) : true;
+    return { ent, idx, vid, isRes };
+  });
+
+  const pending = list.filter((x) => x.vid && !x.isRes);
+
   return (
     <div className="p-3 space-y-2">
-      {violations.map((ent: any, idx: number) => {
-        const isRes = resolved.has(ent.violation?.id);
+      <p className="text-[11px] px-0.5 leading-relaxed" style={{ color: C.textSub }}>
+        아래에서 <strong style={{ color: C.textPrimary }}>수정 승인</strong>을 누르면 AutoCAD에 반영됩니다. (채팅·검토 공통)
+      </p>
+      {pending.length > 1 && (
+        <div className="flex justify-end pb-1">
+          <button
+            type="button"
+            onClick={onApproveAll}
+            className="text-xs font-medium px-3 py-1.5 rounded"
+            style={{ background: C.accent, color: "#fff" }}
+          >
+            전체 승인 ({pending.length}건)
+          </button>
+        </div>
+      )}
+      {list.map(({ ent, idx, vid, isRes }) => {
+        const v = ent.violation;
+        const title = v?.rule || v?.description || `항목 ${ent.handle ?? idx + 1}`;
+        const canAct = Boolean(vid);
         return (
-          <div key={idx} className={`p-3 rounded border border-gray-700 bg-[#2d2d2d] ${isRes ? 'opacity-40' : ''}`}>
-            <span className="text-xs font-bold text-red-400 cursor-pointer" onClick={() => onZoom(ent)}>[줌인] {ent.violation?.rule}</span>
-            <p className="text-xs text-gray-300 mt-1">{ent.violation?.description}</p>
-            {!isRes && (
+          <div key={`${vid ?? idx}`} className={`p-3 rounded border border-gray-700 bg-[#2d2d2d] ${isRes ? "opacity-40" : ""}`}>
+            <div className="flex items-start justify-between gap-2">
+              <span
+                className="text-xs font-bold text-amber-400/90 cursor-pointer flex-1 min-w-0"
+                onClick={() => onZoom(ent)}
+                title="뷰 이동"
+              >
+                [줌인] {title}
+              </span>
+              {v?.auto_fix && (
+                <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded" style={{ background: C.accentDim, color: C.accent }}>CAD 적용</span>
+              )}
+            </div>
+            {v?.description && (v.description !== title) && (
+              <p className="text-xs text-gray-300 mt-1 whitespace-pre-wrap">{v.description}</p>
+            )}
+            {v?.rule && !v?.description && <p className="text-xs text-gray-400 mt-1">적용 전 내용을 확인한 뒤 승인하세요.</p>}
+            {!isRes && canAct && (
               <div className="flex justify-end gap-2 mt-2 pt-2 border-t border-gray-700">
-                <button onClick={() => onReject(ent.violation.id)} className="text-xs text-gray-400">무시</button>
-                <button onClick={() => onApprove(ent.violation.id)} className="text-xs bg-blue-600 text-white px-2 py-1 rounded">수정 승인</button>
+                <button type="button" onClick={() => onReject(vid!)} className="text-xs text-gray-400 hover:text-gray-200">무시</button>
+                <button
+                  type="button"
+                  onClick={() => onApprove(vid!)}
+                  className="text-xs font-medium px-2.5 py-1.5 rounded text-white"
+                  style={{ background: C.accent }}
+                >
+                  수정 승인
+                </button>
               </div>
+            )}
+            {!isRes && !canAct && (
+              <p className="text-[10px] text-amber-600/90 mt-2">항목 ID가 없어 승인할 수 없습니다. 백엔드 로그를 확인하세요.</p>
             )}
           </div>
         );
@@ -505,7 +622,7 @@ function InputBar({ input, setInput, onKey, onSend, placeholder, disabled = fals
           onKeyDown={onKey}
           placeholder={placeholder}
           disabled={disabled}
-          className="flex-1 bg-transparent text-sm text-white outline-none resize-none"
+          className="flex-1 bg-transparent text-[12px] text-white outline-none resize-none"
           rows={1}
         />
         <button
@@ -519,11 +636,52 @@ function InputBar({ input, setInput, onKey, onSend, placeholder, disabled = fals
   );
 }
 
-function ChatBubble({ sender, children }: any) {
+const chatMdComponents = {
+  h3: ({ children }: { children?: React.ReactNode }) => (
+    <h3 className="text-[13px] font-semibold text-gray-200 mt-2 mb-1 first:mt-0">{children}</h3>
+  ),
+  h4: ({ children }: { children?: React.ReactNode }) => (
+    <h4 className="text-[11px] font-semibold text-gray-200 mt-1.5 mb-0.5 first:mt-0">{children}</h4>
+  ),
+  p: ({ children }: { children?: React.ReactNode }) => (
+    <p className="text-[12px] mb-1.5 last:mb-0 leading-relaxed">{children}</p>
+  ),
+  ul: ({ children }: { children?: React.ReactNode }) => (
+    <ul className="list-disc pl-3.5 my-1 text-[12px] space-y-0.5 marker:text-gray-500">{children}</ul>
+  ),
+  ol: ({ children }: { children?: React.ReactNode }) => (
+    <ol className="list-decimal pl-3.5 my-1 text-[12px] space-y-0.5">{children}</ol>
+  ),
+  li: ({ children }: { children?: React.ReactNode }) => (
+    <li className="text-[12px] leading-relaxed pl-0.5">{children}</li>
+  ),
+  strong: ({ children }: { children?: React.ReactNode }) => (
+    <strong className="font-semibold text-gray-200">{children}</strong>
+  ),
+  em: ({ children }: { children?: React.ReactNode }) => (
+    <em className="italic text-gray-400">{children}</em>
+  ),
+  hr: () => <hr className="my-1.5 border-t border-gray-600" />,
+  code: ({ children }: { children?: React.ReactNode }) => (
+    <code className="rounded bg-gray-800/80 px-1 text-[11px] font-mono text-gray-200">{children}</code>
+  ),
+};
+
+function ChatBubble({ sender, children }: { sender: string; children: React.ReactNode }) {
+  const isUser = sender === "user";
+  const text = typeof children === "string" ? children : String(children);
+  if (isUser) {
+    return (
+      <div className="flex w-full justify-end">
+        <div className="max-w-[min(100%,28rem)] rounded-2xl px-2.5 py-1.5 text-[12px] leading-relaxed text-gray-100 bg-zinc-800/90 border border-zinc-700/60">
+          {text}
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className={`flex ${sender === "user" ? "justify-end" : "gap-2"}`}>
-      {sender !== "user" && <div className="w-6 h-6 rounded bg-gray-700 flex items-center justify-center text-[10px] text-gray-400">A</div>}
-      <div className={`max-w-[85%] px-3 py-2 rounded text-[13px] ${sender === "user" ? "bg-blue-600 text-white" : "text-gray-300"}`}>{children}</div>
+    <div className="w-full text-[12px] leading-[1.6] text-gray-200 [&:empty]:hidden">
+      <ReactMarkdown components={chatMdComponents as any}>{text}</ReactMarkdown>
     </div>
   );
 }

@@ -26,7 +26,11 @@ from backend.core.database import get_db, SessionLocal
 from backend.core.socket_manager import manager
 from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
-from backend.services.payload_service import normalize_agent_payload, normalize_retrieved_laws
+from backend.services.payload_service import (
+    CONTEXT_MODE_FULL_WITH_FOCUS,
+    normalize_agent_payload,
+    normalize_retrieved_laws,
+)
 from backend.services.vector_service import hybrid_search_permanent_chunks_with_rerank
 from backend.services.state_service import (
     apply_agent_execution_result,
@@ -40,6 +44,7 @@ from backend.services.state_service import (
     merge_agent_payload_with_state,
     push_recent_chat_history,
     save_agent_state,
+    tool_calls_from_workflow_steps,
 )
 from backend.services.evaluation import eval_tracker
 from backend.services.llm_service import generate_answer
@@ -134,7 +139,18 @@ async def start_agent_review(
             )
         state["active_object_ids"] = body.active_object_ids
 
-        query = body.user_prompt if body.user_prompt else f"{body.domain} 규정 및 시방서 검토"
+        # /agent/start: 빈 user_prompt + 기본문. 선택 객체가 있으면 "부분 검토" 문구(전수와 구분)
+        n_sel = len(body.active_object_ids or [])
+        if n_sel > 0:
+            _default_review = (
+                f"CAD에서 선택한 {n_sel}개 객체에 대해 {body.domain} 시방·규정 위반이 있는지 검토해 주세요."
+            )
+        else:
+            _default_review = (
+                f"도면 전체에 대해 {body.domain} 시방·규정 위반을 전수 검토해 주세요."
+            )
+        u = (body.user_prompt or "").strip()
+        query = u or _default_review
         retrieved_specs = []
 
         if body.review_mode == "HYBRID" and body.spec_document_ids:
@@ -175,15 +191,17 @@ async def start_agent_review(
         spec_guid = body.temp_spec_ids[0] if body.temp_spec_ids else None
 
         # ✨ [핵심 수정] LangGraph가 인식할 수 있도록 session_id, device_id 등 필수 정보 명시적 포장
+        # intent_hint: 도면검토 버튼 전용 — 배관 노드에서 LLM answer로 빠지지 않고 call_review 쪽으로
         payload = {
             "session_id": body.session_id,
             "device_id": body.machine_id or "unknown",
             "active_object_ids": body.active_object_ids,
-            "message": body.user_prompt,
+            "message": query,
             "retrieved_specs": retrieved_specs,
             "review_mode": body.review_mode,
             "org_id": org_id,
             "spec_guid": spec_guid,
+            "intent_hint": "review",
         }
 
         try:
@@ -258,6 +276,13 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             cache_key = cad_cache_id or session_id
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
+            if not (runtime_drawing_data.get("focus_extraction") or {}):
+                red_focus = await cad_service.get_focus_drawing(str(cache_key))
+                if red_focus:
+                    runtime_drawing_data = dict(runtime_drawing_data)
+                    runtime_drawing_data["focus_extraction"] = red_focus
+                    if not runtime_drawing_data.get("context_mode"):
+                        runtime_drawing_data["context_mode"] = CONTEXT_MODE_FULL_WITH_FOCUS
             runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
             state["drawing_data"] = runtime_drawing_data
             state["retrieved_laws"] = runtime_retrieved_laws
@@ -292,7 +317,13 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
                     session_id=session_id,
                     role="user",
                     content=user_request,
+                    tool_calls=[],
                     active_object_ids=active_object_ids,
+                    message_metadata={
+                        "source": "agent_start_bg",
+                        "domain": domain,
+                        "job_id": job_id,
+                    },
                 )
                 state = push_recent_chat_history(
                     state=state,
@@ -327,12 +358,17 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
             )
 
             if _persist:
+                resp_meta = state.get("response_meta") or result.get("response_meta") or {}
+                wf = resp_meta.get("invoked_workflow")
                 assistant_message_id = await append_chat_message(
                     db=db,
                     session_id=session_id,
                     role="assistant",
                     content=assistant_message,
+                    tool_calls=tool_calls_from_workflow_steps(wf),
                     active_object_ids=state.get("active_object_ids", []),
+                    agent_name=f"{domain}_graph",
+                    message_metadata=resp_meta if resp_meta else None,
                 )
                 state = push_recent_chat_history(
                     state=state,
@@ -357,12 +393,15 @@ async def run_agent_background_task(session_id: str, domain: str, payload: dict,
                 await save_agent_state(db, session_id, state)
 
             review_result = state.get("review_result") or {}
-            violations_count = len(review_result.get("violations") or [])
+            n_v = len(review_result.get("violations") or [])
+            n_p = len(state.get("pending_fixes") or [])
+            violations_count = n_v if n_v else n_p
             final_msg = (review_result.get("final_message") or "")[:200]
             print(f"[Agent OK] session={session_id}, violations={violations_count}")
             print(f"[Agent OK] final_message: {final_msg}")
 
             await _send_review_websocket(session_id, state, assistant_message)
+            await cad_service.delete_focus_drawing(str(session_id))
 
         except Exception as e:
             import traceback
@@ -434,6 +473,13 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         state = apply_user_request(state, user_request, active_object_ids)
 
         runtime_drawing_data = normalized_payload.get("drawing_data") or {}
+        if not (runtime_drawing_data.get("focus_extraction") or {}):
+            red_focus = await cad_service.get_focus_drawing(str(body.session_id))
+            if red_focus:
+                runtime_drawing_data = dict(runtime_drawing_data)
+                runtime_drawing_data["focus_extraction"] = red_focus
+                if not runtime_drawing_data.get("context_mode"):
+                    runtime_drawing_data["context_mode"] = CONTEXT_MODE_FULL_WITH_FOCUS
         runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
         state["drawing_data"] = runtime_drawing_data
         state["retrieved_laws"] = runtime_retrieved_laws
@@ -443,7 +489,12 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
             session_id=body.session_id,
             role="user",
             content=user_request,
+            tool_calls=[],
             active_object_ids=active_object_ids,
+            message_metadata={
+                "source": "agent_execute",
+                "domain": str(body.domain),
+            },
         )
         state = push_recent_chat_history(
             state=state,
@@ -482,12 +533,17 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         active_object_ids_safe = state.get("active_object_ids") or []
         retrieved_laws_safe = state.get("retrieved_laws") or []
 
+        resp_meta_exec = state.get("response_meta") or result.get("response_meta") or {}
+        wf_exec = resp_meta_exec.get("invoked_workflow")
         assistant_message_id = await append_chat_message(
             db=db,
             session_id=body.session_id,
             role="assistant",
             content=assistant_message,
+            tool_calls=tool_calls_from_workflow_steps(wf_exec),
             active_object_ids=active_object_ids_safe,
+            agent_name=f"{body.domain}_graph",
+            message_metadata=resp_meta_exec if resp_meta_exec else None,
         )
         state = push_recent_chat_history(
             state=state,
@@ -512,6 +568,7 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
             suggested_actions=review_result_safe.get("suggestions") or [],
         )
         await save_agent_state(db, body.session_id, state)
+        await cad_service.delete_focus_drawing(str(body.session_id))
 
         return AgentExecuteResponse(
             status="success",
@@ -524,6 +581,9 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
                 "referenced_laws": state["review_result"]["referenced_laws"],
                 "review_result": state["review_result"],
                 "pending_fixes": state.get("pending_fixes", []),
+                "response_meta": state.get("response_meta")
+                or result.get("response_meta")
+                or {},
                 "received_payload": result["received_payload"],
             },
         )
@@ -531,11 +591,37 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _violations_from_pending_for_cad(pending_fixes: list) -> list[dict]:
+    """
+    review_result.violations 가 비어 있고 pending_fixes 만 DB·HITL에 있을 때
+    CAD/UI RevCloud(annotated_entities) 용 dict 목록을 합성합니다.
+    """
+    out: list[dict] = []
+    for f in pending_fixes or []:
+        if not isinstance(f, dict):
+            continue
+        eid = str(f.get("equipment_id") or "")
+        desc = str(f.get("description") or "")
+        vtype = str(f.get("violation_type") or "")
+        out.append({
+            "object_id": eid,
+            "violation_type": vtype,
+            "reason": desc or (f"{vtype} (수정 대기)" if vtype else "수정 대기"),
+            "legal_reference": "",
+            "suggestion": desc,
+            "current_value": "",
+            "required_value": "",
+        })
+    return out
+
+
 async def _send_review_websocket(session_id: str, state: dict, reply: str) -> None:
     drawing_data = state.get("drawing_data") or {}
     entities: list = drawing_data.get("entities") or drawing_data.get("elements") or []
     violations: list = (state.get("review_result") or {}).get("violations") or []
     pending_fixes: list = state.get("pending_fixes") or []
+    if (not violations) and pending_fixes:
+        violations = _violations_from_pending_for_cad(pending_fixes)
 
     entity_by: dict = {}
     for ent in entities:
@@ -564,7 +650,7 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
                 "rule":        v.get("legal_reference", ""),
                 "description": v.get("reason", ""),
                 "suggestion":  v.get("suggestion", ""),
-                "auto_fix":    _to_autofix(fix.get("action", ""), proposed),
+                "auto_fix":    _resolve_autofix_for_cad(fix.get("action", ""), proposed),
             },
         })
 
@@ -572,8 +658,17 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         "session_id":         session_id,
         "reply":              reply,
         "annotated_entities": annotated_entities,
+        "response_meta":     state.get("response_meta") or {},
     }
 
+    logging.info(
+        "[AgentCAD] REVIEW_RESULT → cad+ui: session=%s violations=%s pending_fixes=%s annotated=%s",
+        session_id,
+        len(violations),
+        len(pending_fixes),
+        len(annotated_entities),
+    )
+    # 실제 entity 수정은 UI→APPROVE_FIX→CAD WebSocket→DrawingPatcher (Python call_action JSON은 pending_fix/RevCloud용)
     await manager.send_to_group({"action": "REVIEW_RESULT",    "payload": payload}, "cad")
     await manager.send_to_group({"action": "REVIEW_RESULT_UI", "payload": payload}, "ui")
 
@@ -586,6 +681,33 @@ def _severity(violation_type: str) -> str:
                           "exit_distance_error", "voltage_drop_exceeded"}:
         return "Major"
     return "Minor"
+
+
+# ActionAgent / LLM이 proposed_fix에 이미 C# DrawingPatcher 스키마를 실은 경우 그대로 전달(색·선종류 등)
+_CAD_AUTOFIX_TYPES = frozenset(
+    "ATTRIBUTE LAYER TEXT_CONTENT TEXT_HEIGHT COLOR LINETYPE LINEWEIGHT "
+    "DELETE MOVE ROTATE SCALE GEOMETRY".split()
+)
+
+
+def _resolve_autofix_for_cad(action: str, proposed: dict) -> dict | None:
+    """
+    - 규정검토(revision) 경로: action + proposed(재질·구경 등) → _to_autofix
+    - 액션(call_action_agent) 경로: proposed 가 이미 { type, new_color, ... } 인 경우 그대로 CAD로
+    - C# System.Text.Json 은 new_color 를 JSON **숫자**로만 int?에 역직렬화 — LLM이 "1" 문자열을 주면
+      null 이 되어 색이 안 바뀜. 여기서 type / new_color 를 정규화한다.
+    """
+    if isinstance(proposed, dict):
+        t = str(proposed.get("type", "") or "").upper()
+        if t in _CAD_AUTOFIX_TYPES:
+            out: dict = {**proposed, "type": t}
+            if t == "COLOR" and out.get("new_color") is not None:
+                try:
+                    out["new_color"] = int(out["new_color"])
+                except (TypeError, ValueError):
+                    return _to_autofix(action, proposed)
+            return out
+    return _to_autofix(action, proposed or {})
 
 
 def _to_autofix(action: str, proposed: dict) -> dict | None:
@@ -604,4 +726,9 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
     if a in ("SCALE", "RESIZE"):
         sf = proposed.get("scale_factor", 1.0)
         return {"type": "SCALE", "scale_x": proposed.get("scale_x", sf), "scale_y": proposed.get("scale_y", sf)}
+    if a == "COLOR" and proposed.get("new_color") is not None:
+        try:
+            return {"type": "COLOR", "new_color": int(proposed.get("new_color"))}
+        except (TypeError, ValueError):
+            return None
     return None

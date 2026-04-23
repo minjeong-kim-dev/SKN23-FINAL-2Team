@@ -84,7 +84,7 @@ class ActionAgent:
   * ATTRIBUTE: {{"type": "ATTRIBUTE", "attribute_tag": "태그명", "new_value": "새값"}}
   * TEXT_CONTENT: {{"type": "TEXT_CONTENT", "new_text": "내용"}}
   * TEXT_HEIGHT: {{"type": "TEXT_HEIGHT", "new_height": 높이}}
-  * COLOR: {{"type": "COLOR", "new_color": ACI번호}}
+  * COLOR: {{"type": "COLOR", "new_color": ACI번호}} — AutoCAD ACI 색상 번호(예: 1=빨강, 2=노랑, 3=초록). 사용자가 '빨간색' 등만 말해도 이 번호로 변환.
   * ROTATE: {{"type": "ROTATE", "angle": 각도(도), "base_x": X, "base_y": Y}}
   * SCALE: {{"type": "SCALE", "scale_x": 배율, "base_x": X, "base_y": Y}}
   * DELETE | LINETYPE | LINEWEIGHT | GEOMETRY
@@ -104,7 +104,13 @@ class ActionAgent:
   "message": "사용자 요약 메시지"
 }}"""
 
-        user_prompt = f"""[검토 대상 객체 ({len(selected)}개)]:
+        user_instr = (context.get("user_request") or "").strip()
+        user_block = (
+            f"[사용자가 요청한 작업(반드시 반영)]\n{user_instr}\n\n"
+            if user_instr
+            else ""
+        )
+        user_prompt = f"""{user_block}[검토 대상 객체 ({len(selected)}개)]:
 {json.dumps(selected, ensure_ascii=False, indent=2)}
 
 [주변 참고 컨텍스트]:

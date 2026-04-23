@@ -11,6 +11,7 @@ Modification History :
     - 2026-04-15 (송주엽) : layout_data를 context.raw_layout_data로 fallback,
                             target_id="ALL" 처리, parser 출력에서 current_layout 올바르게 추출
     - 2026-04-19 (김지우) : get_cad_entity_info 툴 호출 및 결과 처리 로직 구현
+    - 2026-04-22 : call_review — ComplianceAgent.check_compliance_parsed (elements 다회 LLM)
 """
 
 import json
@@ -65,6 +66,10 @@ class PipingWorkflowHandler:
                     org_id=context.get("org_id"),
                     domain="piping",
                 )
+                logging.info(
+                    "[PipingDebug] call_query_agent chunks=%s",
+                    len(result) if isinstance(result, list) else 0,
+                )
                 final_actions.append({"agent": "query", "result": result})
 
             # ── call_review_agent ─────────────────────────────────────────
@@ -86,8 +91,6 @@ class PipingWorkflowHandler:
                         "[WorkflowHandler] 파싱된 요소 없음 — "
                         "drawing_data에 'entities' 키가 있는지 확인하세요."
                     )
-
-                layout_str = json.dumps(parsed, ensure_ascii=False)
 
                 # 2. target_id 결정: "ALL"이면 첫 번째 설비 ID, 없으면 도면 ID
                 effective_target = target_id
@@ -115,10 +118,10 @@ class PipingWorkflowHandler:
                         effective_target,
                     )
 
-                # 4. 규정 검증 (spec_context 없으면 건너뜀)
+                # 4. 규정 검증 (spec_context 없으면 건너뜀) — 컨텍스트 한도 시 elements 를 쪼개 LLM 병행 호출
                 violations = (
-                    await self.compliance_agent.check_compliance(
-                        effective_target, spec_context, layout_str
+                    await self.compliance_agent.check_compliance_parsed(
+                        effective_target, spec_context, parsed
                     )
                     if spec_context
                     else []
@@ -137,14 +140,30 @@ class PipingWorkflowHandler:
                 }
                 fixes = self.revision_agent.calculate_fix(violations, current_layout)
 
+                logging.info(
+                    "[PipingDebug] call_review_agent report_items=%s fixes=%s",
+                    len((report or {}).get("items") or []),
+                    len(fixes or []),
+                )
                 final_actions.append({
                     "agent": "review",
-                    "result": {"report": report, "fixes": fixes},
+                    "result": {
+                        "report": report,
+                        "fixes": fixes,
+                        "rag_references": rag_results,
+                    },
                 })
 
             # ── call_action_agent ─────────────────────────────────────────
+            # 결과 fixes[].handle + auto_fix → state.pending_fixes → (별도) REVIEW_RESULT UI/C# RevCloud, 적용은 APPROVE_FIX
             elif func_name == "call_action_agent":
                 result = await self.action_agent.analyze_and_fix(context, domain="pipe")
+                fixes = (result or {}).get("fixes") or []
+                logging.info(
+                    "[PipingDebug] call_action_agent fixes=%d sample_handles=%s",
+                    len(fixes),
+                    [f.get("handle") for f in fixes[:5]],
+                )
                 final_actions.append({"agent": "action", "result": result})
 
             # ── get_cad_entity_info ───────────────────────────────────────

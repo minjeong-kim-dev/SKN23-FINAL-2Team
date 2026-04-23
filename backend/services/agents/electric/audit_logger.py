@@ -26,9 +26,6 @@ class SystemAuditLogger:
         )
         
         # State의 audit_logs 배열에 누적 (나중에 S3/Redis로 자동 저장됨)
-        if not hasattr(state, 'audit_logs'):
-            state.audit_logs = []
-            
         state.audit_logs.append(entry)
         
         # 서버 콘솔 및 파일 로그
@@ -40,3 +37,13 @@ class SystemAuditLogger:
         """LLM이 특정 도구를 호출했을 때의 전용 로깅 메서드"""
         details = f"Tool '{tool_name}' invoked with args: {arguments}"
         return self.record_action(state, state.current_phase.value, "TOOL_CALL", details)
+
+    def record_violation(
+        self,
+        state: ElectricAgentState,
+        object_id: str | None,
+        violation_type: str | None,
+        reason: str | None,
+    ) -> ElectricAgentState:
+        details = f"object_id={object_id} type={violation_type} reason={reason}"
+        return self.record_action(state, state.current_phase.value, "VIOLATION", details)

@@ -9,10 +9,38 @@ Modification History :
     - 2026-04-14 (양창일) : devices 존재 여부를 선검증하도록 수정
     - 2026-04-15 (양창일) : summary_text recent_chat 컬럼 기반 응답으로 변경
     - 2026-04-19 (김지우) : AsyncSession 대응을 위한 함수 비동기화 적용
+    - 2026-04-22 : get_session_messages — tool_calls, active_object_ids JSON 파싱
 """
 
+from __future__ import annotations
+
+import json
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+
+
+def _parse_json_list_column(val) -> list:
+    if val is None or val == "":
+        return []
+    if isinstance(val, list):
+        return val
+    try:
+        p = json.loads(val)
+        return p if isinstance(p, list) else []
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+
+def _parse_json_object_column(val) -> dict | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, dict):
+        return val
+    try:
+        p = json.loads(val)
+        return p if isinstance(p, dict) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 async def create_chat_session(
@@ -165,7 +193,8 @@ async def get_session_messages(db: AsyncSession, session_id: str) -> list[dict]:
     result = await db.execute(
         text(
             """
-            SELECT id, session_id, role, content, created_at
+            SELECT id, session_id, role, content, tool_calls, active_object_ids,
+                   token_count, agent_name, tool_call_id, approval_status, metadata, created_at
             FROM chat_messages
             WHERE session_id = :session_id
             ORDER BY created_at ASC
@@ -179,11 +208,19 @@ async def get_session_messages(db: AsyncSession, session_id: str) -> list[dict]:
         created_at = row["created_at"]
         # DB의 "assistant" → 프론트의 "agent" 로 변환
         role = "agent" if row["role"] == "assistant" else str(row["role"])
+
         out.append({
             "id": str(row["id"]),
             "session_id": str(row["session_id"]),
             "role": role,
             "content": str(row["content"] or ""),
+            "active_object_ids": _parse_json_list_column(row.get("active_object_ids")),
+            "tool_calls": _parse_json_list_column(row.get("tool_calls")),
+            "token_count": int(row["token_count"] or 0) if row.get("token_count") is not None else 0,
+            "agent_name": row.get("agent_name"),
+            "tool_call_id": row.get("tool_call_id"),
+            "approval_status": row.get("approval_status") or "completed",
+            "metadata": _parse_json_object_column(row.get("metadata")),
             "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at or ""),
         })
     return out

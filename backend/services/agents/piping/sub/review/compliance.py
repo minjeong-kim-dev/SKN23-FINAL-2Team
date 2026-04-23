@@ -9,12 +9,27 @@ Modification History :
     - 2026-04-14 (송주엽) : OpenAI 클라이언트 제거, llm_service.generate_answer() 사용
     - 2026-04-15 (송주엽) : 파서 출력 필드명(id, diameter_mm, slope_pct 등)과 프롬프트 일치,
                             response_format=json_object 적용으로 파싱 안정성 개선
+    - 2026-04-22 : check_compliance_parsed — elements 분할·다회 LLM 호출, violations 병합/중복 제거
+    - 2026-04-23 : 다회 호출 — asyncio.gather + Semaphore(sLLM 동시 부하 제한)
+    - 2026-04-23 : CAD_JSON_DEBUG 시 규정 LLM 응답 JSON 키·첫 위반 필드 키 로그
+    - 2026-04-23 : 1회 호출 vs 청크 분기 — min(길이, cap)이 아닌 실제 len 으로 판단(대형 도면 오판 방지)
 """
 
+import asyncio
 import json
+import logging
 
+from backend.core.config import settings
 from backend.services.agents.piping.schemas import PipingViolationType
 from backend.services import llm_service
+
+# 128k 토큰 sLLM 한도 — 시스템 프롬프트 + 시방 RAG + 도면 JSON 합이 초과하지 않게 상한(문자)
+_MAX_SPEC_CONTEXT_CHARS = 28_000
+_MAX_LAYOUT_DATA_CHARS = 48_000
+# 청크 검토: 청크당 elements JSON이 이 크기(문자)를 넘지 않게 분할 (시방+시스템과 합산 여유)
+_MAX_LAYOUT_PER_CHUNK_CHARS = 32_000
+# sLLM 동시에 너무 많이 때리지 않도록 (vLLM/런팟 OOM·큐 밀림 방지)
+_MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
 _VIOLATION_TYPES_STR = " | ".join(v.value for v in PipingViolationType)
 
@@ -59,22 +74,169 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 }}"""
 
 
+def _dedupe_violations(violations: list) -> list:
+    """여러 청크에서 겹쳐 나온 동일 항목 제거 (equipment + 유형 + 사유 앞부분)."""
+    seen: set[tuple] = set()
+    out: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            continue
+        reason = str(v.get("reason") or "")
+        key = (
+            str(v.get("equipment_id") or ""),
+            str(v.get("violation_type") or ""),
+            reason[:120],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(v)
+    return out
+
+
+def _split_elements_by_json_size(elements: list) -> list[list]:
+    """elements 를 JSON 직렬화 길이 기준으로 쪼갬(그리디, 최소 1개/청크)."""
+    if not elements:
+        return []
+    chunks: list[list] = []
+    i, n = 0, len(elements)
+    while i < n:
+        best: list = [elements[i]]
+        for size in range(1, n - i + 1):
+            part = elements[i : i + size]
+            s = json.dumps({"elements": part}, ensure_ascii=False)
+            if len(s) <= _MAX_LAYOUT_PER_CHUNK_CHARS:
+                best = part
+            else:
+                break
+        chunks.append(best)
+        i += len(best)
+    return chunks
+
+
 class ComplianceAgent:
+    async def check_compliance_parsed(
+        self, target_id: str, spec_context: str, parsed: dict
+    ) -> list:
+        """
+        파싱 dict 전체에 대해 — 한 번에 컨텍스트 한도를 넘으면 elements 를 나눠
+        check_compliance 를 여러 번 호출한 뒤 violations 를 합친다.
+        """
+        if not spec_context or not (spec_context or "").strip():
+            return []
+        elements = (parsed or {}).get("elements") or []
+        if not elements:
+            return []
+        layout_str = json.dumps(parsed, ensure_ascii=False)
+        # 1회 호출: 잘림 없이(각각 cap 이하) + 합이 대략 모델 한도 안. — **실제** len 으로 판정해야 함.
+        # (이전) min(len, cap) 으로 합산하면 40만 자 레이아웃이 4.8만처럼 보여 잘못 단일 호출 → 내부 48k 절단만 발생.
+        spec_n = len(spec_context or "")
+        lay_n = len(layout_str)
+        if (
+            lay_n <= _MAX_LAYOUT_DATA_CHARS
+            and spec_n <= _MAX_SPEC_CONTEXT_CHARS
+            and (lay_n + spec_n) < 70_000
+        ):
+            return await self.check_compliance(target_id, spec_context, layout_str)
+
+        parts = _split_elements_by_json_size(elements)
+        total = len(parts)
+        if not parts:
+            return []
+
+        logging.info(
+            "[ComplianceAgent] LLM 다중 청크 검토(병렬, 동시최대=%s): elements=%s → %s회, 레이아웃~%s자/청크",
+            _MAX_COMPLIANCE_LLM_CONCURRENT,
+            len(elements),
+            total,
+            _MAX_LAYOUT_PER_CHUNK_CHARS,
+        )
+        sem = asyncio.Semaphore(_MAX_COMPLIANCE_LLM_CONCURRENT)
+
+        async def _one(k: int, el_chunk: list) -> list:
+            async with sem:
+                sub: dict = {"elements": el_chunk}
+                if k == 0 and isinstance(parsed, dict):
+                    for key in ("error", "metadata"):
+                        if key in parsed and parsed.get(key) is not None:
+                            sub[key] = parsed[key]
+                sub_str = json.dumps(sub, ensure_ascii=False)
+                t_id = target_id
+                if (target_id or "") == "ALL" and el_chunk:
+                    t_id = (
+                        el_chunk[0].get("id")
+                        if isinstance(el_chunk[0], dict)
+                        else None
+                    ) or target_id
+                info = (
+                    f"\n(검토 구간: {k + 1}/{total} 청크 — 이 JSON elements 안의 설비만 평가. "
+                    f"다른 구간은 별도 병렬 호출.)"
+                )
+                return await self.check_compliance(
+                    t_id, spec_context, sub_str, extra_user_suffix=info
+                )
+
+        chunk_results = await asyncio.gather(
+            *(_one(k, parts[k]) for k in range(total)),
+            return_exceptions=True,
+        )
+        merged: list = []
+        for k, r in enumerate(chunk_results):
+            if isinstance(r, Exception):
+                logging.error(
+                    "[ComplianceAgent] chunk %s/%s LLM 실패(나머지 청크는 유지): %s",
+                    k + 1,
+                    total,
+                    r,
+                )
+                continue
+            if not isinstance(r, list):
+                logging.warning(
+                    "[ComplianceAgent] chunk %s/%s 비정상 응답 타입: %s",
+                    k + 1,
+                    total,
+                    type(r),
+                )
+                continue
+            merged.extend(r)
+        return _dedupe_violations(merged)
+
     async def check_compliance(
-        self, target_id: str, spec_context: str, layout_data: str
+        self, target_id: str, spec_context: str, layout_data: str, *, extra_user_suffix: str = ""
     ) -> list:
         """
         target_id   : 검토 대상 설비 ID (파서 출력의 id 필드값)
         spec_context: QueryAgent가 검색한 시방서 원문
         layout_data : ParserAgent 정규화 결과 JSON 문자열 {"elements": [...]}
+        extra_user_suffix: 청크 힌트 등 LLM user 메시지 끝에 덧붙임
 
         반환: violations 리스트 (위반 없으면 [])
         """
+        spec_in = (spec_context or "")[:_MAX_SPEC_CONTEXT_CHARS]
+        if len(spec_context or "") > _MAX_SPEC_CONTEXT_CHARS:
+            spec_in += "\n\n[... 시방서 본문이 길어 앞부분만 포함되었습니다.]"
+            logging.warning(
+                "[ComplianceAgent] spec_context truncated: %s → %s chars",
+                len(spec_context or ""),
+                _MAX_SPEC_CONTEXT_CHARS,
+            )
+
+        layout_in = (layout_data or "")[:_MAX_LAYOUT_DATA_CHARS]
+        if len(layout_data or "") > _MAX_LAYOUT_DATA_CHARS:
+            layout_in += "\n\n[... 도면 elements JSON이 컨텍스트 한도로 잘렸습니다. "
+            "객체가 많은 도면은 부분 선택 검토·청크 검토로 나누는 것이 좋습니다.]"
+            logging.warning(
+                "[ComplianceAgent] layout_data truncated: %s → %s chars",
+                len(layout_data or ""),
+                _MAX_LAYOUT_DATA_CHARS,
+            )
+
         user_prompt = (
             f"[대상 설비 ID]: {target_id}\n\n"
-            f"[시방서 규정]\n{spec_context}\n\n"
-            f"[현재 도면 데이터]\n{layout_data}\n\n"
+            f"[시방서 규정]\n{spec_in}\n\n"
+            f"[현재 도면 데이터]\n{layout_in}\n\n"
             "위 데이터를 분석하여 JSON 스키마에 맞게 결과를 출력하십시오."
+            f"{extra_user_suffix}"
         )
 
         result = await llm_service.generate_answer(
@@ -87,10 +249,44 @@ class ComplianceAgent:
         )
 
         if isinstance(result, dict):
-            return result.get("violations", [])
+            viols = result.get("violations", [])
+            if settings.CAD_JSON_DEBUG:
+                v0 = viols[0] if viols and isinstance(viols[0], dict) else {}
+                logging.getLogger(__name__).info(
+                    "[ComplianceAgent] LLM json_object keys=%s n_violations=%s first_violation_keys=%s",
+                    list(result.keys()),
+                    len(viols) if isinstance(viols, list) else "n/a",
+                    list(v0.keys()) if v0 else [],
+                )
+            return viols
         if isinstance(result, str):
+            if "sLLM" in result or "연결" in result:
+                logging.warning(
+                    "[ComplianceAgent] LLM 호출 실패/비JSON 응답, violations 생략: %s",
+                    (result or "")[:200],
+                )
+                return []
             try:
-                return json.loads(result).get("violations", [])
+                d = json.loads(result)
             except Exception:
-                pass
+                if settings.CAD_JSON_DEBUG:
+                    logging.getLogger(__name__).info(
+                        "[ComplianceAgent] json.loads fail raw_head=%r",
+                        (result or "")[:400],
+                    )
+                return []
+            if settings.CAD_JSON_DEBUG and isinstance(d, dict):
+                viols2 = d.get("violations", [])
+                v0 = viols2[0] if viols2 and isinstance(viols2[0], dict) else {}
+                logging.getLogger(__name__).info(
+                    "[ComplianceAgent] LLM str→json keys=%s n_violations=%s first_violation_keys=%s",
+                    list(d.keys()),
+                    len(viols2) if isinstance(viols2, list) else "n/a",
+                    list(v0.keys()) if v0 else [],
+                )
+            return d.get("violations", []) if isinstance(d, dict) else []
+        if settings.CAD_JSON_DEBUG:
+            logging.getLogger(__name__).info(
+                "[ComplianceAgent] LLM result unexpected type=%s", type(result)
+            )
         return []

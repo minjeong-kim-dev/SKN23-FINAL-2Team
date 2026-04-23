@@ -62,7 +62,7 @@ async def upload_temp_document(
         file_ext = file.filename.split(".")[-1]
         original_name = file.filename.rsplit(".", 1)[0]
         safe_filename = f"{domain_type}_{category}_{original_name}_{date_str}.{file_ext}"
-        s3_key = f"{org_id}/spec/{domain_type}/{safe_filename}"
+        s3_key = f"org/{org_id}/spec/{domain_type}/{safe_filename}"
 
         storage_url = await s3_manager.upload_file_async(
             s3_key=s3_key,

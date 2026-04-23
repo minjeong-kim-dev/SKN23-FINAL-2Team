@@ -17,6 +17,7 @@ Modification History :
 import json
 import logging
 import re
+import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -31,6 +32,14 @@ class _RuleEntry:
     rule_type: str          # "PREFIX" | "EXACT" | "LAYER" | "BLOCK" | "ENTITY_TYPE"
     style_config: dict = field(default_factory=dict)
     standard_term_id: str = ""
+
+
+def _is_valid_uuid_str(s: str) -> bool:
+    try:
+        uuid.UUID(str(s).strip())
+        return True
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 # ─── lru_cache 기반 모듈 레벨 캐시 ───────────────────────────────────────────
@@ -72,7 +81,7 @@ def _fetch_rules_cached(org_id: str) -> tuple:
                     StandardTerm.standard_name,
                 )
                 .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
-                .where(MappingRule.domain_type == "piping")
+                .where(MappingRule.domain == "piping")
                 .where(MappingRule.is_active == True)
                 .where(MappingRule.org_id == org_id)
             )
@@ -214,9 +223,10 @@ class MappingAgent:
         custom_term_map: dict[str, str] | None = None,
         db=None,
     ):
-        # DB 룰 로드 (캐시 히트 시 DB 조회 생략)
+        # DB 룰 로드 (캐시 히트 시 DB 조회 생략) — org_id 는 UUID 열과만 호환. "unknown" 등은 DB 스킵
+        oid = (org_id or "").strip()
         self._db_rules: list[_RuleEntry] = (
-            self._get_rules(org_id, db=db) if org_id else []
+            self._get_rules(oid, db=db) if oid and _is_valid_uuid_str(oid) else []
         )
 
         # rule_type별 인덱스 구성
