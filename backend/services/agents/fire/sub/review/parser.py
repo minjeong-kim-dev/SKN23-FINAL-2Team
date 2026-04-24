@@ -2,20 +2,148 @@
 File    : backend/services/agents/fire/sub/review/parser.py
 Author  : 김민정
 Create  : 2026-04-15
+Modified: 2026-04-24 (Phase 8 — parse() 표준 인터페이스 추가, 소방 도메인 속성 추출 강화)
 Description : 도면 데이터에서 소방 설비 객체들의 좌표 및 메타데이터를 추출합니다.
 
 Modification History:
     - 2026-04-15 (김민정) : 도면 엔티티 기하 정보 및 속성 데이터 파싱 로직 구현
+    - 2026-04-24 (Phase 8) : parse() 표준 인터페이스 추가 (mapping_table 지원, elements[] 반환),
+                             fire_category 자동 추론, 소방 도메인 속성(coverage_area, height 등) 추출
 """
 
 import json
 import logging
+import re
+from typing import Any
+
+# ── 소방 카테고리 추론 패턴 ──────────────────────────────────────────────────
+_FIRE_CAT_MAP: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"SPK|SPRIN|스프링|헤드|HEAD",        re.IGNORECASE), "sprinkler"),
+    (re.compile(r"FDH|DET|감지|DETECT",               re.IGNORECASE), "detector"),
+    (re.compile(r"HYD|소화전|HYDRANT",                re.IGNORECASE), "hydrant"),
+    (re.compile(r"PUMP|펌프|FP-",                     re.IGNORECASE), "pump"),
+    (re.compile(r"ALARM|경보|BELL|SIREN",             re.IGNORECASE), "alarm"),
+    (re.compile(r"PANEL|패널|제어반|CTRL|CONTROL",    re.IGNORECASE), "panel"),
+    (re.compile(r"PIPE|배관|MAIN|BRANCH|RISER",       re.IGNORECASE), "pipe"),
+]
+
+
+def _infer_fire_category(layer: str, raw_type: str, block_name: str = "") -> str:
+    text = f"{layer} {raw_type} {block_name}"
+    for pattern, category in _FIRE_CAT_MAP:
+        if pattern.search(text):
+            return category
+    return "unknown"
+
 
 class ParserAgent:
+    """
+    도면 JSON → 소방 검토용 구조체 변환기.
+
+    parse()   : 표준 인터페이스 (mapping_table 지원, {elements:[]} 반환)
+    execute() : 레거시 인터페이스 (backward-compat 유지)
+    """
+
+    # ── 표준 인터페이스 ───────────────────────────────────────────────────────
+
+    def parse(self, raw_layout: dict | str, mapping_table: dict | None = None) -> dict:
+        """
+        Parameters
+        ----------
+        raw_layout    : C# 형식 도면 JSON (str 또는 dict)
+                        {entities: [{handle, type, layer, bbox, ...}, ...]}
+        mapping_table : MappingAgent 출력 (term_map, entity_type_map)
+
+        Returns
+        -------
+        {
+          "elements": [
+            {
+              "id":                    str,   # TAG_NAME or handle
+              "handle":                str,
+              "type":                  str,   # 매핑 후 전문 용어
+              "raw_type":              str,   # 원본 CAD 타입
+              "layer":                 str,
+              "fire_category":         str,   # sprinkler|detector|hydrant|pump|alarm|panel|pipe|unknown
+              "position":              {"x": float, "y": float},
+              "bbox":                  dict | None,
+              "coverage_area_m2":      float,
+              "installation_height_mm": float,
+              "standard_type":         str | None,
+              "attributes":            dict,
+            },
+            ...
+          ]
+        }
+        """
+        if isinstance(raw_layout, str):
+            try:
+                raw_layout = json.loads(raw_layout)
+            except json.JSONDecodeError:
+                logging.error("[FireParserAgent] JSON 파싱 실패 — 빈 elements 반환")
+                return {"elements": []}
+
+        if not isinstance(raw_layout, dict):
+            return {"elements": []}
+
+        entities = (
+            raw_layout.get("entities")
+            or raw_layout.get("elements")
+            or []
+        )
+        term_map: dict[str, str]        = (mapping_table or {}).get("term_map", {})
+        entity_type_map: dict[str, str] = (mapping_table or {}).get("entity_type_map", {})
+
+        elements: list[dict[str, Any]] = []
+        for ent in entities:
+            handle     = str(ent.get("handle") or ent.get("object_id") or "")
+            raw_type   = str(ent.get("type") or "")
+            layer      = str(ent.get("layer") or "")
+            block_name = str(ent.get("block_name") or "")
+            attrs      = ent.get("attributes") or ent.get("metadata") or {}
+
+            resolved_type = (
+                term_map.get(block_name)
+                or term_map.get(layer)
+                or entity_type_map.get(raw_type.upper())
+                or raw_type
+            )
+
+            position = (
+                ent.get("center")
+                or ent.get("insert_point")
+                or ent.get("position")
+                or {"x": self._to_float(ent.get("x")), "y": self._to_float(ent.get("y"))}
+            )
+
+            elements.append({
+                "id":                     str(attrs.get("TAG_NAME") or handle),
+                "handle":                 handle,
+                "type":                   resolved_type,
+                "raw_type":               raw_type,
+                "layer":                  layer,
+                "fire_category":          _infer_fire_category(layer, raw_type, block_name),
+                "position":               position,
+                "bbox":                   ent.get("bbox"),
+                "coverage_area_m2":       self._to_float(
+                                              attrs.get("COVERAGE") or attrs.get("AREA")
+                                          ),
+                "installation_height_mm": self._to_float(
+                                              attrs.get("HEIGHT") or attrs.get("INSTALL_HEIGHT")
+                                          ),
+                "standard_type":          ent.get("standard_type") or attrs.get("STANDARD_TYPE"),
+                "attributes":             attrs,
+            })
+
+        logging.debug("[FireParserAgent] parse() elements=%d", len(elements))
+        return {"elements": elements}
+
+    # ── 레거시 인터페이스 (hasattr 어댑터 호환) ──────────────────────────────
+
     def execute(self, drawing_data: dict | str) -> dict:
         """
-        도면 엔티티에서 분석에 필요한 핵심 필드(좌표, 유형, 레이어 등)만 정제합니다.
-        이 메서드는 WorkflowHandler의 리뷰 파이프라인 시작점에서 호출됩니다.
+        레거시 호출 경로 — workflow_handler의 hasattr 어댑터가 parse()를 우선 사용하므로
+        직접 호출되는 경우는 없지만 하위 호환을 위해 유지합니다.
         """
         if isinstance(drawing_data, str):
             try:
@@ -28,18 +156,30 @@ class ParserAgent:
         parsed_entities = []
 
         for entity in entities:
-            # 후속 ComplianceAgent가 NFSC 기준을 체크하기 위해 꼭 필요한 정보만 추출
             parsed_entities.append({
-                "id": entity.get("handle") or entity.get("object_id"),
+                "id":            entity.get("handle") or entity.get("object_id"),
                 "standard_type": entity.get("standard_type"),
-                "x": entity.get("x", 0.0),
-                "y": entity.get("y", 0.0),
-                "layer": entity.get("layer"),
-                "metadata": entity.get("metadata", {})
+                "x":             entity.get("x", 0.0),
+                "y":             entity.get("y", 0.0),
+                "layer":         entity.get("layer"),
+                "metadata":      entity.get("metadata", {}),
             })
 
         return {
             "parsed_entities": parsed_entities,
-            "total_count": len(parsed_entities),
-            "status": "success"
+            "total_count":     len(parsed_entities),
+            "status":          "success",
         }
+
+    # ── 헬퍼 ─────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _to_float(value: Any) -> float:
+        try:
+            return float(
+                str(value)
+                .replace("mm", "").replace("m²", "").replace("m2", "")
+                .replace("m", "").strip()
+            )
+        except (ValueError, TypeError):
+            return 0.0

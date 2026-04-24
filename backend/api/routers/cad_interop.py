@@ -184,13 +184,13 @@ async def analyze_cad(
     focus_raw = raw_payload.get("focus_drawing_data")
     active_object_ids = raw_payload.get("active_object_ids", [])
     session_id = payload.get("session_id")
-    # C# ApiClient: piping_tool, domain_type, dwg_compare_mode (추적용)
-    _pt = raw_payload.get("piping_tool")
+    # C# ApiClient: review_tool(신규) / piping_tool(구형 호환), domain_type, dwg_compare_mode (추적용)
+    _pt = raw_payload.get("review_tool") or raw_payload.get("piping_tool")
     _dc = raw_payload.get("dwg_compare_mode")
     _dt = raw_payload.get("domain_type")
     if _pt or _dc or _dt:
         logging.info(
-            "[CAD Interop][client] piping_tool=%s domain_type=%s dwg_compare_mode=%s session_id=%s",
+            "[CAD Interop][client] review_tool=%s domain_type=%s dwg_compare_mode=%s session_id=%s",
             _pt,
             _dt,
             _dc,

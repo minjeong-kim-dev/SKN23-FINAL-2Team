@@ -1,8 +1,9 @@
 """
-File    : backend/services/agents/architecture/sub/review/parser.py
+File    : backend/services/agents/arch/sub/review/parser.py
 Author  : 김다빈
 WBS     : AI-05 (건축 도메인 에이전트)
 Create  : 2026-04-15
+Modified: 2026-04-24 (Phase 8 — elements 플랫 리스트 추가, multi_object_mapper 텍스트→지오메트리 연동)
 
 Description :
     CadDrawingData JSON(entities 배열)을 건축 검토용 구조체로 변환.
@@ -26,11 +27,26 @@ Description :
 Modification History :
     - 2026-04-15 (김다빈) : 초기 구현
     - 2026-04-15 (김다빈) : LINE/ARC/CIRCLE/ELLIPSE 처리 추가, 도어스윙 감지
+    - 2026-04-24 (Phase 8) : parse() 반환값에 elements 플랫 리스트 추가
+                             (ArchTopologyBuilder/GeometryPreprocessor 호환),
+                             map_texts_to_blocks() / async_map_texts_to_blocks() 추가
+                             (건축 레이어 보너스 A-ANNO/A-AREA 적용)
 """
 
 import math
 import re
 from typing import Any
+
+from backend.services.agents.common.multi_object_mapper import (
+    LayerBonusConfig,
+    MappingResult,
+    auto_map_entities,
+    find_best_match,
+)
+
+# 건축 도메인 텍스트-지오메트리 매핑 레이어 보너스
+# 주석(A-ANNO/A-TEXT) ↔ 공간·개구부(A-AREA/A-DOOR) 쌍에 가산점
+_ARCH_TEXT_BONUS = LayerBonusConfig(block_layer="A-AREA", text_layer="A-ANNO", bonus=15.0)
 
 # ── 단위 변환 계수 ──────────────────────────────────────────────────────────
 _UNIT_TO_MM: dict[str, float] = {
@@ -364,9 +380,51 @@ class ArchParserAgent:
                     "bbox":   bbox,
                 })
 
+        # ── elements 플랫 리스트 구성 ─────────────────────────────────────────
+        # ArchTopologyBuilder / ArchGeometryPreprocessor 가 공통으로 소비하는 형식.
+        # 각 카테고리 항목에 category 필드를 추가하여 평탄화한다.
+        elements: list[dict[str, Any]] = []
+        for cat, bucket in (
+            ("wall",        walls),
+            ("column",      columns),
+            ("curved_wall", curved_walls),
+            ("space",       spaces),
+            ("opening",     openings),
+            ("dimension",   dimensions),
+            ("annotation",  annotations),
+            ("unclassified", unclassified),
+        ):
+            for item in bucket:
+                pos = (
+                    item.get("center")
+                    or item.get("insert_point")
+                    or self._bbox_center_pos(item.get("bbox"))
+                    or {"x": 0.0, "y": 0.0}
+                )
+                el: dict[str, Any] = {
+                    "id":       item.get("handle", ""),
+                    "handle":   item.get("handle", ""),
+                    "type":     cat,
+                    "layer":    item.get("layer", ""),
+                    "position": pos,
+                    "bbox":     item.get("bbox"),
+                    "category": cat,
+                }
+                # 카테고리별 유용한 속성 전달
+                for k in (
+                    "area_mm2", "thickness_mm", "length_mm", "radius_mm",
+                    "measurement_mm", "text", "block_name", "insert_point",
+                    "rotation", "span_deg", "arc_length_mm", "start", "end",
+                    "source", "is_closed",
+                ):
+                    if k in item:
+                        el[k] = item[k]
+                elements.append(el)
+
         return {
             "drawing_unit":       unit,
             "unit_factor":        factor,
+            "elements":           elements,
             "walls":              walls,
             "columns":            columns,
             "curved_walls":       curved_walls,
@@ -387,3 +445,66 @@ class ArchParserAgent:
                 "unclassified": len(unclassified),
             },
         }
+
+    # ── 텍스트 → 지오메트리 매핑 ────────────────────────────────────────────
+
+    def map_texts_to_blocks(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> list[MappingResult]:
+        """
+        (동기) 주석 텍스트를 공간·개구부 지오메트리에 1:1 매핑합니다.
+        건축 레이어 보너스(A-ANNO → A-AREA) 적용.
+        모호한 케이스(점수 차 ≤ ambiguity_threshold)는 result.is_ambiguous=True.
+        """
+        results: list[MappingResult] = []
+        for text_ent in text_entities:
+            result = find_best_match(
+                text_ent,
+                block_entities,
+                ambiguity_threshold=ambiguity_threshold,
+                score_kwargs={"layer_bonus_config": _ARCH_TEXT_BONUS},
+            )
+            results.append(result)
+        return results
+
+    async def async_map_texts_to_blocks(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> list[dict]:
+        """
+        (비동기) 주석 텍스트 → 지오메트리 매핑 + 모호 케이스 LLM fallback.
+
+        Returns
+        -------
+        [{"text_handle": str, "block_handle": str, "score": float, "method": "auto"|"llm_fallback"}, ...]
+        """
+        return await auto_map_entities(
+            text_entities,
+            block_entities,
+            ambiguity_threshold=ambiguity_threshold,
+            domain_hint="건축",
+            score_kwargs={"layer_bonus_config": _ARCH_TEXT_BONUS},
+        )
+
+    # ── 헬퍼 ─────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _bbox_center_pos(bbox: dict | None) -> dict | None:
+        """bbox {x1,y1,x2,y2} 또는 {min_x,min_y,max_x,max_y} → 중심 좌표."""
+        if not isinstance(bbox, dict):
+            return None
+        try:
+            x1 = float(bbox.get("x1") or bbox.get("min_x") or 0)
+            y1 = float(bbox.get("y1") or bbox.get("min_y") or 0)
+            x2 = float(bbox.get("x2") or bbox.get("max_x") or 0)
+            y2 = float(bbox.get("y2") or bbox.get("max_y") or 0)
+            return {"x": (x1 + x2) / 2, "y": (y1 + y2) / 2}
+        except (TypeError, ValueError):
+            return None

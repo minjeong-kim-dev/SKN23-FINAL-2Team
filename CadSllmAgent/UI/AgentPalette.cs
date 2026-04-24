@@ -167,7 +167,7 @@ namespace CadSllmAgent.UI
                             }
                         };
 
-                        _webView.Source = new Uri("http://localhost:5173/");
+                        _webView.Source = new Uri(AgentConfig.FrontendBaseUrl);
 
                         // 테마 동기화. 에이전트 전환(OPEN_AGENT)은 REACT_READY 수신 후 전송.
                         _webView.NavigationCompleted += (sender, args) =>

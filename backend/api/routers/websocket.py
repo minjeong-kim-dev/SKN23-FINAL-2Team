@@ -16,6 +16,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from backend.core.socket_manager import manager
 from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
+from backend.services.agents.common.ws_message import make_ws_message
 
 # --- [1] 도메인별 명령어 변환기 임포트 ---
 from backend.services.agents.elec.sub.action import ActionAgent as ElecActionAgent
@@ -64,7 +65,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 )
 
                 # 처리 시작 알림 → UI isAnalyzing = true
-                await websocket.send_json({"action": "ANALYSIS_STARTED"})
+                await websocket.send_json(make_ws_message("ANALYSIS_STARTED"))
 
                 ai_response = await agent_service.chat(
                     domain, chat_session_id, user_text,
@@ -72,15 +73,15 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                     cad_session_id=cad_session_id,
                 )
 
-                # 요청한 소켓에만 응답 (send_to_group 사용 시 재연결 중복 수신 방지)
-                await websocket.send_json({
-                    "action": "CHAT_RESPONSE",
-                    "message": ai_response
-                })
+                # 요청한 소켓에만 응답 — payload 신규 포맷 + message 레거시 키 병행
+                await websocket.send_json(
+                    make_ws_message("CHAT_RESPONSE", {"message": ai_response})
+                    | {"message": ai_response}
+                )
 
             # 3. Ping/Pong keepalive
             elif action == "PING":
-                await websocket.send_json({"action": "PONG"})
+                await websocket.send_json(make_ws_message("PONG"))
 
             # 4. UI ↔ CAD 릴레이 (기존 로직)
             elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
