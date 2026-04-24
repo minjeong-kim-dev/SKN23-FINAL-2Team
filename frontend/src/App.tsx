@@ -3,16 +3,17 @@
  * Author      : 김지우, 김다빈
  * Create      : 2026-03-31
  * Modified    :
- *  2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가
- *  2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가
- *  2026-04-21 (Antigravity) : 부분 추출 및 수정 로직 일관성 개선
- *  2026-04-23 : 채팅 본문 글꼴 축소(12px)
+ * 2026-04-18 (김지우) : 선택된 객체 수 UI 바인딩 추가
+ * 2026-04-18 (김지우) : 수정 승인 시 DB 영구 저장 로직 추가
+ * 2026-04-21 (Antigravity) : 부분 추출 및 수정 로직 일관성 개선
+ * 2026-04-23 : 채팅 본문 글꼴 축소(12px)
  */
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { useSocket, LAST_CAD_SESSION_STORAGE_KEY } from "./hooks/useSocket";
-import { useAgentStore } from "./store/agentStore";
+import { useAgentStore, type Message } from "./store/agentStore";
 import {
   fetchSessionList,
   fetchSessionMessages,
@@ -23,9 +24,19 @@ import {
 } from "./api/chatApi";
 import SpecManagerModal from "./components/spec/SpecManagerModal";
 import ApiKeyManagerModal from "./components/setting/ApiKeyManagerModal";
+import AgentChat from "./components/chat/AgentChat";
 import { agentApi } from "./api/agentApi";
+import { Zap, Droplets, Building, Flame } from "lucide-react";
 
-// AutoCAD 다크 테마 색상 설정 (기존과 동일)
+// 아이콘 매핑 배열
+const agents = [
+  { id: "전기", icon: Zap },
+  { id: "배관", icon: Droplets },
+  { id: "건축", icon: Building },
+  { id: "소방", icon: Flame },
+];
+
+// AutoCAD 다크 테마 색상 설정
 const C = {
   bg: "#1e1e1e",
   panel: "#252526",
@@ -49,6 +60,45 @@ const fmtDate = (iso: string) => {
   const d = new Date(iso);
   return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 };
+
+function formatTimestamp(iso: string): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const now = new Date();
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const h = d.getHours();
+  const m = String(d.getMinutes()).padStart(2, "0");
+  const t = `${h < 12 ? "오전" : "오후"} ${h % 12 || 12}:${m}`;
+  if (d.toDateString() === now.toDateString()) return t;
+  if (d.toDateString() === yesterday.toDateString()) return `어제 ${t}`;
+  return `${d.getMonth() + 1}월 ${d.getDate()}일 ${t}`;
+}
+
+function CopyBtn({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      onClick={() => {
+        navigator.clipboard.writeText(text).catch(() => {});
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }}
+      className="p-1 rounded text-zinc-600 hover:text-zinc-400 hover:bg-zinc-800 transition-all"
+      title={copied ? "복사됨" : "복사"}
+    >
+      {copied ? (
+        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
+        </svg>
+      ) : (
+        <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
+        </svg>
+      )}
+    </button>
+  );
+}
 
 export default function App() {
   const isSpecView = window.location.search.includes("view=spec");
@@ -104,6 +154,8 @@ function ChatApp() {
   const [showApiAlert, setShowApiAlert] = useState(false);
   const [showDomainDropdown, setShowDomainDropdown] = useState(false);
 
+  const endRef = useRef<HTMLDivElement>(null);
+
   const pendingFixCount = (violations as any[]).filter(
     (v) =>
       v?.violation?.id != null &&
@@ -114,7 +166,6 @@ function ChatApp() {
   const isApiRegistered = () =>
     localStorage.getItem("skn23_api_key_registered") === "true";
 
-  const endRef = useRef<HTMLDivElement>(null);
   // CAD_DATA_READY 수신 후 /agent/start 호출에 필요한 파라미터 임시 저장
   const pendingReviewRef = useRef<{
     domain: string;
@@ -150,6 +201,7 @@ function ChatApp() {
           id: "1",
           sender: "agent",
           text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
+          timestamp: new Date().toISOString(),
         },
       ]);
       const list = await fetchSessionList(id).catch(() => []);
@@ -259,6 +311,7 @@ function ChatApp() {
                   ? "user"
                   : "agent",
             text: m.content,
+            timestamp: m.created_at,
           })),
         );
       } else {
@@ -267,6 +320,7 @@ function ChatApp() {
             id: "1",
             sender: "agent",
             text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
+            timestamp: new Date().toISOString(),
           },
         ]);
       }
@@ -292,9 +346,10 @@ function ChatApp() {
           id: Date.now().toString(),
           sender: "agent",
           text: "새 대화가 시작되었습니다.",
+          timestamp: new Date().toISOString(),
         });
       }
-      addMessage({ id: Date.now().toString(), sender: "user", text: txt });
+      addMessage({ id: Date.now().toString(), sender: "user", text: txt, timestamp: new Date().toISOString() });
       await apiAddMessage(sid, "user", txt);
       setInput("");
       setView("chat");
@@ -340,7 +395,7 @@ function ChatApp() {
   );
 
   const pushAgent = (txt: string) =>
-    addMessage({ id: Date.now().toString(), sender: "agent", text: txt });
+    addMessage({ id: Date.now().toString(), sender: "agent", text: txt, timestamp: new Date().toISOString() });
 
   // CAD_DATA_READY 수신 시 cadEvent.ts가 항상 새 값 → useEffect 항상 재실행
   useEffect(() => {
@@ -356,7 +411,7 @@ function ChatApp() {
         sessionId: sid,
         cadCacheId,
         domain,
-        activeObjectIds,
+        activeObjectIds: cadEvent.activeObjectIds, // 최신 추출 데이터 사용
         reviewMode: mode,
         userPrompt: prompt,
         specDocumentIds: selectedSpecIds,
@@ -402,7 +457,7 @@ function ChatApp() {
     pendingReviewRef.current = {
       domain: domainCode,
       mode,
-      prompt: (input && input.trim()) || defaultReview,
+      prompt: defaultReview,
     };
     setAnalyzing(true);
     clearResults();
@@ -410,7 +465,6 @@ function ChatApp() {
     setActiveTab("chat");
     sendMessage("EXTRACT_DATA", {});
     pushAgent("파이썬 AI 서버에 도면 추출 및 분석을 요청했습니다...");
-    setInput("");
   };
 
   // ── 도메인 불일치: "계속 진행" 핸들러 ──
@@ -582,23 +636,30 @@ function ChatApp() {
         </div>
       )}
       {view === "idle" && (
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-center">
-            <p className="text-[13px] font-medium" style={{ color: C.textSub }}>
+        <div className="flex-1 flex flex-col items-center justify-center bg-[#1a1a1a] p-6">
+          
+          <div className="text-center mb-8">
+            <h2 className="text-[20px] text-gray-200 tracking-wide">
               대기 중
+            </h2>
+            <p className="text-[14px] text-gray-500 mt-2">
+              작업할 분야를 선택하여 시작하세요
             </p>
-            <div className="mt-6 space-y-1">
-              {["전기", "배관", "건축", "소방"].map((id) => (
-                <button
-                  key={id}
-                  onClick={() => openAgent(id, "")}
-                  className="block w-full py-1 text-[11px]"
-                  style={{ color: C.textMuted }}
-                >
+          </div>
+
+          <div className="grid grid-cols-2 gap-4 w-full max-w-sm">
+            {agents.map(({ id, icon: Icon }) => (
+              <button
+                key={id}
+                onClick={() => openAgent(id, "")}
+                className="group flex flex-col items-center justify-center p-6 bg-[#252525] border border-[#333] rounded-xl transition-all duration-200 hover:bg-[#2a2a2a] hover:border-blue-500/50 hover:shadow-lg"
+              >
+                <Icon className="w-8 h-8 text-gray-500 mb-3 group-hover:text-blue-400 transition-colors" />
+                <span className="text-[15px] text-gray-400 group-hover:text-gray-100 transition-colors">
                   {id}
-                </button>
-              ))}
-            </div>
+                </span>
+              </button>
+            ))}
           </div>
         </div>
       )}
@@ -689,148 +750,133 @@ function ChatApp() {
             onTabChange={setActiveTab}
             reviewPendingCount={pendingFixCount}
           />
-          <div className="flex-1 overflow-y-auto">
-            {activeTab === "chat" ? (
-              <div className="flex flex-col gap-3 px-4 py-3 max-w-2xl w-full mx-auto">
-                {pendingFixCount > 0 && (
-                  <div
-                    className="rounded-lg px-3 py-2.5 text-[12px] space-y-2"
-                    style={{
-                      background: C.accentDim,
-                      border: `1px solid ${C.accent}`,
-                    }}
-                  >
-                    <p
-                      className="leading-relaxed"
-                      style={{ color: C.textPrimary }}
+          {activeTab === "chat" ? (
+            <AgentChat
+              onSend={send}
+              isConnected={isConnected}
+              bottomSlot={
+                <>
+                  {pendingFixCount > 0 && (
+                    <div
+                      className="rounded-lg px-3 py-2.5 text-[12px] space-y-2 mb-2"
+                      style={{ background: C.accentDim, border: `1px solid ${C.accent}` }}
                     >
-                      <span
-                        className="font-semibold"
-                        style={{ color: C.accent }}
-                      >
-                        {pendingFixCount}건
-                      </span>
-                      의 수정이 대기 중입니다. CAD에 반영하려면{" "}
-                      <strong>수정 및 검토</strong>에서 승인하세요.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("violations")}
-                      className="w-full py-1.5 rounded text-[12px] font-medium transition-colors"
-                      style={{ background: C.accent, color: "#fff" }}
-                    >
-                      수정 및 검토로 이동
-                    </button>
-                  </div>
-                )}
-                {chat.map((m, i) => (
-                  <ChatBubble key={i} sender={m.sender as any}>
-                    {m.text}
-                  </ChatBubble>
-                ))}
-                {/* 도메인 불일치 경고 카드 */}
-                {domainMismatch && (
-                  <div
-                    className="rounded-lg px-4 py-3 text-[12px] space-y-2.5"
-                    style={{
-                      background: "rgba(245,158,11,0.10)",
-                      border: "1px solid rgba(245,158,11,0.5)",
-                    }}
-                  >
-                    <p
-                      className="leading-relaxed font-medium"
-                      style={{ color: "#fbbf24" }}
-                    >
-                      {domainMismatch.message}
-                    </p>
-                    <p
-                      className="text-[11px] leading-relaxed"
-                      style={{ color: C.textSub }}
-                    >
-                      현재 선택:{" "}
-                      <strong style={{ color: C.textPrimary }}>
-                        {domainMismatch.original_domain_kr}
-                      </strong>
-                      {" | "}
-                      예측:{" "}
-                      <strong style={{ color: "#fbbf24" }}>
-                        {domainMismatch.predicted_domain_kr}
-                        {" "}
-                        ({(domainMismatch.probabilities[domainMismatch.predicted_domain] * 100).toFixed(1)}%)
-                      </strong>
-                    </p>
-                    <div className="flex gap-2 pt-0.5">
+                      <p className="leading-relaxed" style={{ color: C.textPrimary }}>
+                        <span className="font-semibold" style={{ color: C.accent }}>{pendingFixCount}건</span>의 수정이
+                        대기 중입니다. CAD에 반영하려면 <strong>수정 및 검토</strong>에서 승인하세요.
+                      </p>
                       <button
                         type="button"
-                        onClick={handleDomainReselect}
-                        className="flex-1 py-1.5 rounded text-[12px] font-medium transition-colors"
-                        style={{
-                          background: C.hover,
-                          border: `1px solid ${C.border}`,
-                          color: C.textPrimary,
-                        }}
-                      >
-                        재선택
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleDomainContinue}
-                        className="flex-1 py-1.5 rounded text-[12px] font-medium transition-colors"
+                        onClick={() => setActiveTab("violations")}
+                        className="w-full py-1.5 rounded text-[12px] font-medium transition-colors"
                         style={{ background: C.accent, color: "#fff" }}
                       >
-                        계속 진행
+                        수정 및 검토로 이동
                       </button>
                     </div>
-                  </div>
-                )}
-                <div ref={endRef} />
-              </div>
-            ) : (
-              <ViolationPane
-                violations={violations}
-                resolved={resolved}
-                onApprove={approve}
-                onReject={reject}
-                onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", e.bbox)}
-                onApproveAll={() => approve("ALL")}
-              />
-            )}
-          </div>
-          <div
-            className="shrink-0"
-            style={{ borderTop: `1px solid ${C.border}` }}
-          >
-            {agent !== "자유질의" && (
-              <div className="px-3 pt-2">
-                <button
-                  onClick={startReview}
-                  disabled={reviewing}
-                  className="w-full py-1.5 rounded text-[12px] font-medium transition-all"
+                  )}
+                  {agent !== "자유질의" && (
+                    <button
+                      onClick={startReview}
+                      disabled={reviewing}
+                      className="w-full py-1.5 rounded text-[12px] font-medium transition-all mb-1"
+                      style={{ border: `1px solid ${reviewing ? C.borderSubtle : C.accent}`, color: reviewing ? C.textMuted : C.accent, background: reviewing ? "transparent" : C.accentDim }}
+                    >
+                      {reviewing ? "AI 모델 분석 중..." : activeObjectIds.length > 0 ? `도면 규격 검토 (${activeObjectIds.length}개 객체)` : "도면 규격 검토 (AI)"}
+                    </button>
+                  )}
+                </>
+              }
+            >
+              {chat.map((m) => (
+                <ChatBubble key={m.id} msg={m} />
+              ))}
+              {/* 도메인 불일치 경고 카드 */}
+              {domainMismatch && (
+                <div
+                  className="rounded-lg px-4 py-3 text-[12px] space-y-2.5"
                   style={{
-                    border: `1px solid ${reviewing ? C.borderSubtle : C.accent}`,
-                    color: reviewing ? C.textMuted : C.accent,
-                    background: reviewing ? "transparent" : C.accentDim,
+                    background: "rgba(245,158,11,0.10)",
+                    border: "1px solid rgba(245,158,11,0.5)",
                   }}
                 >
-                  {reviewing
-                    ? "AI 모델 분석 중..."
-                    : activeObjectIds.length > 0
-                      ? `도면 규격 검토 (${activeObjectIds.length}개 객체)`
-                      : "도면 규격 검토 (AI)"}
-                </button>
+                  <p
+                    className="leading-relaxed font-medium"
+                    style={{ color: "#fbbf24" }}
+                  >
+                    {domainMismatch.message}
+                  </p>
+                  <p
+                    className="text-[11px] leading-relaxed"
+                    style={{ color: C.textSub }}
+                  >
+                    현재 선택:{" "}
+                    <strong style={{ color: C.textPrimary }}>
+                      {domainMismatch.original_domain_kr}
+                    </strong>
+                    {" | "}
+                    예측:{" "}
+                    <strong style={{ color: "#fbbf24" }}>
+                      {domainMismatch.predicted_domain_kr}
+                      {" "}
+                      ({(domainMismatch.probabilities[domainMismatch.predicted_domain] * 100).toFixed(1)}%)
+                    </strong>
+                  </p>
+                  <div className="flex gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={handleDomainReselect}
+                      className="flex-1 py-1.5 rounded text-[12px] font-medium transition-colors"
+                      style={{
+                        background: C.hover,
+                        border: `1px solid ${C.border}`,
+                        color: C.textPrimary,
+                      }}
+                    >
+                      재선택
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDomainContinue}
+                      className="flex-1 py-1.5 rounded text-[12px] font-medium transition-colors"
+                      style={{ background: C.accent, color: "#fff" }}
+                    >
+                      계속 진행
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div ref={endRef} />
+            </AgentChat>
+          ) : (
+            <>
+              <div className="flex-1 overflow-y-auto">
+                <ViolationPane
+                  violations={violations}
+                  resolved={resolved}
+                  onApprove={approve}
+                  onReject={reject}
+                  onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { bbox: e.bbox })}
+                  onApproveAll={() => approve("ALL")}
+                />
               </div>
-            )}
-            <InputBar
-              input={input}
-              setInput={setInput}
-              onKey={onKey}
-              onSend={() => send(input)}
-              placeholder={
-                isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."
-              }
-              disabled={!isConnected}
-            />
-          </div>
+              <div
+                className="shrink-0"
+                style={{ borderTop: `1px solid ${C.border}` }}
+              >
+                <InputBar
+                  input={input}
+                  setInput={setInput}
+                  onKey={onKey}
+                  onSend={() => send(input)}
+                  placeholder={
+                    isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."
+                  }
+                  disabled={!isConnected}
+                />
+              </div>
+            </>
+          )}
         </>
       )}
     </div>
@@ -842,7 +888,6 @@ const AGENTS = ["전기", "배관", "건축", "소방"] as const;
 function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange, forceOpen = false, onForceOpenHandled }: any) {
   const [open, setOpen] = React.useState(false);
 
-  // 외부에서 forceOpen=true 되면 드롭다운 열기
   React.useEffect(() => {
     if (forceOpen) {
       setOpen(true);
@@ -863,7 +908,6 @@ function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange, forceOpen 
         </button>
       )}
 
-      {/* 에이전트 선택 드롭다운 트리거 */}
       <button
         onClick={() => setOpen((v) => !v)}
         className="flex items-center gap-1 px-2 py-0.5 rounded transition-colors text-[13px] font-semibold"
@@ -892,10 +936,8 @@ function Header({ agent, dwg, onBack, activeCount = 0, onAgentChange, forceOpen 
         </span>
       )}
 
-      {/* 드롭다운 패널 */}
       {open && (
         <>
-          {/* 바깥 클릭 닫기 */}
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
           <div
             className="absolute top-full left-2 mt-1 z-20 rounded-md overflow-hidden shadow-lg py-1"
@@ -1132,67 +1174,156 @@ function InputBar({
 }
 
 const chatMdComponents = {
+  h1: ({ children }: { children?: React.ReactNode }) => (
+    <h1 className="text-[13px] font-bold text-gray-100 mt-3 mb-1 first:mt-0">{children}</h1>
+  ),
+  h2: ({ children }: { children?: React.ReactNode }) => (
+    <h2 className="text-[12px] font-semibold text-gray-100 mt-2.5 mb-1 first:mt-0">{children}</h2>
+  ),
   h3: ({ children }: { children?: React.ReactNode }) => (
-    <h3 className="text-[13px] font-semibold text-gray-200 mt-2 mb-1 first:mt-0">
-      {children}
-    </h3>
+    <h3 className="text-[12px] font-semibold text-gray-200 mt-2 mb-0.5 first:mt-0">{children}</h3>
   ),
   h4: ({ children }: { children?: React.ReactNode }) => (
-    <h4 className="text-[11px] font-semibold text-gray-200 mt-1.5 mb-0.5 first:mt-0">
-      {children}
-    </h4>
+    <h4 className="text-[11px] font-semibold text-gray-300 mt-1.5 mb-0.5 first:mt-0">{children}</h4>
   ),
   p: ({ children }: { children?: React.ReactNode }) => (
-    <p className="text-[12px] mb-1.5 last:mb-0 leading-relaxed">{children}</p>
+    <p className="text-[12px] mb-2 last:mb-0 leading-[1.75] text-gray-200">{children}</p>
   ),
   ul: ({ children }: { children?: React.ReactNode }) => (
-    <ul className="list-disc pl-3.5 my-1 text-[12px] space-y-0.5 marker:text-gray-500">
-      {children}
-    </ul>
+    <ul className="list-disc pl-4 my-1.5 space-y-0.5 marker:text-zinc-600">{children}</ul>
   ),
   ol: ({ children }: { children?: React.ReactNode }) => (
-    <ol className="list-decimal pl-3.5 my-1 text-[12px] space-y-0.5">
-      {children}
-    </ol>
+    <ol className="list-decimal pl-4 my-1.5 space-y-0.5">{children}</ol>
   ),
   li: ({ children }: { children?: React.ReactNode }) => (
-    <li className="text-[12px] leading-relaxed pl-0.5">{children}</li>
+    <li className="text-[12px] leading-relaxed text-gray-200">{children}</li>
   ),
   strong: ({ children }: { children?: React.ReactNode }) => (
-    <strong className="font-semibold text-gray-200">{children}</strong>
+    <strong className="font-semibold text-gray-100">{children}</strong>
   ),
   em: ({ children }: { children?: React.ReactNode }) => (
-    <em className="italic text-gray-400">{children}</em>
+    <em className="italic text-zinc-400">{children}</em>
   ),
-  hr: () => <hr className="my-1.5 border-t border-gray-600" />,
-  code: ({ children }: { children?: React.ReactNode }) => (
-    <code className="rounded bg-gray-800/80 px-1 text-[11px] font-mono text-gray-200">
+  hr: () => <hr className="my-2 border-t border-zinc-800" />,
+  code: ({ children, className }: any) => (
+    <code className={`${className || ""} rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-mono text-emerald-300 border border-zinc-700/40`}>
       {children}
     </code>
   ),
+  pre: ({ children }: { children?: React.ReactNode }) => (
+    <pre className="my-2 rounded-lg bg-zinc-900 border border-zinc-800 px-3 py-2.5 overflow-x-auto text-[11px] font-mono leading-relaxed">
+      {children}
+    </pre>
+  ),
+  blockquote: ({ children }: { children?: React.ReactNode }) => (
+    <blockquote className="border-l-2 border-zinc-700 pl-3 my-1.5 text-zinc-400 italic">{children}</blockquote>
+  ),
+  a: ({ children, href }: any) => (
+    <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 underline underline-offset-2 hover:text-blue-300 transition-colors">
+      {children}
+    </a>
+  ),
+  table: ({ children }: { children?: React.ReactNode }) => (
+    <div className="my-2 overflow-x-auto">
+      <table className="w-full text-[11px] border-collapse">{children}</table>
+    </div>
+  ),
+  th: ({ children }: { children?: React.ReactNode }) => (
+    <th className="border border-zinc-700 px-2 py-1.5 text-left font-medium text-gray-200 bg-zinc-800/60">{children}</th>
+  ),
+  td: ({ children }: { children?: React.ReactNode }) => (
+    <td className="border border-zinc-700 px-2 py-1.5 text-gray-300">{children}</td>
+  ),
 };
 
-function ChatBubble({
-  sender,
-  children,
-}: {
-  sender: string;
-  children: React.ReactNode;
-}) {
-  const isUser = sender === "user";
-  const text = typeof children === "string" ? children : String(children);
-  if (isUser) {
+/** 타이핑 속도: 전체 텍스트를 최대 1.5초 안에 표시하되 최소 2글자/틱 */
+function useTypewriter(fullText: string, enabled: boolean) {
+  const charsPerTick = Math.max(2, Math.ceil(fullText.length / 150));
+  const [displayed, setDisplayed] = useState(enabled ? "" : fullText);
+  const [done, setDone] = useState(!enabled);
+
+  useEffect(() => {
+    if (!enabled) return;
+    let pos = 0;
+    const id = setInterval(() => {
+      pos += charsPerTick;
+      if (pos >= fullText.length) {
+        setDisplayed(fullText);
+        setDone(true);
+        clearInterval(id);
+      } else {
+        setDisplayed(fullText.slice(0, pos));
+      }
+    }, 10);
+    return () => clearInterval(id);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return { displayed, done };
+}
+
+function ChatBubble({ msg }: { msg: Message }) {
+  const timeStr = msg.timestamp ? formatTimestamp(msg.timestamp) : "";
+  const { displayed, done } = useTypewriter(msg.text, msg.streaming === true);
+
+  if (msg.sender === "user") {
     return (
-      <div className="flex w-full justify-end">
-        <div className="max-w-[min(100%,28rem)] rounded-2xl px-2.5 py-1.5 text-[12px] leading-relaxed text-gray-100 bg-zinc-800/90 border border-zinc-700/60">
-          {text}
+      <div className="flex flex-col items-end gap-0.5 group">
+        <div className="flex items-end gap-1.5 max-w-[min(88%,28rem)]">
+          <div className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+            <CopyBtn text={msg.text} />
+          </div>
+          <div className="rounded-2xl rounded-br-sm px-3 py-2 text-[12px] leading-relaxed text-gray-100 bg-zinc-700/70 border border-zinc-600/30 break-words">
+            {msg.text}
+          </div>
         </div>
+        {timeStr && (
+          <span className="text-[10px] text-zinc-600 pr-1">{timeStr}</span>
+        )}
       </div>
     );
   }
+
   return (
-    <div className="w-full text-[12px] leading-[1.6] text-gray-200 [&:empty]:hidden">
-      <ReactMarkdown components={chatMdComponents as any}>{text}</ReactMarkdown>
+    <div className="group flex flex-col gap-1 w-full">
+      <div className="relative pr-7">
+        <div className="text-[12px] leading-[1.75] text-gray-200 break-words [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+          <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMdComponents as any}>
+            {displayed}
+          </ReactMarkdown>
+          {/* 타이핑 커서 */}
+          {!done && (
+            <span className="inline-block w-0.5 h-3.5 ml-0.5 bg-zinc-400 align-middle animate-[blink_0.8s_step-end_infinite]" />
+          )}
+        </div>
+        {done && (
+          <div className="absolute top-0 right-0 opacity-0 group-hover:opacity-100 transition-opacity">
+            <CopyBtn text={msg.text} />
+          </div>
+        )}
+      </div>
+      {/* 출처: RAG 응답에만 표시 (sources 배열이 있을 때) */}
+      {done && msg.sources && msg.sources.length > 0 && (
+        <div className="mt-1 pt-1.5 border-t border-zinc-800/80">
+          <p className="text-[10px] font-medium text-zinc-600 mb-1">출처</p>
+          <div className="flex flex-col gap-0.5">
+            {msg.sources.map((s, i) => (
+              <span key={i} className="flex items-center gap-1 text-[11px] text-zinc-500">
+                <span className="text-zinc-700 shrink-0">›</span>
+                {s.url ? (
+                  <a href={s.url} target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-zinc-300 transition-colors truncate">
+                    {s.title}
+                  </a>
+                ) : (
+                  <span className="truncate">{s.title}</span>
+                )}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+      {done && timeStr && (
+        <span className="text-[10px] text-zinc-600">{timeStr}</span>
+      )}
     </div>
   );
 }

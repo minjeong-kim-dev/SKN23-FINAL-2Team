@@ -9,10 +9,19 @@ Description : Zustand를 사용해 에이전트 대화 내역, AI 검토 결과 
 
 import { create } from "zustand";
 
+export interface MessageSource {
+  title: string;
+  url?: string;
+}
+
 export interface Message {
   id: string;
   sender: "user" | "agent" | "system";
   text: string;
+  workedTime?: string;
+  timestamp?: string;                  // ISO 8601 — 표시용 시간
+  sources?: MessageSource[];           // RAG 출처 (있을 때만 표시)
+  streaming?: boolean;                 // true이면 ChatBubble이 타이핑 효과 적용
 }
 
 export interface Violation {
@@ -46,7 +55,7 @@ interface AgentState {
   activeObjectIds: string[];
   selectedSpecIds: string[];
   selectedTempSpecIds: string[];
-  cadEvent: { sessionId: string; ts: number } | null;
+  cadEvent: { sessionId: string; ts: number; activeObjectIds: string[] } | null; // 도면 추출 완료 이벤트
   domainMismatch: DomainMismatchInfo | null;
 
   addMessage: (msg: Message) => void;
@@ -56,7 +65,7 @@ interface AgentState {
   setActiveObjectIds: (ids: string[]) => void;
   setSelectedSpecIds: (ids: string[]) => void;
   setSelectedTempSpecIds: (ids: string[]) => void;
-  setCadSessionId: (id: string) => void;
+  setCadSessionId: (sessionId: string, activeObjectIds?: string[]) => void;
   setDomainMismatch: (info: DomainMismatchInfo) => void;
   clearDomainMismatch: () => void;
   clearResults: () => void;
@@ -86,7 +95,10 @@ export const useAgentStore = create<AgentState>((set) => ({
   setActiveObjectIds: (ids) => set({ activeObjectIds: ids }),
   setSelectedSpecIds: (ids) => set({ selectedSpecIds: ids }),
   setSelectedTempSpecIds: (ids) => set({ selectedTempSpecIds: ids }),
-  setCadSessionId: (id) => set({ cadEvent: { sessionId: id, ts: Date.now() } }),
+  setCadSessionId: (sessionId, activeObjectIds = []) => set((state) => ({
+    cadEvent: { sessionId, ts: Date.now(), activeObjectIds },
+    activeObjectIds: activeObjectIds.length > 0 ? activeObjectIds : state.activeObjectIds,
+  })),
   setDomainMismatch: (info) => set({ domainMismatch: info, isAnalyzing: false }),
   clearDomainMismatch: () => set({ domainMismatch: null }),
   clearResults: () =>

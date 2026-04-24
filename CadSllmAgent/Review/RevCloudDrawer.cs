@@ -18,14 +18,14 @@ namespace CadSllmAgent.Review
     public static class RevCloudDrawer
     {
         public const string ReviewLayer = "AI_REVIEW";
-        private const string XDataApp   = "CADSLLM";
+        private const string XDataApp = "CADSLLM";
 
         // RES-03: 심각도별 ACI 색상
         private static readonly Dictionary<string, short> SeverityColor = new()
         {
             ["Critical"] = 1,   // 빨강
-            ["Major"]    = 30,  // 주황
-            ["Minor"]    = 50,  // 노랑
+            ["Major"] = 30,  // 주황
+            ["Minor"] = 50,  // 노랑
         };
 
         /// <summary>위반이 있는 entity 목록 전체에 RevCloud를 그린다.</summary>
@@ -77,7 +77,7 @@ namespace CadSllmAgent.Review
             using var lockDoc = doc.LockDocument();
             using var tr = doc.Database.TransactionManager.StartTransaction();
 
-            var bt  = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
             var toErase = new List<ObjectId>();
@@ -122,7 +122,7 @@ namespace CadSllmAgent.Review
             double x1 = bbox.X1 - margin, y1 = bbox.Y1 - margin;
             double x2 = bbox.X2 + margin, y2 = bbox.Y2 + margin;
 
-            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
             // RevCloud 폴리라인 — XData는 반드시 DB 등록 후에 설정
@@ -131,17 +131,20 @@ namespace CadSllmAgent.Review
             cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx);
             btr.AppendEntity(cloud);
             tr.AddNewlyCreatedDBObject(cloud, true);
-            cloud.XData = MakeXData(viol.Id);   // ← DB 등록 후
+            cloud.XData = MakeXData(viol.Id);
 
-            // RES-04: MText 주석 — DB 등록 후 Width를 명시적으로 재설정
-            // (일부 AutoCAD 버전에서 초기화자의 Width가 등록 전에 무시되는 경우 방어)
+            // 너비와 높이를 각각 계산
             double cloudWidth = x2 - x1;
-            double textWidth  = Math.Max(cloudWidth, 500.0);
-            var mtext = BuildAnnotation(db, x1, y2 + margin, viol, colorIdx, cloudWidth);
+            double cloudHeight = y2 - y1;
+
+            // y1을 넘겨서 텍스트가 구름마크 하단에 생성되도록 함
+            var mtext = BuildAnnotation(db, x1, y1, viol, colorIdx, cloudWidth, cloudHeight);
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
-            mtext.Width = textWidth;            // ← DB 등록 후 Width 재설정
-            mtext.XData = MakeXData(viol.Id);  // ← DB 등록 후
+
+            // 동적 계산된 Width 적용
+            mtext.Width = cloudWidth * 1.5;
+            mtext.XData = MakeXData(viol.Id);
         }
 
         /// <summary>
@@ -165,42 +168,52 @@ namespace CadSllmAgent.Review
                     pts.Add(new Point2d(ax + dx * i / n, ay + dy * i / n));
             }
 
-            AddSegment(x1, y1, x2, y1); // bottom
-            AddSegment(x2, y1, x2, y2); // right
-            AddSegment(x2, y2, x1, y2); // top
-            AddSegment(x1, y2, x1, y1); // left
+            AddSegment(x1, y1, x2, y1);
+            AddSegment(x2, y1, x2, y2);
+            AddSegment(x2, y2, x1, y2);
+            AddSegment(x1, y2, x1, y1);
 
             var pline = new Polyline();
             for (int i = 0; i < pts.Count; i++)
                 pline.AddVertexAt(i, pts[i], bulge, 0, 0);
+
             pline.Closed = true;
+
+            // 선 굵기 설정 유지
+            pline.ConstantWidth = Math.Clamp(Math.Min(w, h) * 0.005, 2.0, 15.0);
+
             return pline;
         }
 
         private static MText BuildAnnotation(Database db, double x, double y,
-            ViolationInfo viol, short colorIdx, double cloudWidth)
+            ViolationInfo viol, short colorIdx, double cloudWidth, double cloudHeight)
         {
-            // 텍스트 높이: bbox 너비의 6% (최소 50, 최대 300)
-            double textHeight = Math.Clamp(cloudWidth * 0.06, 50.0, 300.0);
-            // 텍스트 박스 너비: 구름 너비에 맞춤 (최소 500)
-            double textWidth  = Math.Max(cloudWidth, 500.0);
-            string contents   = $"[{viol.Rule}]\\P{viol.Description}\\P→ {viol.Suggestion}";
+            // 구름마크 너비와 높이 중 작은 쪽의 10%로 텍스트 높이 계산
+            double textHeight = Math.Min(cloudWidth, cloudHeight) * 0.1;
+
+            // 객체 밑으로 텍스트를 배치하기 위한 Y축 오프셋
+            double offsetY = textHeight * 1.5;
+
+            // 텍스트 너비를 객체 너비의 1.5배로 설정
+            double textWidth = cloudWidth * 1.5;
+
+            string contents = $"[{viol.Rule}]\\P{viol.Description}\\P→ {viol.Suggestion}";
 
             return new MText
             {
-                Location   = new Point3d(x, y, 0),
+                Location = new Point3d(x, y - offsetY, 0),
                 TextHeight = textHeight,
-                Width      = textWidth,   // 이 너비 안에서 자동 줄바꿈
-                Contents   = contents,
-                Layer      = ReviewLayer,
-                Color      = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx),
+                Width = textWidth,
+                Contents = contents,
+                Layer = ReviewLayer,
+                Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx),
             };
         }
 
         private static ResultBuffer MakeXData(string violationId) =>
             new(
-                new TypedValue((int)DxfCode.ExtendedDataRegAppName,   XDataApp),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString,  violationId)
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, XDataApp),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, violationId)
             );
 
         private static void EnsureLayer(Database db, Transaction tr)
