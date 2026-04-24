@@ -29,7 +29,7 @@ from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
 from backend.services.graph.review_graph import (
     review_graph,
     piping_review_graph,
-    get_electric_graph,
+    electric_review_graph,
     arch_review_graph,
     fire_review_graph,
 )
@@ -496,7 +496,7 @@ class AgentService:
 
     def _get_domain_graph(self, domain):
         if domain == "pipe": return piping_review_graph
-        if domain == "elec": return get_electric_graph()
+        if domain == "elec": return electric_review_graph
         if domain == "arch": return arch_review_graph
         if domain == "fire": return fire_review_graph
         return review_graph

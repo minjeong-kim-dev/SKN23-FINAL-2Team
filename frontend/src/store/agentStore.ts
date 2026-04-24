@@ -9,12 +9,21 @@ Description : Zustand를 사용해 에이전트 대화 내역, AI 검토 결과 
 
 import { create } from "zustand";
 
+export interface MessageSource {
+  title: string;
+  url?: string;
+}
+
 export interface Message {
   id: string;
   sender: "user" | "agent" | "system";
   text: string;
   /** 말풍선 시각(ms) — id가 DB UUID일 때 */
   ts?: number;
+  workedTime?: string;
+  timestamp?: string;                  // ISO 8601 — 표시용 시간
+  sources?: MessageSource[];           // RAG 출처 (있을 때만 표시)
+  streaming?: boolean;                 // true이면 ChatBubble이 타이핑 효과 적용
 }
 
 export interface Violation {
@@ -72,6 +81,7 @@ interface AgentState {
   extractionMode: ExtractionMode;
   /** CAD_DATA_READY / CAD_ANALYZE_COMPLETE — unmappedLayers는 배관 매핑 미해결 레이어 목록 */
   cadEvent: { sessionId: string; ts: number; unmappedLayers?: string[] } | null;
+  cadEvent: { sessionId: string; ts: number; activeObjectIds: string[] } | null; // 도면 추출 완료 이벤트
   domainMismatch: DomainMismatchInfo | null;
 
   addMessage: (msg: Message) => void;
@@ -90,6 +100,7 @@ interface AgentState {
   setSelectedSpecIds: (ids: string[]) => void;
   setSelectedTempSpecIds: (ids: string[]) => void;
   setCadSessionId: (id: string, unmappedLayers?: string[]) => void;
+  setCadSessionId: (sessionId: string, activeObjectIds?: string[]) => void;
   setDomainMismatch: (info: DomainMismatchInfo) => void;
   clearDomainMismatch: () => void;
   clearCadUnmapped: () => void;
@@ -123,10 +134,10 @@ export const useAgentStore = create<AgentState>((set) => ({
       isAnalyzing: status,
       ...(status === false
         ? {
-            progressMessage: null,
-            progressClockAnchor: null,
-            progressLine: null,
-          }
+          progressMessage: null,
+          progressClockAnchor: null,
+          progressLine: null,
+        }
         : {}),
     }),
   setProgressMessage: (msg) => set({ progressMessage: msg }),
@@ -180,6 +191,10 @@ export const useAgentStore = create<AgentState>((set) => ({
           : {}),
       },
     }),
+  setCadSessionId: (sessionId, activeObjectIds = []) => set((state) => ({
+    cadEvent: { sessionId, ts: Date.now(), activeObjectIds },
+    activeObjectIds: activeObjectIds.length > 0 ? activeObjectIds : state.activeObjectIds,
+  })),
   setDomainMismatch: (info) => set({ domainMismatch: info, isAnalyzing: false }),
   clearDomainMismatch: () => set({ domainMismatch: null }),
   clearCadUnmapped: () =>

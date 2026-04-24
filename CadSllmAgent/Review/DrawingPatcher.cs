@@ -221,7 +221,11 @@ namespace CadSllmAgent.Review
 
                 case "LAYER":
                     if (dbObj is Entity le && fix.NewLayer != null)
-                    { le.Layer = fix.NewLayer; return true; }
+                    {
+                        EnsureLayerExists(doc.Database, tr, fix.NewLayer);
+                        le.Layer = fix.NewLayer;
+                        return true;
+                    }
                     return false;
 
                 case "TEXT_CONTENT":
@@ -725,6 +729,18 @@ namespace CadSllmAgent.Review
             }
             catch { /* ignore */ }
             return false;
+        }
+
+        /// <summary>도면에 레이어가 없으면 자동 생성. LAYER fix 적용 전 반드시 호출.</summary>
+        private static void EnsureLayerExists(Database db, Transaction tr, string layerName)
+        {
+            if (string.IsNullOrWhiteSpace(layerName)) return;
+            var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
+            if (lt.Has(layerName)) return;
+            lt.UpgradeOpen();
+            var layer = new LayerTableRecord { Name = layerName };
+            lt.Add(layer);
+            tr.AddNewlyCreatedDBObject(layer, true);
         }
     }
 }
