@@ -314,3 +314,63 @@ class ReviewResult(Base):
     status = Column(Enum(FixStatus), default=FixStatus.PENDING, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+class SupportInquiry(Base):
+    """
+    고객 지원 문의 및 관리자 답변 관리 테이블
+    """
+    __tablename__ = "support_inquiries"
+
+    id = Column(Integer, Identity(always=True), primary_key=True)
+    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
+    inquiry_type = Column(String(50), nullable=False)
+    title = Column(String(200), nullable=False)
+    content = Column(Text, nullable=False)
+    file_path = Column(String(500), nullable=True)
+    status = Column(String(20), nullable=False, default="pending", index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    assigned_admin_id = Column(String, ForeignKey("system_admins.id", ondelete="SET NULL"), nullable=True)
+    answer_content = Column(Text, nullable=True)
+    answered_at = Column(DateTime(timezone=True), nullable=True)
+    updated_at = Column(
+        DateTime(timezone=True), 
+        server_default=func.now(), 
+        onupdate=func.now(), 
+        nullable=True
+    )
+
+class MappingRule(Base):
+    """
+    기업 맞춤 사용자 매핑 규칙 테이블.
+    현장 은어를 표준 용어로 연결하며, 레이어의 역할을 명시적으로 오버라이드할 수 있습니다.
+    """
+    __tablename__ = "mapping_rules"
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    org_id = Column(String, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False)
+    domain = Column(String(20), nullable=False) # arch, elec, fire, pipe 등
+    rule_type = Column(String(30), nullable=True)
+    source_key = Column(String(200), nullable=False) # 현장 레이어명 또는 키워드
+    
+    # 신규 추가: 레이어 역할 오버라이드 컬럼
+    layer_role = Column(
+        String(20), 
+        nullable=True, 
+        comment="Layer role override: arch | mep | aux | NULL(미지정 시 휴리스틱 분류 사용)"
+    )
+    
+    style_config = Column(JSONB, nullable=True)
+    is_active = Column(Boolean, default=True)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    standard_term_id = Column(String, ForeignKey("standard_terms.id", ondelete="RESTRICT"), nullable=True)
+
+    # 인덱스 설정
+    __table_args__ = (
+        # org_id + layer_role 조합의 부분 인덱스 (SQL의 WHERE 조건 반영)
+        Index(
+            "idx_mapping_rules_org_layer_role",
+            "org_id",
+            "layer_role",
+            postgresql_where=text("layer_role IS NOT NULL")
+        ),
+    )
