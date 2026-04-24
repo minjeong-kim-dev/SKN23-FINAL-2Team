@@ -18,13 +18,15 @@ Modification History :
 
 import json
 import logging
+import time
+import uuid
 from copy import deepcopy
 from typing import Any
 
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import text as sa_text
+from sqlalchemy import text as sa_text, select
 
 from backend.core.database import get_db
 from backend.core.socket_manager import manager
@@ -35,6 +37,12 @@ from backend.services.payload_service import (
     recompute_layer_entity_counts,
 )
 from backend.services.cad_service import cad_service
+from backend.services.cad_progress import emit_pipeline_step
+from backend.services.agents.pipe.sub.mapping import (
+    compute_unmapped_layer_names,
+    invalidate_mapping_cache,
+)
+from backend.models.schema import MappingRule, Organization, StandardTerm
 
 router = APIRouter()
 
@@ -56,6 +64,88 @@ async def broadcast_cad_selection(body: SelectionBroadcastIn):
         "ui",
     )
     return {"status": "success", "count": len(body.active_object_ids)}
+
+
+class LayerMapItemIn(BaseModel):
+    source_key: str = Field(..., min_length=1, max_length=200, description="레이어(또는 매핑할) 이름")
+    standard_term_id: str = Field(..., min_length=1)
+    layer_role: str | None = Field(
+        default=None,
+        description="arch | mep | aux (선택) — 휴리스틱 대신 DB 오버라이드",
+    )
+
+
+class LayerMapBatchIn(BaseModel):
+    org_id: str
+    domain: str = "pipe"
+    mappings: list[LayerMapItemIn] = Field(..., min_length=1, max_length=200)
+
+
+@router.post("/mapping-rules/layer-batch")
+async def save_layer_mapping_batch(
+    body: LayerMapBatchIn,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    미매핑 레이어에 대해 org별 LAYER 규칙을 `mapping_rules`에 등록(동일 키면 갱신)합니다.
+    `standard_terms`에 존재하는 용어 id만 허용합니다.
+    """
+    org_row = await db.execute(select(Organization).where(Organization.id == body.org_id))
+    if org_row.scalars().first() is None:
+        raise HTTPException(status_code=404, detail="organization not found")
+    d = (body.domain or "pipe").strip()
+    saved = 0
+    for it in body.mappings:
+        sk = (it.source_key or "").strip()
+        if not sk:
+            continue
+        t_row = await db.execute(
+            select(StandardTerm).where(
+                StandardTerm.id == it.standard_term_id.strip(),
+                StandardTerm.domain == d,
+                StandardTerm.is_active == True,  # noqa: E712
+            )
+        )
+        st = t_row.scalars().first()
+        if st is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"standard_term not found or domain mismatch: {it.standard_term_id!r} (domain={d})",
+            )
+        r_row = await db.execute(
+            select(MappingRule).where(
+                MappingRule.org_id == body.org_id,
+                MappingRule.domain == d,
+                MappingRule.rule_type == "LAYER",
+                MappingRule.source_key == sk,
+            )
+        )
+        ex = r_row.scalars().first()
+        lr = (it.layer_role or "").strip().lower() if getattr(it, "layer_role", None) else None
+        if lr and lr not in ("arch", "mep", "aux"):
+            lr = None
+        if ex:
+            ex.standard_term_id = st.id
+            ex.is_active = True
+            if lr is not None:
+                ex.layer_role = lr
+        else:
+            db.add(
+                MappingRule(
+                    id=str(uuid.uuid4()),
+                    org_id=body.org_id,
+                    domain=d,
+                    rule_type="LAYER",
+                    source_key=sk,
+                    standard_term_id=st.id,
+                    is_active=True,
+                    layer_role=lr,
+                )
+            )
+        saved += 1
+    await db.commit()
+    invalidate_mapping_cache(str(body.org_id))
+    return {"status": "success", "saved": saved, "org_id": body.org_id, "domain": d}
 
 
 async def _resolve_org_device(
@@ -113,6 +203,18 @@ async def analyze_cad(
         raise HTTPException(status_code=400, detail="Invalid CAD payload.")
 
     try:
+        t0m = time.monotonic()
+        w0 = time.time()
+        lt = t0m
+        sid = str(session_id) if session_id else ""
+        lt = await emit_pipeline_step(
+            session_id=sid or None,
+            stage="cad_validated",
+            message="도면 JSON 수신·검증 완료",
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=lt,
+        )
         # 1b) C# 분할 전송(entities 청크) — Redis에 누적, 마지막 청크에서 S3+WS
         extraction_chunk = raw_payload.get("extraction_chunk")
         if isinstance(extraction_chunk, dict) and extraction_chunk.get("count") is not None:
@@ -156,6 +258,14 @@ async def analyze_cad(
                     c_t,
                     session_id,
                 )
+                lt = await emit_pipeline_step(
+                    session_id=sid or None,
+                    stage="cad_chunk_staged",
+                    message=f"엔티티 청크 {i_x + 1}/{c_t} 수신(스테이징)",
+                    t0_monotonic=t0m,
+                    wall_start_ts=w0,
+                    last_t=lt,
+                )
                 return {
                     "status": "chunk_staged",
                     "session_id": session_id,
@@ -179,10 +289,26 @@ async def analyze_cad(
                 len(cad_data.get("entities") or []),
                 session_id,
             )
+            lt = await emit_pipeline_step(
+                session_id=sid or None,
+                stage="cad_extraction_merged",
+                message=f"청크 병합 완료 (엔티티 {len(cad_data.get('entities') or [])}개)",
+                t0_monotonic=t0m,
+                wall_start_ts=w0,
+                last_t=lt,
+            )
 
         # 2. DWG JSON: 전체 정규화 → (선택 시) 부분 정규화 후 병합 — 에이전트는 S3 본문에서 둘 다 사용
         drawing_data = normalize_drawing_data({"cad_data": cad_data})
         entity_count = drawing_data.get("entity_count", 0)
+        lt = await emit_pipeline_step(
+            session_id=sid or None,
+            stage="cad_normalize",
+            message=f"도면 JSON 정규화 완료 (엔티티 {entity_count}개)",
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=lt,
+        )
         logging.info(
             "[CAD Interop][DWG] step1_full_normalized entities=%s session=%s",
             entity_count,
@@ -235,12 +361,36 @@ async def analyze_cad(
                 detail="S3에 도면을 저장하지 못했습니다. 자격 증명·버킷·네트워크를 확인하세요.",
             )
         await cad_service.cache_drawing_path(str(session_id), s3_uri)
+        lt = await emit_pipeline_step(
+            session_id=sid or None,
+            stage="cad_s3_upload",
+            message="S3 저장·Redis 캐시 경로 반영",
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=lt,
+        )
+
+        _dt_l = (str(_dt or "pipe")).lower()
+        if _dt_l in ("pipe", "pipe", ""):
+            unmapped_layers = compute_unmapped_layer_names(
+                drawing_data, o if o != "unknown" else ""
+            )
+        else:
+            unmapped_layers = []
+        if unmapped_layers:
+            logging.info(
+                "[CAD Interop] unmapped_layers count=%s sample=%s",
+                len(unmapped_layers),
+                unmapped_layers[:5],
+            )
 
         # 4. React UI에 도면 수신 완료 알림 전송 (WebSocket)
         # UI는 이 신호를 받고 '분석 시작' 버튼을 활성화하거나 사용자에게 알립니다.
         ws_payload: dict = {
             "active_object_ids": active_object_ids,
             "context_mode": drawing_data.get("context_mode", CONTEXT_MODE_FULL),
+            "unmapped_layers": unmapped_layers,
+            "org_id": o,
         }
         fe = drawing_data.get("focus_extraction")
         if isinstance(fe, dict):
@@ -254,6 +404,14 @@ async def analyze_cad(
                 "payload": ws_payload,
             },
             "ui",
+        )
+        lt = await emit_pipeline_step(
+            session_id=sid or None,
+            stage="cad_data_ready",
+            message="UI에 CAD_DATA_READY 전송(도면 사용 가능)",
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=lt,
         )
 
         logging.info(f"[CAD Interop] 데이터 처리 성공: session_id={session_id}, entities={entity_count}")
@@ -279,7 +437,7 @@ from fastapi import Depends, Query
 
 @router.get("/debug/standard-terms")
 async def debug_standard_terms(
-    domain: str = Query(default="piping", description="도메인 (piping/elec/arch/fire)"),
+    domain: str = Query(default="pipe", description="도메인 (pipe/elec/arch/fire)"),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -316,7 +474,7 @@ async def debug_standard_terms(
 
 @router.get("/debug/mapping-rules")
 async def debug_mapping_rules(
-    domain: str = Query(default="piping"),
+    domain: str = Query(default="pipe"),
     org_id: str = Query(default="", description="조직 ID (비어있으면 전체 조회)"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -328,7 +486,7 @@ async def debug_mapping_rules(
         result = await db.execute(
             sa_text("""
                 SELECT mr.id, mr.org_id, mr.domain, mr.rule_type,
-                       mr.source_key, mr.style_config, mr.is_active,
+                       mr.source_key, mr.style_config, mr.is_active, mr.layer_role,
                        st.standard_name, st.category, st.aliases
                 FROM mapping_rules mr
                 JOIN standard_terms st ON mr.standard_term_id = st.id
@@ -341,7 +499,7 @@ async def debug_mapping_rules(
         result = await db.execute(
             sa_text("""
                 SELECT mr.id, mr.org_id, mr.domain, mr.rule_type,
-                       mr.source_key, mr.style_config, mr.is_active,
+                       mr.source_key, mr.style_config, mr.is_active, mr.layer_role,
                        st.standard_name, st.category, st.aliases
                 FROM mapping_rules mr
                 JOIN standard_terms st ON mr.standard_term_id = st.id
@@ -368,6 +526,7 @@ async def debug_mapping_rules(
                 "org_id": str(r["org_id"]),
                 "rule_type": r["rule_type"],
                 "source_key": r["source_key"],
+                "layer_role": r["layer_role"],
                 "standard_name": r["standard_name"],
                 "category": r["category"],
                 "style_config": r["style_config"],
@@ -386,7 +545,7 @@ async def debug_mapping_test(
     현재 org_id의 매핑 룰을 로드하여 MappingAgent 내부 상태를 확인합니다.
     실제 에이전트가 사용하는 것과 동일한 경로로 룰을 로드합니다.
     """
-    from backend.services.agents.piping.sub.mapping import MappingAgent
+    from backend.services.agents.pipe.sub.mapping import MappingAgent
 
     mapper = MappingAgent(org_id=org_id or None, db=db)
 
@@ -396,6 +555,7 @@ async def debug_mapping_test(
             "standard_name": r.standard_name,
             "rule_type": r.rule_type,
             "style_config": r.style_config,
+            "layer_role": r.layer_role,
         }
         for r in mapper._db_rules
     ]

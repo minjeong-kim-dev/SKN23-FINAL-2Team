@@ -32,20 +32,25 @@ async def generate_answer(
     
     url = f"{settings.LLM_ENDPOINT_URL}/v1/chat/completions" if use_sllm else "https://api.openai.com/v1/chat/completions"
     api_key = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
-    model_name = settings.LLM_MODEL_NAME if use_sllm else "gpt-4o-mini"
+    model_name = settings.LLM_MODEL_NAME if use_sllm else settings.OPENAI_MODEL_NAME
 
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
 
+    # OpenAI 공식 API 최신 모델(gpt-5.x 등)은 max_tokens 대신 max_completion_tokens만 허용.
+    # vLLM/sLLM 호환 서버는 기존 max_tokens를 유지.
     payload: dict = {
         "model": model_name,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": 2048,
         "top_p": 0.9,
     }
+    if use_sllm:
+        payload["max_tokens"] = 2048
+    else:
+        payload["max_completion_tokens"] = 2048
 
     if tools:
         payload["tools"] = tools

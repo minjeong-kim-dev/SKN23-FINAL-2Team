@@ -125,7 +125,7 @@ def build_user_prompt(cad_json: dict, law_text: str) -> str:
 위 도면을 법규 기준으로 검토하고 지정된 JSON 형식으로 결과를 반환하세요."""
 
 
-def call_gpt(client: OpenAI, system: str, user: str, model: str = "gpt-4o") -> dict | None:
+def call_gpt(client: OpenAI, system: str, user: str, model: str = "gpt-5.2") -> dict | None:
     try:
         resp = client.chat.completions.create(
             model=model,
@@ -147,7 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description="FT-01 GPT 라벨 생성")
     parser.add_argument("--domain",   required=True, choices=["arch", "elec", "pipe", "fire"])
     parser.add_argument("--law_file", required=True, help="법규 텍스트 파일 경로")
-    parser.add_argument("--model",    default="gpt-4o", help="GPT 모델 (기본: gpt-4o)")
+    parser.add_argument("--model",    default="gpt-5.2", help="GPT 모델 (기본: gpt-5.2)")
     parser.add_argument("--delay",    default=1.0, type=float, help="API 호출 간격(초)")
     args = parser.parse_args()
 

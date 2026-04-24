@@ -80,7 +80,7 @@ def normalize_arch_violations(
 ) -> list[dict]:
     """건축 LawAgent 출력 → REVIEW_SPEC.md 포맷
 
-    건축 에이전트는 이미 architecture_agent.py에서 _build_annotated_entities()로
+    건축 에이전트는 이미 arch_agent.py에서 _build_annotated_entities()로
     변환하므로 이 함수는 이미 변환된 annotated_entities를 검증/재정규화할 때 사용.
     raw_violations가 직접 들어올 경우를 위해 handle 매핑 로직 포함.
     """

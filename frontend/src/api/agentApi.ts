@@ -48,7 +48,11 @@ export interface FixConfirmRequest {
 // 2. API Functions
 // ----------------------------------------------------------------------
 
-const BASE_URL = "http://localhost:8000/api/v1/agent";
+const BASE_URL =
+  ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(
+    /\/$/,
+    "",
+  ) || "http://localhost:8000") + "/api/v1/agent";
 
 export const agentApi = {
   /** AI 에이전트에게 도면 검토 작업을 요청 */

@@ -12,6 +12,7 @@ Modification History :
     - 2026-04-23 : review_results.reference_chunk_id + 부분인덱스 (backend/sql/add_review_results_reference_chunk_id.sql 와 정합)
     - 2026-04-23 : ReviewResult.id — DB가 GENERATED ALWAYS AS IDENTITY (sync_pending_fixes 는 id 열 생략)
     - 2026-04-23 : DBeaver 기준 — organizations/licenses/devices/chat_sessions PK·FK 를 PostgreSQL UUID 와 정합 (as_uuid=False, 앱은 str)
+    - 2026-04-23 : mapping_rules.layer_role + idx_mapping_rules_org_layer_role (backend/sql/add_mapping_rules_layer_role.sql 정합)
 """
 
 import enum
@@ -269,6 +270,14 @@ class StandardTerm(Base):
 
 class MappingRule(Base):
     __tablename__ = "mapping_rules"
+    __table_args__ = (
+        Index(
+            "idx_mapping_rules_org_layer_role",
+            "org_id",
+            "layer_role",
+            postgresql_where=text("layer_role IS NOT NULL"),
+        ),
+    )
     id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
     org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"))
     domain = Column(String(20))                      # ERD 기준: domain_type -> domain 변경
@@ -278,6 +287,9 @@ class MappingRule(Base):
     is_active = Column(Boolean, default=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     standard_term_id = Column(String, ForeignKey("standard_terms.id", ondelete="RESTRICT"), nullable=True)
+    # 레이어 역할 명시적 지정 — 휴리스틱 분류를 DB 룰로 오버라이드
+    # 값: "arch" | "mep" | "aux" | NULL(미지정 → 휴리스틱 사용) — add_mapping_rules_layer_role.sql
+    layer_role = Column(String(20), nullable=True, comment="Layer role: arch|mep|aux|NULL(휴리스틱)")
 
 
 class FixStatus(str, enum.Enum):

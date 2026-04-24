@@ -49,7 +49,7 @@ async def search_law_tool(
 
     Args:
         query     : 검색 키워드 (예: "배관 경사 기준", "방화구획 면적")
-        domain    : 도메인 힌트 (예: "piping", "arch", "elec", "fire").
+        domain    : 도메인 힌트 (예: "pipe", "arch", "elec", "fire").
                     지정하면 해당 도메인 관련 법규를 우선 검색합니다.
         spec_guid : 프로젝트 전용 임시 시방서 GUID (있으면 추가 검색)
         org_id    : 조직 ID (spec_guid 와 함께 사용)

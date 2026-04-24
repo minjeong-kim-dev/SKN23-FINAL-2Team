@@ -59,7 +59,7 @@ async def _invoke_agent(domain: str, user_request: str, payload_json: str) -> st
 # 1. 건축 도메인 에이전트
 # =========================================================
 @tool
-async def call_architecture_agent(user_request: str, payload_json: str = "{}") -> str:
+async def call_arch_agent(user_request: str, payload_json: str = "{}") -> str:
     """
     건축 도메인 에이전트를 호출합니다.
 
@@ -131,7 +131,7 @@ async def call_fire_agent(user_request: str, payload_json: str = "{}") -> str:
 # 4. 배관 도메인 에이전트
 # =========================================================
 @tool
-async def call_piping_agent(user_request: str, payload_json: str = "{}") -> str:
+async def call_pipe_agent(user_request: str, payload_json: str = "{}") -> str:
     """
     배관 도메인 에이전트를 호출합니다.
 
@@ -155,8 +155,8 @@ async def call_piping_agent(user_request: str, payload_json: str = "{}") -> str:
 # 편의 목록 — 슈퍼바이저에서 llm.bind_tools(AGENT_TOOLS) 로 사용
 # =========================================================
 AGENT_TOOLS = [
-    call_architecture_agent,
+    call_arch_agent,
     call_electric_agent,
     call_fire_agent,
-    call_piping_agent,
+    call_pipe_agent,
 ]

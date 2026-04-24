@@ -19,6 +19,7 @@ Modification History :
 
 from __future__ import annotations
 import logging
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -27,7 +28,7 @@ from sqlalchemy import text as _sa_text
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
 from backend.services.graph.review_graph import (
     review_graph,
-    piping_review_graph,
+    pipe_review_graph,
     electric_review_graph,
     arch_review_graph,
     fire_review_graph,
@@ -47,6 +48,7 @@ from backend.services.graph.nodes.memory_summary_node import (
 )
 from langchain_openai import ChatOpenAI
 from backend.core.config import settings
+from backend.services.cad_progress import emit_pipeline_step, label_for_stage
 
 class AgentService:
     async def run(
@@ -56,30 +58,62 @@ class AgentService:
         payload: dict[str, Any],
         db=None,
     ) -> dict[str, Any]:
-        import time as _time
-
         if domain not in AGENT_DOMAINS:
             raise ValueError("Invalid domain")
 
         graph_state: AgentState = self._build_initial_state(domain, state, payload)
         graph = self._get_domain_graph(domain)
 
-        t0 = _time.time()
-        last_t = t0
+        t0 = time.time()
+        t0m = time.monotonic()
+        w0 = time.time()
+        last_t_wall = t0
+        last_m = t0m
         final_state = dict(graph_state)
+        sid = str(
+            (graph_state.get("session_meta") or {}).get("session_id")
+            or graph_state.get("session_id")
+            or payload.get("session_id")
+            or ""
+        )
 
         print(f"[Agent TRACK] ▶ {domain} 그래프 실행 시작")
+        last_m = await emit_pipeline_step(
+            session_id=sid or None,
+            stage="__start__",
+            message=label_for_stage("__start__"),
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=last_m,
+        )
         async for event in graph.astream(graph_state):
             for node_name, state_values in event.items():
-                now = _time.time()
-                node_sec = now - last_t
+                now = time.time()
+                node_sec = now - last_t_wall
                 total_sec = now - t0
-                final_state.update(state_values)
-                step = state_values.get("current_step", "")
+                if isinstance(state_values, dict):
+                    final_state.update(state_values)
+                step = state_values.get("current_step", "") if isinstance(state_values, dict) else ""
                 print(f"[Agent TRACK]  {node_name:<25} {node_sec:5.1f}s  (누적 {total_sec:5.1f}s)  step={step}")
-                last_t = now
+                last_t_wall = now
+                last_m = await emit_pipeline_step(
+                    session_id=sid or None,
+                    stage=str(node_name),
+                    message=label_for_stage(str(node_name)),
+                    t0_monotonic=t0m,
+                    wall_start_ts=w0,
+                    last_t=last_m,
+                )
 
-        print(f"[Agent TRACK] ■ 완료 — 총 {_time.time() - t0:.1f}s")
+        print(f"[Agent TRACK] ■ 완료 — 총 {time.time() - t0:.1f}s")
+        await emit_pipeline_step(
+            session_id=sid or None,
+            stage="__done__",
+            message="에이전트 파이프라인 완료",
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=last_m,
+        )
 
         return self._format_result(domain, final_state, payload)
 
@@ -100,14 +134,49 @@ class AgentService:
         # 이 턴 user 요청 직전의 선택 ID (DB user 행·assistant 행 fall-back)
         active_ids_at_send = list(graph_state.get("active_object_ids") or [])
 
+        t0m = time.monotonic()
+        w0 = time.time()
+        le = t0m
+        ssid = str(
+            (graph_state.get("session_meta") or {}).get("session_id")
+            or graph_state.get("session_id")
+            or payload.get("session_id")
+            or ""
+        )
+        le = await emit_pipeline_step(
+            session_id=ssid or None,
+            stage="__start__",
+            message=label_for_stage("__start__"),
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=le,
+        )
         async for event in graph.astream(graph_state):
             for node_name, state_values in event.items():
-                final_state.update(state_values)
+                if isinstance(state_values, dict):
+                    final_state.update(state_values)
+                le = await emit_pipeline_step(
+                    session_id=ssid or None,
+                    stage=str(node_name),
+                    message=label_for_stage(str(node_name)),
+                    t0_monotonic=t0m,
+                    wall_start_ts=w0,
+                    last_t=le,
+                )
+                st = state_values.get("current_step", "") if isinstance(state_values, dict) else ""
                 yield {
                     "status": "progress",
                     "node": node_name,
-                    "step": state_values.get("current_step", "")
+                    "step": st,
                 }
+        le = await emit_pipeline_step(
+            session_id=ssid or None,
+            stage="__done__",
+            message=label_for_stage("__done__"),
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=le,
+        )
 
         session_id = (state.get("session_meta") or {}).get("session_id") or payload.get("session_id")
         if session_id:
@@ -236,15 +305,44 @@ class AgentService:
                 "recent_chat": recent_chat,
             }
 
-            result = await graph.ainvoke(chat_state)
-            
-            result_dict = result.dict() if hasattr(result, "dict") else result
+            t0m = time.monotonic()
+            w0 = time.time()
+            le = t0m
+            le = await emit_pipeline_step(
+                session_id=str(session_id) if session_id else None,
+                stage="__start__",
+                message=label_for_stage("__start__"),
+                t0_monotonic=t0m,
+                wall_start_ts=w0,
+                last_t=le,
+            )
+            final_state: dict = dict(chat_state)
+            async for event in graph.astream(chat_state):
+                for node_name, state_values in event.items():
+                    if isinstance(state_values, dict):
+                        final_state.update(state_values)
+                    le = await emit_pipeline_step(
+                        session_id=str(session_id) if session_id else None,
+                        stage=str(node_name),
+                        message=label_for_stage(str(node_name)),
+                        t0_monotonic=t0m,
+                        wall_start_ts=w0,
+                        last_t=le,
+                    )
+            le = await emit_pipeline_step(
+                session_id=str(session_id) if session_id else None,
+                stage="__done__",
+                message=label_for_stage("__done__"),
+                t0_monotonic=t0m,
+                wall_start_ts=w0,
+                last_t=le,
+            )
+            result_dict: dict = final_state
             review_result = result_dict.get("review_result") or {}
             ai_response = (
                 review_result.get("final_message")
                 or result_dict.get("assistant_response")
                 or result_dict.get("ai_response")
-                or getattr(result, "ai_response", None)
                 or "죄송합니다. 답변을 생성하지 못했습니다."
             )
 
@@ -397,7 +495,7 @@ class AgentService:
         return new_state
 
     def _get_domain_graph(self, domain):
-        if domain == "pipe": return piping_review_graph
+        if domain == "pipe": return pipe_review_graph
         if domain == "elec": return electric_review_graph
         if domain == "arch": return arch_review_graph
         if domain == "fire": return fire_review_graph

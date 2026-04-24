@@ -7,8 +7,11 @@ Langfuse 인프라 모듈
 import os
 import time
 from functools import wraps
+from dotenv import load_dotenv
 from langfuse import Langfuse
 
+# .env 명시적 로드 (os.getenv가 pydantic-settings보다 먼저 실행될 수 있음)
+load_dotenv()
 
 # ── 싱글턴 클라이언트 ──
 langfuse_client = Langfuse(
@@ -24,7 +27,7 @@ def track_sub_agent(domain: str, sub_agent_type: str):
     도메인별 sub-agent 성능 비교용 데코레이터.
 
     사용법:
-        @track_sub_agent(domain="electric", sub_agent_type="legal_search")
+        @track_sub_agent(domain="elec", sub_agent_type="legal_search")
         async def search(self, request): ...
 
     Langfuse에 기록되는 항목:

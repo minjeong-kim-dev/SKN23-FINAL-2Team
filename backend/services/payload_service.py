@@ -51,6 +51,11 @@ def recompute_layer_entity_counts(cad_data: dict[str, Any]) -> None:
 
 
 def normalize_drawing_data(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    C# `cad_data` / `drawing_data` 정규화. 배관 검토는 별도로
+    `arch_pipe_layer_split.build_pipe_review_layout` → piping_split_v1( layer_roles, spatial_hints 등 )를
+    `raw_layout_data`에 실어 쓰며, 엔티티 단위 `layer_role`는 그 결과에 병합됨.
+    """
     drawing_data = payload.get("drawing_data")
     if isinstance(drawing_data, dict):
         return drawing_data

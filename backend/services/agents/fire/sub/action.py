@@ -11,7 +11,7 @@ Modification History:
 
 import json
 import logging
-from langchain.tools import tool
+from langchain_core.tools import tool
 
 @tool
 def call_action_agent(action_data: str) -> str:

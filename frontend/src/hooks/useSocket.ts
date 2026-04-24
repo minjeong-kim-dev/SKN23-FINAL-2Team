@@ -2,9 +2,13 @@
 import { useEffect, useRef, useCallback, useState } from "react";
 import useAgentStore from "../store/agentStore";
 
-const WS_URL = "ws://localhost:8000/ws/ui";
+const _http =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
+  "http://localhost:8000";
+const WS_URL = _http.replace(/^http/, "ws") + "/ws/ui";
 const PING_INTERVAL_MS = 25_000;
 const RECONNECT_DELAY_MS = 3_000;
+
 /** Redis `drawing:{id}` 키 — 팔레트 리마운트 후에도 USER_CHAT에서 복구 */
 export const LAST_CAD_SESSION_STORAGE_KEY = "skn23_last_cad_session_id";
 
@@ -12,14 +16,15 @@ export const useSocket = () => {
   const ws = useRef<WebSocket | null>(null);
   const pingTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // 연결 ID: reconnect 경합 방지
   const connId = useRef(0);
   const [isConnected, setIsConnected] = useState(false);
 
   const setAnalyzing = useAgentStore((state) => state.setAnalyzing);
+  const setProgressMessage = useAgentStore((state) => state.setProgressMessage);
+  const setPipelineProgress = useAgentStore((state) => state.setPipelineProgress);
   const setReviewResults = useAgentStore((state) => state.setReviewResults);
   const addMessage = useAgentStore((state) => state.addMessage);
-  const setActiveObjectIds = useAgentStore((state) => state.setActiveObjectIds);
+  const setActiveObjectIds = useAgentStore((s) => s.setActiveObjectIds);
   const setCadSessionId = useAgentStore((state) => state.setCadSessionId);
   const setDomainMismatch = useAgentStore((state) => state.setDomainMismatch);
 
@@ -35,14 +40,13 @@ export const useSocket = () => {
   };
 
   const connect = useCallback(() => {
-    // 이전 소켓이 살아있으면 닫기
     if (ws.current && ws.current.readyState < WebSocket.CLOSING) {
-      ws.current.onclose = null; // onclose 핸들러 해제 → 재연결 루프 방지
+      ws.current.onclose = null;
       ws.current.close();
     }
     clearTimers();
 
-    const myId = ++connId.current; // 이 연결의 고유 ID
+    const myId = ++connId.current;
     const socket = new WebSocket(WS_URL);
     ws.current = socket;
 
@@ -61,7 +65,7 @@ export const useSocket = () => {
     };
 
     socket.onmessage = (event) => {
-      if (connId.current !== myId) return; // 오래된 연결의 메시지 무시
+      if (connId.current !== myId) return;
       const data = JSON.parse(event.data);
 
       switch (data.action) {
@@ -71,19 +75,55 @@ export const useSocket = () => {
         case "CAD_DATA_READY": {
           console.log("Receive CAD_DATA_READY:", data);
           const extractedIds =
-            data.payload?.active_object_ids || data.payload?.activeObjectIds || [];
-          setCadSessionId(data.session_id, extractedIds);
-          try {
-            localStorage.setItem(
-              LAST_CAD_SESSION_STORAGE_KEY,
-              String(data.session_id),
-            );
-          } catch {
-            /* noop */
+            data.payload?.activeObjectIds || data.payload?.active_object_ids;
+          const rawType = data.payload?.extraction_type as string | undefined;
+          const mode =
+            data.action === "CAD_SELECTION_CHANGED"
+              ? "focus"
+              : rawType === "focus"
+                ? "focus"
+                : "full";
+          if (extractedIds && Array.isArray(extractedIds)) {
+            setActiveObjectIds(extractedIds, mode);
+          } else if (data.action === "CAD_DATA_READY") {
+            setActiveObjectIds([], "full");
+          } else if (data.action === "CAD_SELECTION_CHANGED") {
+            setActiveObjectIds([], "focus");
           }
-          break;
-        }
+          if (data.action === "CAD_DATA_READY" && data.session_id) {
+            setCadSessionId(
+              data.session_id,
+              Array.isArray(data.payload?.unmapped_layers)
+                ? data.payload.unmapped_layers
+                : undefined,
+            );
+            try {
+              localStorage.setItem(
+                LAST_CAD_SESSION_STORAGE_KEY,
+                String(data.session_id),
+              );
+            } catch {
+              /* noop */
+            }
+            data.payload?.active_object_ids || data.payload?.activeObjectIds || [];
+            setCadSessionId(data.session_id, extractedIds);
+            try {
+              localStorage.setItem(
+                LAST_CAD_SESSION_STORAGE_KEY,
+                String(data.session_id),
+              );
+            } catch {
+              /* noop */
+            }
+            break;
+          }
 
+        case "CHAT_RESPONSE": {
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          setProgressMessage(null);
+          const t = Date.now();
+          addMessage({ id: `c-${t}`, ts: t, sender: "agent", text: data.message });
         case "CAD_SELECTION_CHANGED":
         case "CAD_DATA_EXTRACTED": {
           const selIds =
@@ -106,120 +146,175 @@ export const useSocket = () => {
             streaming: true,
           });
           break;
+      }
 
         case "ANALYSIS_STARTED":
-          setAnalyzing(true);
-          break;
+setAnalyzing(true);
+setPipelineProgress({
+  message: data.message || "분석 시작 중...",
+  stepMs: 0,
+  totalMs: 0,
+  pipelineStartedAtIso: new Date().toISOString(),
+});
+break;
+
+        case "AGENT_PROGRESS":
+if (data.message) {
+  setPipelineProgress({
+    message: data.message,
+    stepMs: 0,
+    totalMs: 0,
+    pipelineStartedAtIso: new Date().toISOString(),
+  });
+} else {
+  setPipelineProgress(null);
+}
+break;
+
+        case "PIPELINE_PROGRESS": {
+  const p = data.payload as {
+    message?: string;
+    total_elapsed_ms?: number;
+    step_elapsed_ms?: number;
+    stage?: string;
+    pipeline_started_at?: string;
+  } | null;
+  if (!p?.message) break;
+  if (p.stage === "cad_data_ready") {
+    setPipelineProgress(null);
+    setAnalyzing(false);
+    break;
+  }
+  setPipelineProgress({
+    pipelineStartedAtIso: p.pipeline_started_at,
+    message: p.message,
+    stage: p.stage,
+    stepMs: p.step_elapsed_ms ?? 0,
+    totalMs: p.total_elapsed_ms ?? 0,
+  });
+  setAnalyzing(true);
+  break;
+}
 
         case "REVIEW_RESULT_UI": {
-          const entities = data.payload?.annotated_entities || [];
-          setReviewResults(data.payload);
-          setAnalyzing(false);
-          if (entities.length > 0) {
-            const n = entities.length;
-            const hasAutofix = entities.some(
-              (e: { violation?: { auto_fix?: unknown } }) =>
-                e?.violation?.auto_fix != null,
-            );
-            const tail = hasAutofix
-              ? " **수정 및 검토** 탭에서 **수정 승인**을 누르면 CAD에 반영됩니다."
-              : " **수정 및 검토** 탭에서 내용을 확인하세요.";
-            addMessage({
-              id: Date.now().toString(),
-              sender: "agent",
-              text: `${n}건의 검토·수정 항목이 있습니다.${tail}`,
-              timestamp: new Date().toISOString(),
-            });
-          } else {
-            addMessage({
-              id: Date.now().toString(),
-              sender: "agent",
-              text: "검토 완료: 대기 항목이 없습니다.",
-              timestamp: new Date().toISOString(),
-            });
-          }
-          break;
-        }
+  const entities = data.payload?.annotated_entities || [];
+  setReviewResults(data.payload);
+  setAnalyzing(false);
+  const t = Date.now();
+  if (entities.length > 0) {
+    const n = entities.length;
+    const hasAutofix = entities.some(
+      (e: { violation?: { auto_fix?: unknown } }) =>
+        e?.violation?.auto_fix != null,
+    );
+    const tail = hasAutofix
+      ? " **수정 및 검토** 탭에서 **수정 승인**을 누르면 CAD에 반영됩니다."
+      : " **수정 및 검토** 탭에서 내용을 확인하세요.";
+    addMessage({
+      id: `r-${t}`,
+      ts: t,
+      sender: "agent",
+      text: `${n}건의 검토·수정 항목이 있습니다.${tail}`,
+      timestamp: new Date().toISOString(),
+    });
+  } else {
+    addMessage({
+      id: `r-${t}`,
+      ts: t,
+      sender: "agent",
+      text: "검토 완료: 대기 항목이 없습니다.",
+      timestamp: new Date().toISOString(),
+    });
+  }
+  break;
+}
 
-        case "DRAWING_EMPTY":
-          addMessage({
-            id: Date.now().toString(),
-            sender: "agent",
-            text: "추출된 도면 데이터가 없습니다. 레이어가 켜져 있는지, 또는 선택된 객체가 유효한지 확인하세요.",
-            timestamp: new Date().toISOString(),
-          });
-          setAnalyzing(false);
-          break;
+        case "DRAWING_EMPTY": {
+  const t = Date.now();
+  addMessage({
+    id: `d-${t}`,
+    ts: t,
+    sender: "agent",
+    text: "추출된 도면 데이터가 없습니다. 레이어가 켜져 있는지, 또는 선택된 객체가 유효한지 확인하세요.",
+    timestamp: new Date().toISOString(),
+  });
+  setPipelineProgress(null);
+  setAnalyzing(false);
+  break;
+}
 
         case "ERROR":
-          alert(`서버 에러: ${data.message}`);
-          setAnalyzing(false);
-          break;
+alert(`서버 에러: ${data.message}`);
+setPipelineProgress(null);
+setAnalyzing(false);
+break;
 
         case "DOMAIN_MISMATCH": {
-          const p = data.payload || {};
-          setAnalyzing(false);
-          setDomainMismatch({
-            predicted_domain: p.predicted_domain,
-            predicted_domain_kr: p.predicted_domain_kr,
-            original_domain: p.original_domain,
-            original_domain_kr: p.original_domain_kr,
-            probabilities: p.probabilities || {},
-            session_id: data.session_id || "",
-            message: p.message || "",
-          });
-          break;
-        }
+  const p = data.payload || {};
+  setAnalyzing(false);
+  setDomainMismatch({
+    predicted_domain: p.predicted_domain,
+    predicted_domain_kr: p.predicted_domain_kr,
+    original_domain: p.original_domain,
+    original_domain_kr: p.original_domain_kr,
+    probabilities: p.probabilities || {},
+    session_id: data.session_id || "",
+    message: p.message || "",
+  });
+  break;
+}
 
         default:
-          break;
+break;
       }
     };
 
-    socket.onclose = () => {
-      if (connId.current !== myId) return;
-      console.log("[React] WebSocket 연결 끊김 — 3초 후 재연결 시도");
-      setIsConnected(false);
-      clearTimers();
-      reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY_MS);
-    };
+socket.onclose = () => {
+  if (connId.current !== myId) return;
+  console.log("[React] WebSocket 연결 끊김 — 3초 후 재연결 시도");
+  setIsConnected(false);
+  clearTimers();
+  reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY_MS);
+};
 
-    socket.onerror = () => {
-      setIsConnected(false);
-      socket.close();
-    };
+socket.onerror = () => {
+  setIsConnected(false);
+  socket.close();
+};
   }, [
-    addMessage,
-    setAnalyzing,
-    setReviewResults,
-    setActiveObjectIds,
-    setCadSessionId,
-    setDomainMismatch,
-  ]);
+  addMessage,
+  setAnalyzing,
+  setProgressMessage,
+  setPipelineProgress,
+  setReviewResults,
+  setActiveObjectIds,
+  setCadSessionId,
+  setDomainMismatch,
+]);
 
-  useEffect(() => {
-    connect();
-    return () => {
-      connId.current = -1; // 모든 onclose가 재연결 안 하도록
-      clearTimers();
-      if (ws.current) {
-        ws.current.onclose = null;
-        ws.current.close();
-      }
-    };
-  }, [connect]);
-
-  const sendMessage = useCallback((action: string, payload: any) => {
-    if (ws.current && ws.current.readyState === WebSocket.OPEN) {
-      ws.current.send(JSON.stringify({ action, payload }));
-    } else {
-      console.error(
-        "[React] 소켓 미연결 (readyState:",
-        ws.current?.readyState,
-        ")",
-      );
+useEffect(() => {
+  connect();
+  return () => {
+    connId.current = -1;
+    clearTimers();
+    if (ws.current) {
+      ws.current.onclose = null;
+      ws.current.close();
     }
-  }, []);
+  };
+}, [connect]);
 
-  return { sendMessage, isConnected };
+const sendMessage = useCallback((action: string, payload: any) => {
+  if (ws.current && ws.current.readyState === WebSocket.OPEN) {
+    ws.current.send(JSON.stringify({ action, payload }));
+  } else {
+    console.error(
+      "[React] 소켓 미연결 (readyState:",
+      ws.current?.readyState,
+      ")",
+    );
+  }
+}, []);
+
+return { sendMessage, isConnected };
 };
