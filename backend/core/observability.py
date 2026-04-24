@@ -27,7 +27,7 @@ def track_sub_agent(domain: str, sub_agent_type: str):
     도메인별 sub-agent 성능 비교용 데코레이터.
 
     사용법:
-        @track_sub_agent(domain="electric", sub_agent_type="legal_search")
+        @track_sub_agent(domain="elec", sub_agent_type="legal_search")
         async def search(self, request): ...
 
     Langfuse에 기록되는 항목:

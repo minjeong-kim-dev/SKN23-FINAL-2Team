@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from backend.services.arch_pipe_layer_split import (
-    build_piping_review_layout,
+    build_pipe_review_layout,
     classify_layer_role,
     compute_arch_mep_spatial_hints,
     split_entities_by_layer_role,
@@ -61,7 +61,7 @@ def test_build_layout_has_keys() -> None:
             {"name": "L4", "entity_count": 1, "is_on": True},
         ],
     }
-    out = build_piping_review_layout(
+    out = build_pipe_review_layout(
         data, include_unknown_in_review=True, ncs_mep_prefix=True, org_id=None
     )
     assert out["schema"] == "piping_split_v1"

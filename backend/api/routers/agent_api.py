@@ -791,7 +791,7 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
     db_layer_roles: dict | None = None
     if domain_type == "pipe" and org_for_role:
         try:
-            from backend.services.agents.piping.sub.mapping import get_layer_role_map
+            from backend.services.agents.pipe.sub.mapping import get_layer_role_map
 
             db_layer_roles = get_layer_role_map(str(org_for_role)) or None
         except Exception as exc:

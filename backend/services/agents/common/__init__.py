@@ -6,7 +6,7 @@ Description : 전 도메인 에이전트 공통 유틸리티 패키지.
 
               ── 공개 API ─────────────────────────────────────────────────
               [tools/common_tools.py]  공통 @tool 함수 / COMMON_TOOLS 리스트
-              [tools/electric_tools.py] 전기 전용 @tool 함수 / ELECTRIC_TOOLS
+              [tools/elec_tools.py] 전기 전용 @tool 함수 / ELECTRIC_TOOLS
               [multi_object_mapper.py] 다중 CAD 객체 매핑 함수
 
               ── 빠른 사용 예 ─────────────────────────────────────────────
@@ -26,7 +26,7 @@ Description : 전 도메인 에이전트 공통 유틸리티 패키지.
               )
 
               # 도메인 전용 tool 은 직접 import
-              from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
+              from backend.services.agents.common.tools.elec_tools import ELECTRIC_TOOLS
 
               # 도메인 graph 에서 COMMON_TOOLS 에 도메인 tool 추가
               TOOLS = COMMON_TOOLS + [my_piping_tool, my_other_tool]

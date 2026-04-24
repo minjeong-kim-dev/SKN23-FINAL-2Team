@@ -28,7 +28,7 @@ from sqlalchemy import text as _sa_text
 from backend.api.schemas.agent import AGENT_DOMAINS, AgentDomain
 from backend.services.graph.review_graph import (
     review_graph,
-    piping_review_graph,
+    pipe_review_graph,
     electric_review_graph,
     arch_review_graph,
     fire_review_graph,
@@ -495,7 +495,7 @@ class AgentService:
         return new_state
 
     def _get_domain_graph(self, domain):
-        if domain == "pipe": return piping_review_graph
+        if domain == "pipe": return pipe_review_graph
         if domain == "elec": return electric_review_graph
         if domain == "arch": return arch_review_graph
         if domain == "fire": return fire_review_graph

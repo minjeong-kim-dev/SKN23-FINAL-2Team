@@ -20,7 +20,7 @@ import math
 import re
 from typing import Any, Literal
 
-from backend.services.agents.piping.sub.mapping import _is_ignored_layer
+from backend.services.agents.pipe.sub.mapping import _is_ignored_layer
 
 LayerRole = Literal["arch", "mep", "aux", "unknown"]
 
@@ -294,7 +294,7 @@ def _build_layers_indexed(
     return out
 
 
-def build_piping_review_layout(
+def build_pipe_review_layout(
     drawing_data: dict[str, Any],
     *,
     active_ids: set[str] | None = None,
@@ -324,7 +324,7 @@ def build_piping_review_layout(
     db_role_map: dict[str, str] | None = None
     if org_id:
         try:
-            from backend.services.agents.piping.sub.mapping import get_layer_role_map
+            from backend.services.agents.pipe.sub.mapping import get_layer_role_map
 
             db_role_map = get_layer_role_map(org_id) or None
         except Exception as exc:

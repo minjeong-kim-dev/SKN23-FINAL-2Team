@@ -13,10 +13,10 @@ import json
 from unittest.mock import AsyncMock, patch, MagicMock
 
 # 실제 프로젝트 경로에 맞게 임포트
-from backend.services.agents.electric.sub.mapping import MappingAgent
-from backend.services.agents.electric.sub.drawing import DrawingAgent
+from backend.services.agents.elec.sub.mapping import MappingAgent
+from backend.services.agents.elec.sub.drawing import DrawingAgent
 from backend.services.graph.electric_review_graph import route_after_finalize
-from backend.services.graph.nodes.electric_review_node import modification_node
+from backend.services.graph.nodes.elec_review_node import modification_node
 
 # 테스트 1: 순수 파이썬 로직 (Mapping 부하 연산)
 def test_mapping_load_analysis():
@@ -97,7 +97,7 @@ def test_route_after_finalize():
 
 # 테스트 4: 비동기 노드 실행 및 LLM 의존성 모킹(Mocking)
 @pytest.mark.asyncio
-@patch("backend.services.graph.nodes.electric_review_node.mod_agent")
+@patch("backend.services.graph.nodes.elec_review_node.mod_agent")
 async def test_modification_node(mock_mod_agent):
     """
     ModificationNode가 위반 사항을 받아 PendingFix 규격으로 

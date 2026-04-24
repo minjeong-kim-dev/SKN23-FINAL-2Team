@@ -38,7 +38,7 @@ from backend.services.payload_service import (
 )
 from backend.services.cad_service import cad_service
 from backend.services.cad_progress import emit_pipeline_step
-from backend.services.agents.piping.sub.mapping import (
+from backend.services.agents.pipe.sub.mapping import (
     compute_unmapped_layer_names,
     invalidate_mapping_cache,
 )
@@ -77,7 +77,7 @@ class LayerMapItemIn(BaseModel):
 
 class LayerMapBatchIn(BaseModel):
     org_id: str
-    domain: str = "piping"
+    domain: str = "pipe"
     mappings: list[LayerMapItemIn] = Field(..., min_length=1, max_length=200)
 
 
@@ -93,7 +93,7 @@ async def save_layer_mapping_batch(
     org_row = await db.execute(select(Organization).where(Organization.id == body.org_id))
     if org_row.scalars().first() is None:
         raise HTTPException(status_code=404, detail="organization not found")
-    d = (body.domain or "piping").strip()
+    d = (body.domain or "pipe").strip()
     saved = 0
     for it in body.mappings:
         sk = (it.source_key or "").strip()
@@ -371,7 +371,7 @@ async def analyze_cad(
         )
 
         _dt_l = (str(_dt or "pipe")).lower()
-        if _dt_l in ("pipe", "piping", ""):
+        if _dt_l in ("pipe", "pipe", ""):
             unmapped_layers = compute_unmapped_layer_names(
                 drawing_data, o if o != "unknown" else ""
             )
@@ -437,7 +437,7 @@ from fastapi import Depends, Query
 
 @router.get("/debug/standard-terms")
 async def debug_standard_terms(
-    domain: str = Query(default="piping", description="도메인 (piping/elec/arch/fire)"),
+    domain: str = Query(default="pipe", description="도메인 (pipe/elec/arch/fire)"),
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -474,7 +474,7 @@ async def debug_standard_terms(
 
 @router.get("/debug/mapping-rules")
 async def debug_mapping_rules(
-    domain: str = Query(default="piping"),
+    domain: str = Query(default="pipe"),
     org_id: str = Query(default="", description="조직 ID (비어있으면 전체 조회)"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -545,7 +545,7 @@ async def debug_mapping_test(
     현재 org_id의 매핑 룰을 로드하여 MappingAgent 내부 상태를 확인합니다.
     실제 에이전트가 사용하는 것과 동일한 경로로 룰을 로드합니다.
     """
-    from backend.services.agents.piping.sub.mapping import MappingAgent
+    from backend.services.agents.pipe.sub.mapping import MappingAgent
 
     mapper = MappingAgent(org_id=org_id or None, db=db)
 
