@@ -7,8 +7,11 @@ Langfuse 인프라 모듈
 import os
 import time
 from functools import wraps
+from dotenv import load_dotenv
 from langfuse import Langfuse
 
+# .env 명시적 로드 (os.getenv가 pydantic-settings보다 먼저 실행될 수 있음)
+load_dotenv()
 
 # ── 싱글턴 클라이언트 ──
 langfuse_client = Langfuse(

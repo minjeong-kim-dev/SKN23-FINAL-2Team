@@ -1,12 +1,15 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Threading.Tasks;
+using System.Windows.Forms;
 using System.Windows.Forms.Integration;
 using Autodesk.AutoCAD.Windows;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
+using CadSllmAgent.Extraction;
 using CadSllmAgent.Services;
 
 namespace CadSllmAgent.UI
@@ -122,6 +125,40 @@ namespace CadSllmAgent.UI
                                 {
                                     var payload = doc.RootElement.GetProperty("payload");
                                     HandleTempSpecSelectionPayload(payload);
+                                }
+                                else if (action == "NATIVE_UNMAPPED_ALERT")
+                                {
+                                    int count     = 0;
+                                    string detail = "";
+                                    if (doc.RootElement.TryGetProperty("payload", out var up))
+                                    {
+                                        if (up.TryGetProperty("count",  out var c) && c.ValueKind == JsonValueKind.Number)
+                                            count = c.GetInt32();
+                                        if (up.TryGetProperty("detail", out var dt))
+                                            detail = dt.GetString() ?? "";
+                                    }
+                                    EnqueueNativeUnmappedDialog(count, string.IsNullOrWhiteSpace(detail) ? null : detail);
+                                }
+                                else if (action == "CLEAR_CAD_REVIEW")
+                                    SocketMessageHandler.ClearAllReviewState();
+                                // 목록/세션 전환 시에만 보냄. runDraw의 CLEAR_CAD_REVIEW와 달리
+                                // WebView 캐시를 지우지 않으면(선택 취소 후에도) N개가 남는다.
+                                else if (action == "CLEAR_SELECTION_CACHE")
+                                {
+                                    CadDataExtractor.ClearCachedSelection();
+                                    
+                                    // AutoCAD 실제 그립(파란 네모) 선택 강제 해제
+                                    try 
+                                    {
+                                        var acDoc = AcApp.DocumentManager.MdiActiveDocument;
+                                        if (acDoc != null) {
+                                            acDoc.Editor.SetImpliedSelection(Array.Empty<Autodesk.AutoCAD.DatabaseServices.ObjectId>());
+                                        }
+                                    } 
+                                    catch { }
+
+                                    _ = Task.Run(async () =>
+                                        await ApiClient.BroadcastSelectionAsync(new List<string>()));
                                 }
                             }
                             catch (System.Exception ex)
@@ -289,6 +326,54 @@ namespace CadSllmAgent.UI
             catch (System.Exception ex)
             {
                 Log($"[SyncTempSpecLinkFromDisk 오류]: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// React(패널)이 아닌 <b>AutoCAD 본 윈도우</b>에 띄우는 정보 모달(WinForms MessageBox).
+        /// WebView2 내부 HTML fixed 레이어는 ACAD 메인과 별도 Z-order라 "모달"처럼 보이지 않는 경우가 있어 사용.
+        /// </summary>
+        private static void EnqueueNativeUnmappedDialog(int count, string? extraDetail)
+        {
+            void OnIdleOnce(object? sender, EventArgs e)
+            {
+                try
+                {
+                    AcApp.Idle -= OnIdleOnce;
+                }
+                catch
+                {
+                    return;
+                }
+
+                try
+                {
+                    const string title = "CAD-SLLM — 미등록 레이어 · 블록명";
+                    var body =
+                        $"이 도면에서 사전에 매핑되지 않은 레이어·블록명이 {count}개 있습니다.\n\n" +
+                        "우측 에이전트 패널에서 표준 용어(배관)에 연결할 수 있습니다.";
+                    if (!string.IsNullOrEmpty(extraDetail))
+                        body += "\n\n" + extraDetail;
+                    MessageBox.Show(
+                        body,
+                        title,
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information
+                    );
+                }
+                catch (Exception ex)
+                {
+                    Log($"[NATIVE_UNMAPPED_ALERT] {ex.Message}");
+                }
+            }
+
+            try
+            {
+                AcApp.Idle += OnIdleOnce;
+            }
+            catch (Exception ex)
+            {
+                Log($"[NATIVE_UNMAPPED_ALERT] Idle 등록 실패: {ex.Message}");
             }
         }
 

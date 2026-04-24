@@ -9,6 +9,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 
+from backend.core.config import settings
 from backend.services.agents.electric.schemas import ElectricAgentState
 from backend.services.agents.common.tools.electric_tools import ELECTRIC_TOOLS
 from backend.services.agents.common.tools.common_tools import COMMON_TOOLS
@@ -17,7 +18,7 @@ from backend.services.agents.common.tools.common_tools import COMMON_TOOLS
 ALL_TOOLS = ELECTRIC_TOOLS + COMMON_TOOLS
 
 # 2. LLM 초기화 및 툴 바인딩
-llm = ChatOpenAI(model="gpt-4o", temperature=0)
+llm = ChatOpenAI(model=settings.OPENAI_MODEL_NAME, temperature=0)
 llm_with_tools = llm.bind_tools(ALL_TOOLS)
 
 # --- 노드 로직 ---

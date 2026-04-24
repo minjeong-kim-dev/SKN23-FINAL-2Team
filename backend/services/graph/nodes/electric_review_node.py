@@ -52,7 +52,7 @@ planner_agent = PlannerAgent()
 drawing_agent = DrawingAgent()
 
 use_sllm = getattr(settings, "USE_SLLM", False)
-model_name = settings.LLM_MODEL_NAME if use_sllm else "gpt-4o-mini"
+model_name = settings.LLM_MODEL_NAME if use_sllm else settings.OPENAI_MODEL_NAME
 api_val = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
 base_url_val = settings.LLM_ENDPOINT_URL if use_sllm else None
 

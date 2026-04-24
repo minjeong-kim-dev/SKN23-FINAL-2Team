@@ -172,15 +172,15 @@ def build_default_review_result() -> dict:
 # )
 
 tool_enabled_llm = ChatOpenAI(
-    model="gpt-4o-mini",          # 변경
+    model=settings.OPENAI_MODEL_NAME,
     temperature=0,
-    api_key=settings.OPENAI_API_KEY,  # 변경
+    api_key=settings.OPENAI_API_KEY,
 ).bind_tools(TOOLS).with_retry(stop_after_attempt=3)
 
 structured_llm = ChatOpenAI(
-    model="gpt-4o-mini",          # 변경
+    model=settings.OPENAI_MODEL_NAME,
     temperature=0,
-    api_key=settings.OPENAI_API_KEY,  # 변경
+    api_key=settings.OPENAI_API_KEY,
 ).with_structured_output(ReviewResult).with_retry(stop_after_attempt=3)
 
 

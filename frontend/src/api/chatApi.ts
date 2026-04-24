@@ -13,7 +13,7 @@
 
 // ── 설정 ─────────────────────────────────────────────────────────────
 const USE_LOCAL_STORAGE = false; // true = 데모 모드 (localStorage), false = 백엔드 API
-const API_BASE = "http://localhost:8000/api/v1";
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") || "http://localhost:8000") + "/api/v1";
 const LS_KEY = "cad-agent-sessions";
 
 // 한글 에이전트명 → 도메인 코드 매핑

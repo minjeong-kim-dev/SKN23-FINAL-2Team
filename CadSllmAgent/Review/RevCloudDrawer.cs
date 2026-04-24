@@ -49,11 +49,71 @@ namespace CadSllmAgent.Review
                 EnsureLayer(doc.Database, tr);
                 RegisterXDataApp(doc.Database, tr);
 
-                int drawn = 0;
+                var valid = new List<AnnotatedEntity>();
                 foreach (var entity in entities)
                 {
-                    if (entity.Violation == null || entity.BBox == null) continue;
-                    DrawCloud(tr, doc.Database, entity);
+                    if (entity.Violation == null) continue;
+
+                    // 핸들이 있으면 실시간 위치(GeometricExtents) 조회하여 BBox 업데이트 (우선순위)
+                    if (!string.IsNullOrEmpty(entity.Handle))
+                    {
+                        try
+                        {
+                            long handleVal = Convert.ToInt64(entity.Handle, 16);
+                            var objId = doc.Database.GetObjectId(false, new Handle(handleVal), 0);
+                            if (objId != ObjectId.Null)
+                            {
+                                var ent = tr.GetObject(objId, OpenMode.ForRead) as Entity;
+                                if (ent != null)
+                                {
+                                    var ext = ent.GeometricExtents;
+                                    entity.BBox = new BoundingBox { 
+                                        X1 = ext.MinPoint.X, Y1 = ext.MinPoint.Y, 
+                                        X2 = ext.MaxPoint.X, Y2 = ext.MaxPoint.Y 
+                                    };
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (entity.BBox == null) continue;
+                    valid.Add(entity);
+                }
+
+                int n = valid.Count;
+                var stackIndex = new int[n];
+                if (n > 0)
+                {
+                    var uf = new IntUnionFind(n);
+                    for (int i = 0; i < n; i++)
+                    for (int j = i + 1; j < n; j++)
+                        if (BboxesOverlap(valid[i].BBox!, valid[j].BBox!))
+                            uf.Union(i, j);
+
+                    var buckets = new Dictionary<int, List<int>>();
+                    for (int i = 0; i < n; i++)
+                    {
+                        int r = uf.Find(i);
+                        if (!buckets.TryGetValue(r, out var list))
+                        {
+                            list = new List<int>();
+                            buckets[r] = list;
+                        }
+                        list.Add(i);
+                    }
+                    foreach (var kv in buckets)
+                    {
+                        kv.Value.Sort();
+                        for (int k = 0; k < kv.Value.Count; k++)
+                            stackIndex[kv.Value[k]] = k;
+                    }
+                }
+
+                int drawn = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    DrawCloud(tr, doc.Database, valid[i], stackIndex[i]);
                     drawn++;
                 }
 
@@ -109,9 +169,49 @@ namespace CadSllmAgent.Review
             tr.Commit();
         }
 
+        /// <summary>AI_REVIEW 레이어에서 CADSLLM XData가 붙은 RevCloud·MText를 모두 제거(목록·세션 전환 등 UI 리셋 시).</summary>
+        public static void RemoveAllCadSllmReviewMarks()
+        {
+            Document? doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+            try
+            {
+                using var lockDoc = doc.LockDocument();
+                using var tr = doc.Database.TransactionManager.StartTransaction();
+                var bt  = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+                var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                var toErase = new List<ObjectId>();
+                foreach (ObjectId id in btr)
+                {
+                    var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                    if (ent == null || ent.Layer != ReviewLayer) continue;
+                    if (ent.GetXDataForApplication(XDataApp) == null) continue;
+                    toErase.Add(id);
+                }
+                foreach (var oid in toErase)
+                {
+                    var entW = tr.GetObject(oid, OpenMode.ForWrite) as Entity;
+                    entW?.Erase();
+                }
+                tr.Commit();
+                doc.Editor.WriteMessage($"\n[RevCloud] 검토 마크 {toErase.Count}개 제거 (UI 리셋)\n");
+            }
+            catch (System.Exception ex)
+            {
+                doc.Editor.WriteMessage($"\n[RevCloud] RemoveAll: {ex.Message}\n");
+            }
+        }
+
         // ── 내부 헬퍼 ───────────────────────────────────────────────
 
-        private static void DrawCloud(Transaction tr, Database db, AnnotatedEntity entity)
+        /// <summary>시각적 bbox가 겹치는 항목은 클러스터로 묶어 대각 방향으로 살짝 벌려 겹침을 완화한다.</summary>
+        private static bool BboxesOverlap(BoundingBox a, BoundingBox b)
+        {
+            return a.X1 < b.X2 && a.X2 > b.X1 && a.Y1 < b.Y2 && a.Y2 > b.Y1;
+        }
+
+        private static void DrawCloud(Transaction tr, Database db, AnnotatedEntity entity, int stackIndex)
         {
             var bbox = entity.BBox!;
             var viol = entity.Violation!;
@@ -119,8 +219,11 @@ namespace CadSllmAgent.Review
 
             // 여백: bbox 크기의 5%
             double margin = Math.Max((bbox.X2 - bbox.X1 + bbox.Y2 - bbox.Y1) * 0.05, 1.0);
-            double x1 = bbox.X1 - margin, y1 = bbox.Y1 - margin;
-            double x2 = bbox.X2 + margin, y2 = bbox.Y2 + margin;
+            const double staggerStep = 52.0;
+            double ox = stackIndex * staggerStep * 0.72;
+            double oy = stackIndex * staggerStep * 0.72;
+            double x1 = bbox.X1 - margin + ox, y1 = bbox.Y1 - margin + oy;
+            double x2 = bbox.X2 + margin + ox, y2 = bbox.Y2 + margin + oy;
 
             var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
@@ -133,15 +236,19 @@ namespace CadSllmAgent.Review
             tr.AddNewlyCreatedDBObject(cloud, true);
             cloud.XData = MakeXData(viol.Id);   // ← DB 등록 후
 
-            // RES-04: MText 주석 — DB 등록 후 Width를 명시적으로 재설정
-            // (일부 AutoCAD 버전에서 초기화자의 Width가 등록 전에 무시되는 경우 방어)
-            double cloudWidth = x2 - x1;
-            double textWidth  = Math.Max(cloudWidth, 500.0);
-            var mtext = BuildAnnotation(db, x1, y2 + margin, viol, colorIdx, cloudWidth);
+            // RES-04: MText 주석 — 구름 오른쪽 중앙에 배치해 상하 겹침 방지.
+            // 상세 정보는 프런트엔드 위반 패널 모달에서 확인하므로 한 줄 요약만 표시.
+            double cloudWidth  = x2 - x1;
+            double cloudHeight = y2 - y1;
+            double textWidth   = Math.Max(cloudWidth * 1.2, 600.0);
+            // 텍스트 위치: 구름 오른쪽 + 여백, 수직 중앙
+            double textX = x2 + margin * 1.5;
+            double textY = y1 + cloudHeight * 0.5;
+            var mtext = BuildAnnotation(db, textX, textY, viol, colorIdx, cloudWidth);
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
-            mtext.Width = textWidth;            // ← DB 등록 후 Width 재설정
-            mtext.XData = MakeXData(viol.Id);  // ← DB 등록 후
+            mtext.Width = textWidth;
+            mtext.XData = MakeXData(viol.Id);
         }
 
         /// <summary>
@@ -177,23 +284,37 @@ namespace CadSllmAgent.Review
             return pline;
         }
 
+        private static string TruncateForCloud(string? s, int maxLen)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            var t = s.Replace("\r", " ").Replace("\n", " ").Trim();
+            if (t.Length <= maxLen) return t;
+            return t.Substring(0, maxLen) + "…";
+        }
+
         private static MText BuildAnnotation(Database db, double x, double y,
             ViolationInfo viol, short colorIdx, double cloudWidth)
         {
-            // 텍스트 높이: bbox 너비의 6% (최소 50, 최대 300)
-            double textHeight = Math.Clamp(cloudWidth * 0.06, 50.0, 300.0);
-            // 텍스트 박스 너비: 구름 너비에 맞춤 (최소 500)
-            double textWidth  = Math.Max(cloudWidth, 500.0);
-            string contents   = $"[{viol.Rule}]\\P{viol.Description}\\P→ {viol.Suggestion}";
+            // 한 줄 요약만 표시 — 상세 내용은 프런트엔드 위반 패널 모달에서 확인.
+            // 텍스트 높이: bbox 너비의 5% (최소 40, 최대 200)
+            double textHeight = Math.Clamp(cloudWidth * 0.05, 40.0, 200.0);
+            double textWidth  = Math.Max(cloudWidth * 1.2, 600.0);
+
+            // rule > description 순서로 짧게, 최대 30자
+            string label = TruncateForCloud(
+                !string.IsNullOrWhiteSpace(viol.Rule) ? viol.Rule : viol.Description, 30);
+            string severity = string.IsNullOrWhiteSpace(viol.Severity) ? "" : $" [{viol.Severity[0]}]";
+            string contents = $"!{severity} {label}";
 
             return new MText
             {
                 Location   = new Point3d(x, y, 0),
                 TextHeight = textHeight,
-                Width      = textWidth,   // 이 너비 안에서 자동 줄바꿈
+                Width      = textWidth,
                 Contents   = contents,
                 Layer      = ReviewLayer,
                 Color      = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx),
+                Attachment = AttachmentPoint.MiddleLeft,
             };
         }
 
@@ -221,6 +342,29 @@ namespace CadSllmAgent.Review
             var app = new RegAppTableRecord { Name = XDataApp };
             rat.Add(app);
             tr.AddNewlyCreatedDBObject(app, true);
+        }
+
+        /// <summary>겹침 그래프용 Union-Find (0..n-1).</summary>
+        private sealed class IntUnionFind
+        {
+            private readonly int[] _p;
+            public IntUnionFind(int n)
+            {
+                _p = new int[n];
+                for (int i = 0; i < n; i++) _p[i] = i;
+            }
+            public int Find(int i)
+            {
+                if (_p[i] != i) _p[i] = Find(_p[i]);
+                return _p[i];
+            }
+            public void Union(int a, int b)
+            {
+                a = Find(a); b = Find(b);
+                if (a == b) return;
+                if (a < b) _p[b] = a;
+                else _p[a] = b;
+            }
         }
     }
 }

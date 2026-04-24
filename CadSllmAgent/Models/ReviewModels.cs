@@ -97,6 +97,9 @@ namespace CadSllmAgent.Models
         [JsonPropertyName("rule")]        public string      Rule        { get; set; } = "";
         [JsonPropertyName("description")] public string      Description { get; set; } = "";
         [JsonPropertyName("suggestion")]  public string      Suggestion  { get; set; } = "";
+        /// <summary>1=속성(Safe) 2=블록/심볼(승인) 3=동적블록 4=자유형상(AI_PROPOSAL 덧그리기)</summary>
+        [JsonPropertyName("modification_tier")]
+        public int ModificationTier { get; set; } = 1;
         [JsonPropertyName("auto_fix")]    public AutoFix?    AutoFix     { get; set; }
     }
 
@@ -107,8 +110,10 @@ namespace CadSllmAgent.Models
     /// </summary>
     public class AutoFix
     {
-        /// <summary>수정 타입. ATTRIBUTE|LAYER|TEXT_CONTENT|TEXT_HEIGHT|COLOR|LINETYPE|LINEWEIGHT|DELETE|MOVE|ROTATE|SCALE|GEOMETRY</summary>
+        /// <summary>수정 타입. …|BLOCK_REPLACE|DYNAMIC_BLOCK_PARAM|…</summary>
         [JsonPropertyName("type")] public string Type { get; set; } = "";
+        [JsonPropertyName("modification_tier")]
+        public int? ModificationTier { get; set; }
 
         // ── ATTRIBUTE ────────────────────────────────────────────────
         /// <summary>변경할 블록 속성 태그 (ATTRIBUTE 타입)</summary>
@@ -116,6 +121,19 @@ namespace CadSllmAgent.Models
         /// <summary>새 속성값 (ATTRIBUTE 타입)</summary>
         [JsonPropertyName("new_value")]     public string? NewValue     { get; set; }
 
+        // ── BLOCK_REPLACE (2단계) ───────────────────────────────────
+        [JsonPropertyName("new_block_name")] public string? NewBlockName { get; set; }
+        // ── DYNAMIC_BLOCK_PARAM (3단계) ──────────────────────────────
+        [JsonPropertyName("param_name")]
+        public string? ParamName { get; set; }
+        /// <summary>param_name 별칭 (LLM/백엔드 JSON 호환)</summary>
+        [JsonPropertyName("parameter_name")]
+        public string? ParameterName { get; set; }
+        [JsonPropertyName("param_value")]
+        public string? ParamValue { get; set; }
+        /// <summary>param_value 별칭 (일부 LLM이 value만 보낼 때)</summary>
+        [JsonPropertyName("value")]
+        public string? ValueParam { get; set; }
         // ── LAYER ────────────────────────────────────────────────────
         /// <summary>변경할 레이어명 (LAYER 타입)</summary>
         [JsonPropertyName("new_layer")]     public string? NewLayer     { get; set; }
@@ -204,5 +222,7 @@ namespace CadSllmAgent.Models
         [JsonPropertyName("session_id")]         public string             SessionId         { get; set; } = "";
         [JsonPropertyName("reply")]              public string             Reply             { get; set; } = "";
         [JsonPropertyName("annotated_entities")] public List<AnnotatedEntity> AnnotatedEntities { get; set; } = new();
+        /// <summary>Python session_meta.domain_type (예: pipe). 배관 검토 시 A-/S- 레이어 2차 필터에 사용.</summary>
+        [JsonPropertyName("review_domain")]     public string?            ReviewDomain      { get; set; }
     }
 }

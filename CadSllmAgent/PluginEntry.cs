@@ -34,6 +34,7 @@ namespace CadSllmAgent
         public void Terminate()
         {
             AcApp.DocumentManager.DocumentActivated -= OnDocumentActivated;
+            SocketClient.StopAndDispose();
         }
 
         private static void OnDocumentActivated(object? sender, DocumentCollectionEventArgs e)

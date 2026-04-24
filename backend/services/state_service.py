@@ -473,8 +473,25 @@ async def append_chat_message(
             "metadata":          meta_s,
         },
     )
+    msg_id = str(result.scalar_one())
+    # 목록에 표시할 제목: 첫 사용자 말(아직 "새 대화"인 세션만)
+    if role == "user" and (content or "").strip():
+        raw = (content or "").strip()
+        short = (raw[:57] + "…") if len(raw) > 60 else raw
+        short = short[:200]
+        await db.execute(
+            text(
+                """
+                UPDATE chat_sessions
+                SET session_title = :t
+                WHERE id = :sid
+                  AND (session_title IS NULL OR TRIM(session_title) = '' OR session_title = '새 대화')
+                """
+            ),
+            {"t": short, "sid": session_id},
+        )
     await db.commit()
-    return str(result.scalar_one())
+    return msg_id
 
 
 def push_recent_chat_history(

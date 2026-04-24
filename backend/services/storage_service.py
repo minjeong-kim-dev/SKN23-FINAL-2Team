@@ -48,4 +48,4 @@ async def cleanup_expired_s3_objects():
     """
     bucket = settings.AWS_S3_BUCKET_NAME
     threshold = datetime.now(timezone.utc) - timedelta(days=3)
-    return await asyncio.to_thread(_scan_and_delete_sync, bucket, threshold)
+    return await asyncio.to_thread(_scan_and_delete_sync, bucket, threshold)

@@ -36,6 +36,9 @@ async def _run_migrations():
         "ALTER TABLE chat_sessions ALTER COLUMN device_id DROP NOT NULL",
         "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()",
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS hostname TEXT",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS os_user TEXT",
+        "ALTER TABLE devices ADD COLUMN IF NOT EXISTS display_name TEXT",
     ]
     # skn23 시드: api_key='1234' → org(skn23) + license 보장
     # device는 API 등록 시 machine_id 기반 자동 생성
@@ -98,12 +101,3 @@ app.include_router(license_api.router, prefix="/api/v1/licenses", tags=["license
 app.include_router(websocket.router)
 
 
-# Redis 와 연결 잘되었는지 테스트 코드 (삭제해두댐 ~)
-import redis
-
-try:
-    r = redis.Redis(host='localhost', port=6379, db=0)
-    if r.ping():
-        print("Redis 서버 연결 성공하심 ㅊㅊ")
-except Exception as e:
-    print(f"Redis 연결 실패 따잇 : {e}")

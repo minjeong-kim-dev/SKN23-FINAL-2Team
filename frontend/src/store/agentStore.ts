@@ -13,6 +13,8 @@ export interface Message {
   id: string;
   sender: "user" | "agent" | "system";
   text: string;
+  /** 말풍선 시각(ms) — id가 DB UUID일 때 */
+  ts?: number;
 }
 
 export interface Violation {
@@ -22,10 +24,16 @@ export interface Violation {
   description: string;
   suggestion?: string;
   auto_fix?: any;
+  /** 백엔드/C# 내부 분류(필요 시) */
+  modification_tier?: number;
 }
 
 export interface AnnotatedEntity {
   handle: string;
+  type?: string;
+  layer?: string;
+  /** RevCloud·줌인용 도면 좌표 (백엔드 annotated_entities) */
+  bbox?: { x1: number; y1: number; x2: number; y2: number };
   violation?: Violation;
 }
 
@@ -39,26 +47,52 @@ export interface DomainMismatchInfo {
   message: string;
 }
 
+/** 'full' = 도면 전체 추출, 'focus' = 선택 객체 부분 추출 */
+export type ExtractionMode = "full" | "focus";
+
 interface AgentState {
   messages: Message[];
   isAnalyzing: boolean;
+  /** (레거시) AGENT_PROGRESS 등 — 파이프라인은 progressLine 권장 */
+  progressMessage: string | null;
+  /** 파이프라인 경과 시각 기준(첫 이벤트·서버 started_at) ms */
+  progressClockAnchor: number | null;
+  /** 마지막 단계 설명(실시간 경과는 UI에서 now-anchor 로 계산) */
+  progressLine: {
+    message: string;
+    stage?: string;
+    stepMs: number;
+    totalMs: number;
+  } | null;
   reviewResults: AnnotatedEntity[];
   activeObjectIds: string[];
   selectedSpecIds: string[];
   selectedTempSpecIds: string[];
-  cadEvent: { sessionId: string; ts: number } | null;
+  /** 'full': 전체 도면 검토, 'focus': 선택 객체 부분 검토 */
+  extractionMode: ExtractionMode;
+  /** CAD_DATA_READY / CAD_ANALYZE_COMPLETE — unmappedLayers는 배관 매핑 미해결 레이어 목록 */
+  cadEvent: { sessionId: string; ts: number; unmappedLayers?: string[] } | null;
   domainMismatch: DomainMismatchInfo | null;
 
   addMessage: (msg: Message) => void;
   setMessages: (msgs: Message[]) => void;
   setAnalyzing: (status: boolean) => void;
+  setProgressMessage: (msg: string | null) => void;
+  setPipelineProgress: (payload: {
+    pipelineStartedAtIso?: string;
+    message: string;
+    stage?: string;
+    stepMs: number;
+    totalMs: number;
+  } | null) => void;
   setReviewResults: (data: { annotated_entities: AnnotatedEntity[] }) => void;
-  setActiveObjectIds: (ids: string[]) => void;
+  setActiveObjectIds: (ids: string[], mode?: ExtractionMode) => void;
   setSelectedSpecIds: (ids: string[]) => void;
   setSelectedTempSpecIds: (ids: string[]) => void;
-  setCadSessionId: (id: string) => void;
+  setCadSessionId: (id: string, unmappedLayers?: string[]) => void;
   setDomainMismatch: (info: DomainMismatchInfo) => void;
   clearDomainMismatch: () => void;
+  clearCadUnmapped: () => void;
   clearResults: () => void;
 }
 
@@ -71,27 +105,100 @@ export const useAgentStore = create<AgentState>((set) => ({
     },
   ],
   isAnalyzing: false,
+  progressMessage: null,
+  progressClockAnchor: null,
+  progressLine: null,
   reviewResults: [],
   activeObjectIds: [],
   selectedSpecIds: [],
   selectedTempSpecIds: [],
+  extractionMode: "full",
   cadEvent: null,
   domainMismatch: null,
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
   setMessages: (msgs) => set({ messages: msgs }),
-  setAnalyzing: (status) => set({ isAnalyzing: status }),
+  setAnalyzing: (status) =>
+    set({
+      isAnalyzing: status,
+      ...(status === false
+        ? {
+            progressMessage: null,
+            progressClockAnchor: null,
+            progressLine: null,
+          }
+        : {}),
+    }),
+  setProgressMessage: (msg) => set({ progressMessage: msg }),
+  setPipelineProgress: (payload) =>
+    set((state) => {
+      if (payload == null) {
+        return { progressLine: null, progressClockAnchor: null, progressMessage: null };
+      }
+      const fromIso = payload.pipelineStartedAtIso
+        ? Date.parse(payload.pipelineStartedAtIso)
+        : NaN;
+      const anchor =
+        state.progressClockAnchor != null
+          ? state.progressClockAnchor
+          : !Number.isNaN(fromIso)
+            ? fromIso
+            : Date.now();
+      const st = payload.stage;
+      const stageClean =
+        st && !String(st).startsWith("__") ? String(st) : undefined;
+      return {
+        progressClockAnchor: anchor,
+        progressMessage: null,
+        progressLine: {
+          message: payload.message,
+          stage: stageClean,
+          stepMs: payload.stepMs,
+          totalMs: payload.totalMs,
+        },
+      };
+    }),
   setReviewResults: (data) =>
-    set({ reviewResults: data.annotated_entities || [], isAnalyzing: false }),
-  setActiveObjectIds: (ids) => set({ activeObjectIds: ids }),
+    set({
+      reviewResults: data.annotated_entities || [],
+      isAnalyzing: false,
+      progressMessage: null,
+      progressClockAnchor: null,
+      progressLine: null,
+    }),
+  setActiveObjectIds: (ids, mode) =>
+    set({ activeObjectIds: ids, ...(mode != null ? { extractionMode: mode } : {}) }),
   setSelectedSpecIds: (ids) => set({ selectedSpecIds: ids }),
   setSelectedTempSpecIds: (ids) => set({ selectedTempSpecIds: ids }),
-  setCadSessionId: (id) => set({ cadEvent: { sessionId: id, ts: Date.now() } }),
+  setCadSessionId: (id, unmappedLayers) =>
+    set({
+      cadEvent: {
+        sessionId: id,
+        ts: Date.now(),
+        ...(unmappedLayers != null && unmappedLayers.length > 0
+          ? { unmappedLayers: [...unmappedLayers] }
+          : {}),
+      },
+    }),
   setDomainMismatch: (info) => set({ domainMismatch: info, isAnalyzing: false }),
   clearDomainMismatch: () => set({ domainMismatch: null }),
+  clearCadUnmapped: () =>
+    set((s) => ({
+      cadEvent: s.cadEvent
+        ? { ...s.cadEvent, unmappedLayers: [] }
+        : null,
+    })),
   clearResults: () =>
-    set({ reviewResults: [], isAnalyzing: false, activeObjectIds: [], domainMismatch: null }),
+    set({
+      reviewResults: [],
+      isAnalyzing: false,
+      activeObjectIds: [],
+      domainMismatch: null,
+      extractionMode: "full",
+      progressMessage: null,
+      progressClockAnchor: null,
+      progressLine: null,
+    }),
 }));
 
 export default useAgentStore;
-

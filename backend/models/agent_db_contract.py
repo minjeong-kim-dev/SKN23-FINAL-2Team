@@ -10,7 +10,7 @@
 | document_chunks   | RAG, domain(예: pipe) |
 | temp_documents / temp_document_chunks | 사용자 업로드 임시 시방 (org_id 있음) |
 | standard_terms    | 용어·매핑 (도메인별) |
-| mapping_rules     | org별 스타일 매핑(배관 매핑 에이전트) |
+| mapping_rules     | org별 스타일 매핑(배관). layer_role(arch/mep/aux) — POST /cad/mapping-rules/layer-batch 의 layer_role 필드로 저장·캐시 무효화 |
 
 -- 아래 chat_sessions / chat_messages 컬럼은 ORM/마이그레이션에만 있고, 현재 Python 코드에서 쓰지 않음(예약):
    chat_sessions.langgraph_thread_id, chat_sessions.expires_at

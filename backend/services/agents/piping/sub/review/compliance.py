@@ -24,10 +24,10 @@ from backend.services.agents.piping.schemas import PipingViolationType
 from backend.services import llm_service
 
 # 128k 토큰 sLLM 한도 — 시스템 프롬프트 + 시방 RAG + 도면 JSON 합이 초과하지 않게 상한(문자)
-_MAX_SPEC_CONTEXT_CHARS = 28_000
-_MAX_LAYOUT_DATA_CHARS = 48_000
+_MAX_SPEC_CONTEXT_CHARS = 40_000
+_MAX_LAYOUT_DATA_CHARS = 400_000
 # 청크 검토: 청크당 elements JSON이 이 크기(문자)를 넘지 않게 분할 (시방+시스템과 합산 여유)
-_MAX_LAYOUT_PER_CHUNK_CHARS = 32_000
+_MAX_LAYOUT_PER_CHUNK_CHARS = 100_000
 # sLLM 동시에 너무 많이 때리지 않도록 (vLLM/런팟 OOM·큐 밀림 방지)
 _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
@@ -37,6 +37,20 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 오직 RAG를 통해 제공된 [시방서 규정]만을 근거로 [현재 도면 데이터]의 정합성을 평가하십시오.
 사전 학습된 외부 지식을 개입시켜서는 안 됩니다.
 
+[건축·구조 참조 (arch_elements, 선택)]
+  JSON에 `arch_elements` 배열이 있으면, 이는 A-/S- 레이어(건축·구조) 또는
+  긴 축방향 선분에서 추정한 proxy_wall 입니다.
+  배관·설비(elements)의 위치가 벽/슬라브/기둥(건축)과의 이격, 관통, 층고 관계로 평가될 때
+  `arch_elements`의 좌표·레이어를 활용하십시오. **위반 equipment_id는 반드시 elements(배관)의 id/handle**만
+  사용하고, `arch_elements`는 근거 설명용으로만 인용하십시오.
+
+[추가 공간 분석 필드]
+  - pipe_topology   : pipe_runs(배관 경로 목록, handles·total_length·connected_blocks·material·diameter_mm)
+                      equipment_graph(블록 간 연결). 배관 경로별 길이·연결 장비 확인에 활용하십시오.
+  - mep_clearances  : MEP 블록 간 bbox 이격(separation_drawing). 설비 간 간격 규정 위반 판단에 활용.
+  - wall_clearances : MEP 블록과 proxy_wall 간 이격(separation_drawing). 벽체 이격 규정 판단에 활용.
+  ※ separation_drawing 단위는 도면 좌표 단위(통상 mm)입니다.
+
 [도면 데이터 필드 설명]
 각 설비(element)는 다음 필드를 가집니다:
   - id           : 설비 식별자 (TAG_NAME 또는 CAD handle — 위반 보고 시 반드시 이 값을 equipment_id로 사용)
@@ -45,17 +59,23 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
   - raw_type     : 원본 CAD 엔티티 타입 (LINE / CIRCLE / BLOCK 등)
   - layer        : CAD 레이어명
   - position     : 설치 좌표 {{"x": float, "y": float}}
-  - diameter_mm  : 관경 (mm, 0이면 미정의)
-  - pressure_mpa : 설계 압력 (MPa, 0이면 미정의)
-  - slope_pct    : 배관 기울기 (%, 0이면 미정의)
-  - material     : 재질 (UNKNOWN이면 미정의)
+  - diameter_mm  : 관경 (mm, 0이면 도면에 명시 없음)
+  - pressure_mpa : 설계 압력 (MPa, 0이면 도면에 명시 없음)
+  - slope_pct    : 배관 기울기 (%, 0이면 도면에 명시 없음)
+  - material     : 재질 (UNKNOWN이면 도면에 명시 없음 — layer명으로 추정 가능: L4=배관, GAS=가스배관)
   - attributes   : BLOCK 속성 dict (TAG_NAME, SIZE, MATERIAL 등 포함 가능)
 
 [검증 지침]
 1. 규정 수치 추출: 시방서에서 이격 거리, 허용 압력, 최소 기울기, 행거 간격,
    구경 기준, 보온재 두께, 방화충전 요건, 내진 지지 기준 등을 파악합니다.
-2. 상태 비교: 도면 데이터의 실제 수치와 기준값을 대조하여 위반 여부를 계산합니다.
-   수치가 0 또는 UNKNOWN인 경우 해당 항목의 위반 여부는 판단하지 마십시오.
+2. 상태 비교:
+   a) 수치(diameter_mm, pressure_mpa, slope_pct) 비교: 값이 0이면 해당 수치 항목은 판단하지 마십시오.
+   b) 위치·이격 규정: position, bbox, spatial_hints 좌표로 판단 가능한 규정(이격거리·설치위치·
+      관통 여부·밸브 위치 등)은 수치가 없어도 반드시 검토하십시오.
+   c) 재질·종류 추정: material이 UNKNOWN이어도 layer명(L4·GAS 등)으로 배관 종류를 추정하여
+      해당 규정을 적용하십시오.
+   d) 설비 존재 규정: "특정 장치를 반드시 설치해야 한다"는 규정은 elements 목록에 해당 장치가
+      있는지 확인하여 누락 여부를 보고하십시오.
 3. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
 
 [출력 JSON 스키마]
@@ -75,23 +95,22 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 
 
 def _dedupe_violations(violations: list) -> list:
-    """여러 청크에서 겹쳐 나온 동일 항목 제거 (equipment + 유형 + 사유 앞부분)."""
-    seen: set[tuple] = set()
-    out: list = []
+    """여러 청크에서 겹쳐 나온 동일 항목 제거.
+    1차: (equipment_id, violation_type) 완전 일치 — 동일 설비·유형 중복 제거
+    2차: 같은 키에서 reason이 가장 긴(상세한) 항목을 보존
+    """
+    best: dict[tuple, dict] = {}
     for v in violations or []:
         if not isinstance(v, dict):
             continue
-        reason = str(v.get("reason") or "")
         key = (
             str(v.get("equipment_id") or ""),
             str(v.get("violation_type") or ""),
-            reason[:120],
         )
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(v)
-    return out
+        existing = best.get(key)
+        if existing is None or len(str(v.get("reason") or "")) > len(str(existing.get("reason") or "")):
+            best[key] = v
+    return list(best.values())
 
 
 def _split_elements_by_json_size(elements: list) -> list[list]:
@@ -135,7 +154,7 @@ class ComplianceAgent:
         if (
             lay_n <= _MAX_LAYOUT_DATA_CHARS
             and spec_n <= _MAX_SPEC_CONTEXT_CHARS
-            and (lay_n + spec_n) < 70_000
+            and (lay_n + spec_n) < 450_000
         ):
             return await self.check_compliance(target_id, spec_context, layout_str)
 
@@ -157,17 +176,24 @@ class ComplianceAgent:
             async with sem:
                 sub: dict = {"elements": el_chunk}
                 if k == 0 and isinstance(parsed, dict):
-                    for key in ("error", "metadata"):
+                    ae = parsed.get("arch_elements")
+                    if isinstance(ae, list) and ae:
+                        sub["arch_elements"] = ae
+                    for key in (
+                        "error",
+                        "metadata",
+                        "layer_role_stats",
+                        "layer_roles",
+                        "layers_indexed",
+                        "spatial_hints",
+                        "pipe_topology",
+                        "mep_clearances",
+                        "wall_clearances",
+                    ):
                         if key in parsed and parsed.get(key) is not None:
                             sub[key] = parsed[key]
                 sub_str = json.dumps(sub, ensure_ascii=False)
                 t_id = target_id
-                if (target_id or "") == "ALL" and el_chunk:
-                    t_id = (
-                        el_chunk[0].get("id")
-                        if isinstance(el_chunk[0], dict)
-                        else None
-                    ) or target_id
                 info = (
                     f"\n(검토 구간: {k + 1}/{total} 청크 — 이 JSON elements 안의 설비만 평가. "
                     f"다른 구간은 별도 병렬 호출.)"
@@ -231,8 +257,13 @@ class ComplianceAgent:
                 _MAX_LAYOUT_DATA_CHARS,
             )
 
+        target_info = (
+            "도면 내 모든 배관 설비 (제공된 JSON elements 전체)"
+            if (target_id or "") == "ALL"
+            else f"특정 설비 (ID: {target_id})"
+        )
         user_prompt = (
-            f"[대상 설비 ID]: {target_id}\n\n"
+            f"[검토 대상]: {target_info}\n\n"
             f"[시방서 규정]\n{spec_in}\n\n"
             f"[현재 도면 데이터]\n{layout_in}\n\n"
             "위 데이터를 분석하여 JSON 스키마에 맞게 결과를 출력하십시오."

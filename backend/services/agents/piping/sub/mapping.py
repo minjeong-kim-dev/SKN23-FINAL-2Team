@@ -17,9 +17,11 @@ Modification History :
 import json
 import logging
 import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Any
 
 
 # ─── DB 룰 엔트리 ────────────────────────────────────────────────────────────
@@ -32,6 +34,7 @@ class _RuleEntry:
     rule_type: str          # "PREFIX" | "EXACT" | "LAYER" | "BLOCK" | "ENTITY_TYPE"
     style_config: dict = field(default_factory=dict)
     standard_term_id: str = ""
+    layer_role: str = ""    # "arch" | "mep" | "aux" | "" (미지정)
 
 
 def _is_valid_uuid_str(s: str) -> bool:
@@ -40,6 +43,30 @@ def _is_valid_uuid_str(s: str) -> bool:
         return True
     except (ValueError, TypeError, AttributeError):
         return False
+
+
+# ─── 모듈 레벨 싱글턴 동기 엔진 ────────────────────────────────────────────────
+# lru_cache 호출마다 새 엔진을 만들지 않도록 한 번만 생성·재사용한다.
+# pool_size=3/max_overflow=2 → 다중 워커에서도 연결 고갈 방지.
+_sync_engine = None
+_sync_engine_lock = threading.Lock()
+
+
+def _get_sync_engine():
+    global _sync_engine
+    if _sync_engine is None:
+        with _sync_engine_lock:
+            if _sync_engine is None:
+                from sqlalchemy import create_engine
+                from backend.core.config import settings
+                _sync_engine = create_engine(
+                    settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql"),
+                    pool_pre_ping=True,
+                    pool_size=3,
+                    max_overflow=2,
+                )
+                logging.info("[MappingAgent] 싱글턴 동기 DB 엔진 초기화 완료 (pool_size=3)")
+    return _sync_engine
 
 
 # ─── lru_cache 기반 모듈 레벨 캐시 ───────────────────────────────────────────
@@ -57,20 +84,19 @@ def _fetch_rules_cached(org_id: str) -> tuple:
       (async SessionLocal에 .execute()를 동기 호출하면 TypeError가 발생하므로
        sqlalchemy create_engine 기반 동기 세션을 사용합니다)
     """
+    # 캐시 상태 로깅 (cache miss 시에만 실행)
+    info = _fetch_rules_cached.cache_info()
+    logging.info(
+        "[MappingAgent] 캐시 miss — DB 조회 시작 (org_id=%s, hits=%d, misses=%d, size=%d/%d)",
+        org_id, info.hits, info.misses, info.currsize, info.maxsize,
+    )
     try:
-        from sqlalchemy import create_engine, select
+        from sqlalchemy import select
         from sqlalchemy.orm import Session
-        from backend.core.config import settings
         from backend.models.schema import MappingRule, StandardTerm
 
-        # Bug 3: async SessionLocal 대신 동기 엔진으로 직접 세션 생성
-        sync_engine = create_engine(
-            settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql"),
-            pool_pre_ping=True,
-            pool_size=1,
-            max_overflow=0,
-        )
-        with Session(sync_engine) as db:
+        engine = _get_sync_engine()
+        with Session(engine) as db:
             stmt = (
                 select(
                     MappingRule.id,
@@ -78,6 +104,7 @@ def _fetch_rules_cached(org_id: str) -> tuple:
                     MappingRule.rule_type,
                     MappingRule.style_config,
                     MappingRule.standard_term_id,
+                    MappingRule.layer_role,
                     StandardTerm.standard_name,
                 )
                 .join(StandardTerm, MappingRule.standard_term_id == StandardTerm.id)
@@ -94,10 +121,10 @@ def _fetch_rules_cached(org_id: str) -> tuple:
                     rule_type=row.rule_type or "PREFIX",
                     style_config=row.style_config or {},
                     standard_term_id=row.standard_term_id or "",
+                    layer_role=row.layer_role or "",
                 )
                 for row in rows
             )
-        sync_engine.dispose()
         logging.info(
             "[MappingAgent] DB 조회 완료 — %d개 룰 캐싱 (org_id=%s)", len(rules), org_id
         )
@@ -107,6 +134,51 @@ def _fetch_rules_cached(org_id: str) -> tuple:
         return ()
 
 
+def get_layer_role_map(org_id: str | None) -> dict[str, str]:
+    """
+    DB에서 명시적으로 layer_role이 지정된 레이어명 → 역할("arch"/"mep"/"aux") 맵을 반환합니다.
+    arch_pipe_layer_split.py가 휴리스틱 분류보다 우선하여 사용합니다.
+
+    캐시된 _fetch_rules_cached 결과를 재사용하므로 추가 DB 쿼리 없음.
+    반환: {"A-WALL": "arch", "L1": "mep", ...}
+    """
+    oid = (org_id or "").strip()
+    if not (oid and _is_valid_uuid_str(oid)):
+        return {}
+    rules = _fetch_rules_cached(oid)
+    role_map: dict[str, str] = {}
+    for rule in rules:
+        role = (rule.layer_role or "").strip().lower()
+        if role in {"arch", "mep", "aux"} and rule.source_key:
+            role_map[rule.source_key] = role
+    return role_map
+
+
+def compute_unmapped_layer_names(
+    drawing_data: dict[str, Any],
+    org_id: str | None,
+) -> list[str]:
+    """
+    정규화된 도면 JSON에 대해 MappingAgent.execute와 동일한 기준의 미매핑 레이어·블록명.
+    (순서 유지, 중복 제거)
+    """
+    oid = (org_id or "").strip()
+    mapper = MappingAgent(org_id=oid if _is_valid_uuid_str(oid) else None)
+    mr = mapper.execute(drawing_data)
+    raw = mr.get("unmapped") or []
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for x in raw:
+        s = str(x).strip() if x is not None else ""
+        if not s or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+    return out
+
+
 def invalidate_mapping_cache(org_id: str | None = None) -> None:
     """
     캐시를 강제로 무효화합니다.
@@ -114,11 +186,27 @@ def invalidate_mapping_cache(org_id: str | None = None) -> None:
       (lru_cache는 per-key 삭제를 지원하지 않으므로 전체 클리어 후 재빌드)
     - 관리자가 매핑 룰을 수정한 직후 호출하세요.
     """
+    before = _fetch_rules_cached.cache_info()
     _fetch_rules_cached.cache_clear()
     logging.info(
-        "[MappingAgent] 매핑 캐시 전체 무효화 (org_id=%s)",
+        "[MappingAgent] 매핑 캐시 전체 무효화 (org_id=%s) — 무효화 전: hits=%d misses=%d size=%d",
         org_id if org_id else "ALL",
+        before.hits, before.misses, before.currsize,
     )
+
+
+def get_mapping_cache_stats() -> dict:
+    """현재 캐시 히트율 등 모니터링 정보를 반환합니다."""
+    info = _fetch_rules_cached.cache_info()
+    total = info.hits + info.misses
+    hit_rate = round(info.hits / total * 100, 1) if total else 0.0
+    return {
+        "hits": info.hits,
+        "misses": info.misses,
+        "hit_rate_pct": hit_rate,
+        "currsize": info.currsize,
+        "maxsize": info.maxsize,
+    }
 
 
 # ─── 기본 사전 (PREFIX 룰) ────────────────────────────────────────────────────
