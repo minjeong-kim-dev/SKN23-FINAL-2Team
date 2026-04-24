@@ -18,7 +18,7 @@ from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 
 # --- [1] 도메인별 명령어 변환기 임포트 ---
-from backend.services.agents.electric.sub.drawing import DrawingAgent as ElectricDrawingAgent
+from backend.services.agents.electric.sub.action import ActionAgent as ElectricActionAgent
 from backend.services.agents.piping.sub.action import ActionAgent as PipingActionAgent
 from backend.services.agents.architecture.sub.action import ActionAgent as ArchActionAgent
 from backend.services.agents.fire.sub.action import ActionAgent as FireActionAgent
@@ -28,7 +28,7 @@ agent_service = AgentService()
 
 # --- [2] 도메인별 Translator 매핑 딕셔너리 ---
 TRANSLATORS = {
-    "elec": ElectricDrawingAgent,
+    "elec": ElectricActionAgent,
     "pipe": PipingActionAgent,
     "arch": ArchActionAgent,
     "fire": FireActionAgent
@@ -62,6 +62,9 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                     f"💬 [Chat] {user_text} (선택 객체: {len(active_object_ids)}개, "
                     f"cad_session={cad_session_id or '-'})"
                 )
+
+                # 처리 시작 알림 → UI isAnalyzing = true
+                await websocket.send_json({"action": "ANALYSIS_STARTED"})
 
                 ai_response = await agent_service.chat(
                     domain, chat_session_id, user_text,

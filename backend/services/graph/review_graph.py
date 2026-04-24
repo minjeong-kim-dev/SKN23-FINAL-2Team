@@ -42,62 +42,14 @@ def build_review_graph(node_fn: Callable = review_agent_node):
     workflow.add_edge("memory_summary_node", END)
     return workflow.compile()
 
-# 2. 전기(elec) 도메인: 배관/일반 기동과 분리 — domain=="elec"일 때만 로드
-_electric_graph_cache: Optional[Any] = None
-
-
-def get_electric_graph():
-    """
-    전기 LangGraph. import 시점이 아니라 elec 도메인 요청 시 1회 빌드.
-    (배관 파이프라인은 이 모듈 체인을 타지 않음)
-    """
-    global _electric_graph_cache
-    if _electric_graph_cache is not None:
-        return _electric_graph_cache
-
-    from backend.services.agents.electric.schemas import ElectricAgentState
-    from backend.services.graph.nodes.electric_review_node import (
-        approval_node as elec_approval,
-        evaluation_node as elec_evaluation,
-        interpretation_node as elec_interpretation,
-        mapping_node as elec_mapping,
-        planning_node as elec_planning,
-        query_node as elec_query,
-        retrieval_node as elec_retrieval,
-    )
-
-    def route_electric_start(state: ElectricAgentState) -> str:
-        if getattr(state, "user_query", None) and not getattr(
-            state, "raw_drawing_data_path", None
-        ):
-            return "query"
-        return "mapping"
-
-    workflow = StateGraph(ElectricAgentState)
-    workflow.add_node("mapping", elec_mapping)
-    workflow.add_node("retrieval", elec_retrieval)
-    workflow.add_node("interpretation", elec_interpretation)
-    workflow.add_node("evaluation", elec_evaluation)
-    workflow.add_node("planning", elec_planning)
-    workflow.add_node("approval", elec_approval)
-    workflow.add_node("query", elec_query)
-
-    workflow.add_conditional_edges(START, route_electric_start)
-    workflow.add_edge("mapping", "retrieval")
-    workflow.add_edge("retrieval", "interpretation")
-    workflow.add_edge("interpretation", "evaluation")
-    workflow.add_edge("evaluation", "planning")
-    workflow.add_edge("planning", "approval")
-    workflow.add_edge("approval", END)
-    workflow.add_edge("query", END)
-
-    _electric_graph_cache = workflow.compile()
-    return _electric_graph_cache
-
+from backend.services.graph.nodes.electric_review_node import electric_review_node
 
 def build_electric_graph():
     """하위 호환: 전기 그래프 인스턴스(지연 생성)."""
-    return get_electric_graph()
+    return electric_review_graph
+
+electric_review_graph = build_review_graph(node_fn=electric_review_node)
+
 
 
 piping_review_graph = build_review_graph(node_fn=piping_review_node)

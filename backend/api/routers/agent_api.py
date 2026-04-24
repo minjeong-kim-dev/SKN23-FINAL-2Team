@@ -213,7 +213,13 @@ async def start_agent_review(
 
         job_id = f"job_{body.session_id}_{int(time.time())}"
         cad_cache_id = body.cad_cache_id or body.session_id
-        
+
+        # UI에 분석 시작 알림 (isAnalyzing → true)
+        await manager.send_to_group(
+            {"action": "ANALYSIS_STARTED", "session_id": body.session_id},
+            "ui",
+        )
+
         background_tasks.add_task(
             run_agent_background_task,
             session_id=body.session_id,
@@ -781,4 +787,52 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
             return {"type": "COLOR", "new_color": int(proposed.get("new_color"))}
         except (TypeError, ValueError):
             return None
+
+    # ── 전기 도메인 revision 액션 ─────────────────────────────────────
+    # CHANGE_CABLE_SIZE: 전선 굵기 변경 → 레이어명으로 표현 (Cable_XSQ 규칙)
+    if a == "CHANGE_CABLE_SIZE":
+        req = str(proposed.get("required_size", "")).strip()
+        if req:
+            # "4.0SQ", "4.0 SQ", "4.0sqmm" → "Cable_4.0SQ"
+            import re as _re
+            m = _re.search(r"(\d+(?:\.\d+)?)", req)
+            sq = m.group(1) if m else req
+            return {"type": "LAYER", "new_layer": f"Cable_{sq}SQ"}
+        return {"type": "ATTRIBUTE", "attribute_tag": "SQ", "new_value": req}
+
+    # CHANGE_COLOR: 전선 상색(R/S/T/N/PE) 등 색상 변경 → ACI 인덱스
+    if a == "CHANGE_COLOR":
+        color_map = {"RED": 1, "빨강": 1, "YELLOW": 2, "노랑": 2, "GREEN": 3, "초록": 3,
+                     "CYAN": 4, "청록": 4, "BLUE": 5, "파랑": 5, "WHITE": 7, "흰색": 7,
+                     "BLACK": 0, "검정": 0, "BROWN": 30, "갈색": 30}
+        req_color = str(proposed.get("required_color", "")).strip().upper()
+        aci = color_map.get(req_color)
+        if aci is not None:
+            return {"type": "COLOR", "new_color": aci}
+        try:
+            return {"type": "COLOR", "new_color": int(req_color)}
+        except (ValueError, TypeError):
+            pass
+        return {"type": "ATTRIBUTE", "attribute_tag": "COLOR", "new_value": req_color}
+
+    # CHANGE_BREAKER_CAPACITY: 차단기 용량 → 블록 속성값 변경
+    if a == "CHANGE_BREAKER_CAPACITY":
+        req = str(proposed.get("required_capacity", "")).strip()
+        return {"type": "ATTRIBUTE", "attribute_tag": "CAPACITY", "new_value": req}
+
+    # CHANGE_CONDUIT_SIZE: 전선관 크기 → 블록 속성값 변경
+    if a == "CHANGE_CONDUIT_SIZE":
+        req = str(proposed.get("required_size", "")).strip()
+        return {"type": "ATTRIBUTE", "attribute_tag": "SIZE", "new_value": req}
+
+    # UPDATE_ATTRIBUTE: 속성값 직접 변경
+    if a == "UPDATE_ATTRIBUTE":
+        tag = str(proposed.get("attribute_tag", "VALUE")).strip()
+        val = str(proposed.get("new_value", proposed.get("required_value", ""))).strip()
+        return {"type": "ATTRIBUTE", "attribute_tag": tag, "new_value": val}
+
+    # MANUAL_REVIEW: 자동 수정 불가 — None 반환
+    if a == "MANUAL_REVIEW":
+        return None
+
     return None

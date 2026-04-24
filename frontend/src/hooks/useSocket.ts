@@ -68,32 +68,42 @@ export const useSocket = () => {
         case "PONG":
           break;
 
-        case "CAD_DATA_READY":
-        case "CAD_SELECTION_CHANGED":
-        case "CAD_DATA_EXTRACTED": {
+        case "CAD_DATA_READY": {
+          console.log("Receive CAD_DATA_READY:", data);
           const extractedIds =
-            data.payload?.activeObjectIds || data.payload?.active_object_ids;
-          if (extractedIds && Array.isArray(extractedIds))
-            setActiveObjectIds(extractedIds);
-          if (data.action === "CAD_DATA_READY" && data.session_id) {
-            setCadSessionId(data.session_id);
-            try {
-              localStorage.setItem(
-                LAST_CAD_SESSION_STORAGE_KEY,
-                String(data.session_id),
-              );
-            } catch {
-              /* noop */
-            }
+            data.payload?.active_object_ids || data.payload?.activeObjectIds || [];
+          setCadSessionId(data.session_id, extractedIds);
+          try {
+            localStorage.setItem(
+              LAST_CAD_SESSION_STORAGE_KEY,
+              String(data.session_id),
+            );
+          } catch {
+            /* noop */
           }
           break;
         }
 
+        case "CAD_SELECTION_CHANGED":
+        case "CAD_DATA_EXTRACTED": {
+          const selIds =
+            data.payload?.activeObjectIds || data.payload?.active_object_ids;
+          if (selIds && Array.isArray(selIds))
+            setActiveObjectIds(selIds);
+          break;
+        }
+
         case "CHAT_RESPONSE":
+          setAnalyzing(false);
           addMessage({
             id: Date.now().toString(),
             sender: "agent",
             text: data.message,
+            timestamp: new Date().toISOString(),
+            sources: Array.isArray(data.sources) && data.sources.length > 0
+              ? data.sources
+              : undefined,
+            streaming: true,
           });
           break;
 
@@ -118,12 +128,14 @@ export const useSocket = () => {
               id: Date.now().toString(),
               sender: "agent",
               text: `${n}건의 검토·수정 항목이 있습니다.${tail}`,
+              timestamp: new Date().toISOString(),
             });
           } else {
             addMessage({
               id: Date.now().toString(),
               sender: "agent",
               text: "검토 완료: 대기 항목이 없습니다.",
+              timestamp: new Date().toISOString(),
             });
           }
           break;
@@ -134,6 +146,7 @@ export const useSocket = () => {
             id: Date.now().toString(),
             sender: "agent",
             text: "추출된 도면 데이터가 없습니다. 레이어가 켜져 있는지, 또는 선택된 객체가 유효한지 확인하세요.",
+            timestamp: new Date().toISOString(),
           });
           setAnalyzing(false);
           break;

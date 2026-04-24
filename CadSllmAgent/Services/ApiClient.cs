@@ -59,20 +59,20 @@ namespace CadSllmAgent.Services
         public const int ExtractionEntityChunkSize = 800;
 
         /// <param name="focusDrawing">DWG에서 부분 추출(선택 스냅샷). 있으면 서버가 S3 풀 JSON과 맞춰 <c>context_mode=full_with_focus</c>로 병합·비교.</param>
-        public static async Task SendCadDataAsync(CadDrawingData fullDrawing, CadDrawingData? focusDrawing = null)
+        public static async Task SendCadDataAsync(CadDrawingData fullDrawing, CadDrawingData? focusDrawing = null, string domainType = "pipe")
         {
             int n = fullDrawing.Entities?.Count ?? 0;
             int f = focusDrawing?.EntityCount ?? 0;
             if (n <= ExtractionEntityChunkSize && f <= ExtractionEntityChunkSize)
             {
-                await SendCadDataSinglePostAsync(fullDrawing, focusDrawing);
+                await SendCadDataSinglePostAsync(fullDrawing, focusDrawing, domainType);
                 return;
             }
-            await SendCadDataChunkedAsync(fullDrawing, focusDrawing);
+            await SendCadDataChunkedAsync(fullDrawing, focusDrawing, domainType);
         }
 
         private static async Task SendCadDataChunkedAsync(
-            CadDrawingData fullDrawing, CadDrawingData? focusDrawing)
+            CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType)
         {
             var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
             var activeIds = CadDataExtractor.GetActiveSelectionHandles();
@@ -87,10 +87,10 @@ namespace CadSllmAgent.Services
                 var slim = new CadDrawingData
                 {
                     DrawingUnit = focus0.DrawingUnit,
-                    LayerCount  = focus0.LayerCount,
+                    LayerCount = focus0.LayerCount,
                     EntityCount = ExtractionEntityChunkSize,
-                    Layers      = focus0.Layers,
-                    Entities    = focus0.Entities.Take(ExtractionEntityChunkSize).ToList(),
+                    Layers = focus0.Layers,
+                    Entities = focus0.Entities.Take(ExtractionEntityChunkSize).ToList(),
                 };
                 focus0 = slim;
             }
@@ -127,7 +127,7 @@ namespace CadSllmAgent.Services
                     device_id = PluginEntry.DeviceId,
                     machine_id = PluginEntry.MachineId,
                     piping_tool = CallReviewAgent,
-                    domain_type = "pipe",
+                    domain_type = domainType,
                     dwg_compare_mode = dwgCompareMode,
                     extraction_chunk = new { index = i, count = total },
                 };
@@ -180,7 +180,7 @@ namespace CadSllmAgent.Services
         }
 
         private static async Task SendCadDataSinglePostAsync(
-            CadDrawingData fullDrawing, CadDrawingData? focusDrawing)
+            CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType)
         {
             var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
 
@@ -204,7 +204,7 @@ namespace CadSllmAgent.Services
                         device_id = PluginEntry.DeviceId,
                         machine_id = PluginEntry.MachineId,
                         piping_tool = CallReviewAgent,
-                        domain_type = "pipe",
+                        domain_type = domainType,
                         dwg_compare_mode = dwgCompareMode,
                     }
                 };
