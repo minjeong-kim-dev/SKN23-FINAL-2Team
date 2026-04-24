@@ -20,7 +20,7 @@ namespace CadSllmAgent.Services
     public static class SocketClient
     {
         private static ClientWebSocket _ws = new ClientWebSocket();
-        private static readonly string _wsUri = "ws://localhost:8000/ws/cad";
+        private static readonly string _wsUri = AgentConfig.WebSocketUri;
 
         // 재연결 제어
         private static volatile bool _stopped = false;

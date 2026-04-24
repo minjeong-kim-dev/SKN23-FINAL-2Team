@@ -1069,6 +1069,8 @@ function ChatApp() {
                 ))}
               </div>
             </div>
+            </div>
+          </div>
       )}
 
             {view === "sessions" && (
@@ -1259,59 +1261,25 @@ function ChatApp() {
                                           수정 및 검토로 이동
                                         </button>
                                       </div>
-                  </div>
-                )}
-                                <div ref={endRef} />
-                              </div>
-                            ) : (
-                              <ViolationPane
-                                violations={violations}
-                                resolved={resolved}
-                                onApprove={approve}
-                                onReject={reject}
-                                onZoom={(e: any) => {
-                                  const bb = e?.bbox;
-                                  if (!bb || typeof bb.x1 !== "number" || typeof bb.y1 !== "number" || typeof bb.x2 !== "number" || typeof bb.y2 !== "number") {
-                                    console.warn("[ZOOM] bbox 누락/무효", e);
-                                    return;
-                                  }
-                                  sendMessage("ZOOM_TO_ENTITY", { handle: e?.handle, bbox: { x1: bb.x1, y1: bb.y1, x2: bb.x2, y2: bb.y2 } });
-                                }}
-                                onApproveAll={() => approve("ALL")}
-                                onRejectAll={() => reject("ALL")}
-                              />
-                            )}
-                          </div>
-                          <div
-                            className="shrink-0"
-                            style={{ borderTop: `1px solid ${C.border}` }}
-                          >
-                            {reviewing && (
-                              <div className="px-3 pt-2 pb-1" aria-live="polite">
-                                <ChatStatusStrip agentName={agent} />
-                              </div>
-                            )}
-                            {agent !== "자유질의" && (
-                              <div className="px-3 pt-2">
-                                <button
-                                  type="button"
-                                  onClick={() => void startReview()}
-                                  disabled={reviewing}
-                                  className="w-full py-1.5 rounded text-[12px] font-medium transition-all"
-                  )}
-                                {agent !== "자유질의" && (
-                                  <button
-                                    onClick={startReview}
-                                    disabled={reviewing}
-                                    className="w-full py-1.5 rounded text-[12px] font-medium transition-all mb-1"
-                                    style={{ border: `1px solid ${reviewing ? C.borderSubtle : C.accent}`, color: reviewing ? C.textMuted : C.accent, background: reviewing ? "transparent" : C.accentDim }}
-                                  >
-                                    {reviewing ? "AI 모델 분석 중..." : activeObjectIds.length > 0 ? `도면 규격 검토 (${activeObjectIds.length}개 객체)` : "도면 규격 검토 (AI)"}
-                                  </button>
-                                )}
-                              </>
-              }
-            >
+                                    )}
+                                    {reviewing && (
+                                      <div className="px-3 pt-2 pb-1" aria-live="polite">
+                                        <ChatStatusStrip agentName={agent} />
+                                      </div>
+                                    )}
+                                    {agent !== "자유질의" && (
+                                      <button
+                                        onClick={startReview}
+                                        disabled={reviewing}
+                                        className="w-full py-1.5 rounded text-[12px] font-medium transition-all mb-1"
+                                        style={{ border: `1px solid ${reviewing ? C.borderSubtle : C.accent}`, color: reviewing ? C.textMuted : C.accent, background: reviewing ? "transparent" : C.accentDim }}
+                                      >
+                                        {reviewing ? "AI 모델 분석 중..." : activeObjectIds.length > 0 ? `도면 규격 검토 (${activeObjectIds.length}개 객체)` : "도면 규격 검토 (AI)"}
+                                      </button>
+                                    )}
+                                  </>
+                                }
+                              >
                             {chat.map((m) => (
                               <ChatBubble key={m.id} msg={m} />
                             ))}

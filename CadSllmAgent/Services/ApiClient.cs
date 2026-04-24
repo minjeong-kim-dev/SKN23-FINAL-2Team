@@ -19,7 +19,7 @@ using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.Models;
 using CadSllmAgent.Extraction;
 using CadSllmAgent.UI;
-using static CadSllmAgent.PipingToolNames;
+using static CadSllmAgent.AgentToolNames;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
@@ -29,7 +29,7 @@ namespace CadSllmAgent.Services
     {
         private static readonly HttpClient _httpClient = new HttpClient
         {
-            BaseAddress = new Uri("http://localhost:8000"),
+            BaseAddress = new Uri(AgentConfig.BackendBaseUrl),
             Timeout = TimeSpan.FromMinutes(5)
         };
 
@@ -56,7 +56,7 @@ namespace CadSllmAgent.Services
         }
 
         /// <summary>엔티티 N개당 1 POST — HTTP/Redis 한도·메모리 보호(전수 도면은 여러 청크로 머지).</summary>
-        public const int ExtractionEntityChunkSize = 800;
+        public const int ExtractionEntityChunkSize = AgentConfig.ExtractionEntityChunkSize;
 
         /// <param name="focusDrawing">DWG에서 부분 추출(선택 스냅샷). 있으면 서버가 S3 풀 JSON과 맞춰 <c>context_mode=full_with_focus</c>로 병합·비교.</param>
         public static async Task SendCadDataAsync(CadDrawingData fullDrawing, CadDrawingData? focusDrawing = null, string domainType = "pipe")
@@ -203,7 +203,7 @@ namespace CadSllmAgent.Services
                         org_id = PluginEntry.OrgId,
                         device_id = PluginEntry.DeviceId,
                         machine_id = PluginEntry.MachineId,
-                        piping_tool = CallReviewAgent,
+                        review_tool = CallReviewAgent,
                         domain_type = domainType,
                         dwg_compare_mode = dwgCompareMode,
                     }

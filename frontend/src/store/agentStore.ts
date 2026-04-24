@@ -81,7 +81,6 @@ interface AgentState {
   extractionMode: ExtractionMode;
   /** CAD_DATA_READY / CAD_ANALYZE_COMPLETE — unmappedLayers는 배관 매핑 미해결 레이어 목록 */
   cadEvent: { sessionId: string; ts: number; unmappedLayers?: string[] } | null;
-  cadEvent: { sessionId: string; ts: number; activeObjectIds: string[] } | null; // 도면 추출 완료 이벤트
   domainMismatch: DomainMismatchInfo | null;
 
   addMessage: (msg: Message) => void;
@@ -99,8 +98,7 @@ interface AgentState {
   setActiveObjectIds: (ids: string[], mode?: ExtractionMode) => void;
   setSelectedSpecIds: (ids: string[]) => void;
   setSelectedTempSpecIds: (ids: string[]) => void;
-  setCadSessionId: (id: string, unmappedLayers?: string[]) => void;
-  setCadSessionId: (sessionId: string, activeObjectIds?: string[]) => void;
+  setCadSessionId: (sessionId: string, unmappedLayers?: string[]) => void;
   setDomainMismatch: (info: DomainMismatchInfo) => void;
   clearDomainMismatch: () => void;
   clearCadUnmapped: () => void;
@@ -181,20 +179,16 @@ export const useAgentStore = create<AgentState>((set) => ({
     set({ activeObjectIds: ids, ...(mode != null ? { extractionMode: mode } : {}) }),
   setSelectedSpecIds: (ids) => set({ selectedSpecIds: ids }),
   setSelectedTempSpecIds: (ids) => set({ selectedTempSpecIds: ids }),
-  setCadSessionId: (id, unmappedLayers) =>
+  setCadSessionId: (sessionId, unmappedLayers) =>
     set({
       cadEvent: {
-        sessionId: id,
+        sessionId,
         ts: Date.now(),
         ...(unmappedLayers != null && unmappedLayers.length > 0
           ? { unmappedLayers: [...unmappedLayers] }
           : {}),
       },
     }),
-  setCadSessionId: (sessionId, activeObjectIds = []) => set((state) => ({
-    cadEvent: { sessionId, ts: Date.now(), activeObjectIds },
-    activeObjectIds: activeObjectIds.length > 0 ? activeObjectIds : state.activeObjectIds,
-  })),
   setDomainMismatch: (info) => set({ domainMismatch: info, isAnalyzing: false }),
   clearDomainMismatch: () => set({ domainMismatch: null }),
   clearCadUnmapped: () =>
