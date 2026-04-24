@@ -15,7 +15,7 @@ import logging
 import re
 from functools import lru_cache
 from sqlalchemy import select, text
-from langchain.tools import tool
+from langchain_core.tools import tool
 from backend.core.database import SessionLocal
 from backend.models.schema import DocumentChunk, MappingRule, StandardTerm
 from backend.services.vector_service import get_embedding, rerank_chunks, hybrid_search_permanent_chunks

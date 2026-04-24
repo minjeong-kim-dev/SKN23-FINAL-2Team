@@ -33,6 +33,41 @@ from backend.services.agents.common.multi_object_mapper import (
 )
 from backend.services.agents.electric.schemas import ELECTRIC_SUB_AGENT_TOOLS
 from backend.services.agents.electric.sub.mapping import MappingAgent
+from backend.services.agents.electric.sub.topology import TopologyBuilder
+from backend.services.agents.electric.sub.law.interpreter import InterpreterAgent
+from backend.services.agents.electric.sub.law.evaluator import EvaluatorAgent
+from backend.services.agents.electric.sub.drawing import DrawingAgent
+
+from backend.services.agents.electric.sub.retrieval.search import SearchAgent
+from backend.services.agents.electric.sub.retrieval.reranker import RerankerAgent
+from backend.services.agents.electric.sub.modification.planner import PlannerAgent
+from backend.services.agents.electric.sub.modification.solver import SolverAgent
+from backend.services.payload_service import should_preserve_full_entities
+
+logger = logging.getLogger(__name__)
+
+state_manager = RedisStateManager()
+audit_logger = SystemAuditLogger()
+
+mapping_agent = MappingAgent()
+topology_builder = TopologyBuilder()
+search_agent = SearchAgent(db=None)
+reranker_agent = RerankerAgent()
+interpreter_agent = InterpreterAgent()
+evaluator_agent = EvaluatorAgent()
+planner_agent = PlannerAgent()
+drawing_agent = DrawingAgent()
+
+use_sllm = getattr(settings, "USE_SLLM", False)
+model_name = settings.LLM_MODEL_NAME if use_sllm else settings.OPENAI_MODEL_NAME
+api_val = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
+base_url_val = settings.LLM_ENDPOINT_URL if use_sllm else None
+
+llm = ChatOpenAI(
+    model=model_name,
+    temperature=0,
+    api_key=api_val,
+    base_url=base_url_val,
 from backend.services.agents.electric.workflow_handler import ElectricWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS

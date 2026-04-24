@@ -59,6 +59,68 @@ class ParserAgent:
     # C# 엔티티 최소 필수 필드 (handle + type 만 요구)
     _REQUIRED = {"handle", "type"}
 
+    def _item_to_parsed_element(
+        self,
+        item: Any,
+        term_map: dict[str, str],
+        entity_type_map: dict[str, str],
+    ) -> dict | None:
+        if not isinstance(item, dict) or not self._REQUIRED.issubset(item.keys()):
+            return None
+        handle = str(item["handle"])
+        raw_type = str(item["type"])
+        layer = str(item.get("layer", ""))
+        attrs = item.get("attributes") or {}
+        equipment_id = str(attrs.get("TAG_NAME") or handle)
+        block_name = str(item.get("block_name") or "")
+        resolved_type = (
+            term_map.get(block_name)
+            or term_map.get(layer)
+            or entity_type_map.get(raw_type.upper())
+            or raw_type
+        )
+        position = (
+            item.get("center")
+            or item.get("insert_point")
+            or item.get("start")
+            or self._bbox_center(item.get("bbox"))
+            or {"x": 0.0, "y": 0.0}
+        )
+        diameter_mm = (
+            self._to_float(item.get("diameter"))
+            or self._to_float(item.get("radius", 0)) * 2
+            or self._parse_dn_size(attrs.get("SIZE", ""))
+        )
+        pressure_mpa = self._to_float(attrs.get("PRESSURE") or item.get("pressure", 0))
+        slope_pct = self._to_float(attrs.get("SLOPE") or item.get("slope", 0))
+        material = str(
+            item.get("material")
+            or attrs.get("MATERIAL")
+            or attrs.get("MAT")
+            or "UNKNOWN"
+        )
+        out_el: dict[str, Any] = {
+            "id": equipment_id,
+            "handle": handle,
+            "type": resolved_type,
+            "raw_type": raw_type,
+            "layer": layer,
+            "position": position,
+            "diameter_mm": diameter_mm,
+            "pressure_mpa": pressure_mpa,
+            "slope_pct": slope_pct,
+            "material": material,
+            "attributes": attrs,
+        }
+        for k in ("start", "end", "bbox"):
+            if k in item:
+                out_el[k] = item[k]
+                
+        lr = item.get("layer_role")
+        if lr is not None:
+            out_el["layer_role"] = lr
+        return out_el
+
     def parse(self, layout_data: str | dict, mapping_table: dict | None = None) -> dict:
         """
         원시 도면 데이터를 받아 정규화된 요소 목록을 반환합니다.
@@ -106,99 +168,61 @@ class ParserAgent:
         term_map: dict[str, str] = (mapping_table or {}).get("term_map", {})
         entity_type_map: dict[str, str] = (mapping_table or {}).get("entity_type_map", {})
 
-        # C# 형식("entities") 과 내부 형식("elements") 모두 허용
-        raw_entities: list = data.get("entities") or data.get("elements") or []
+        # 건축/배관 분리 스키마(piping_split_v1): mep_review·arch_reference
+        arch_raw: list = []
+        layer_role_stats = None
+        if isinstance(data, dict):
+            layer_role_stats = data.get("layer_role_stats")
+            if isinstance(data.get("mep_review"), dict):
+                raw_entities = data["mep_review"].get("entities") or []
+            else:
+                raw_entities = data.get("entities") or data.get("elements") or []
+            if isinstance(data.get("arch_reference"), dict):
+                arch_raw = data["arch_reference"].get("entities") or []
+        else:
+            raw_entities = []
+
+        if not raw_entities:
+            raw_entities = data.get("entities") or data.get("elements") or [] if isinstance(data, dict) else []
+
         _log = logging.getLogger(__name__)
         if settings.CAD_JSON_DEBUG:
             _log.info(
-                "[ParserAgent] layout top-level keys=%s entities_or_elements=%s",
+                "[ParserAgent] layout top-level keys=%s mep_entities=%s arch_entities=%s",
                 list(data.keys()) if isinstance(data, dict) else type(data).__name__,
                 len(raw_entities),
+                len(arch_raw),
             )
 
         parsed: list[dict] = []
         skipped_no_required = 0
         for item in raw_entities:
-            if not isinstance(item, dict):
+            el = self._item_to_parsed_element(item, term_map, entity_type_map)
+            if el is None:
                 skipped_no_required += 1
-                continue
-            if not self._REQUIRED.issubset(item.keys()):
-                skipped_no_required += 1
-                if settings.CAD_JSON_DEBUG:
+                if (
+                    settings.CAD_JSON_DEBUG
+                    and isinstance(item, dict)
+                    and not self._REQUIRED.issubset(item.keys())
+                ):
                     _log.info(
                         "[ParserAgent] skip entity (need handle+type) keys=%s",
                         list(item.keys())[:24],
                     )
                 continue
+            parsed.append(el)
 
-            handle   = str(item["handle"])
-            raw_type = str(item["type"])
-            layer    = str(item.get("layer", ""))
-            attrs    = item.get("attributes") or {}
-
-            # ── equipment_id: TAG_NAME 속성 우선, 없으면 handle ──────────────
-            equipment_id = str(attrs.get("TAG_NAME") or handle)
-
-            # ── 전문 용어 변환 우선순위:
-            #    block_name > layer > raw_type (entity_type_map) > raw_type 그대로
-            block_name = str(item.get("block_name") or "")
-            resolved_type = (
-                term_map.get(block_name)
-                or term_map.get(layer)
-                or entity_type_map.get(raw_type.upper())
-                or raw_type
-            )
-
-            # ── position 파생 (타입별 우선순위) ─────────────────────────────
-            position = (
-                item.get("center")          # CIRCLE / ARC / ELLIPSE
-                or item.get("insert_point") # BLOCK / MTEXT / TEXT
-                or item.get("start")        # LINE / MLEADER
-                or self._bbox_center(item.get("bbox"))  # 공통 fallback
-                or {"x": 0.0, "y": 0.0}
-            )
-
-            # ── diameter 파생 ────────────────────────────────────────────────
-            diameter_mm = (
-                self._to_float(item.get("diameter"))            # CIRCLE 직접 값
-                or self._to_float(item.get("radius", 0)) * 2   # ARC / CIRCLE radius
-                or self._parse_dn_size(attrs.get("SIZE", ""))   # BLOCK 속성 "DN50" 등
-            )
-
-            # ── pressure / slope ─────────────────────────────────────────────
-            pressure_mpa = self._to_float(
-                attrs.get("PRESSURE") or item.get("pressure", 0)
-            )
-            slope_pct = self._to_float(
-                attrs.get("SLOPE") or item.get("slope", 0)
-            )
-
-            # ── material ─────────────────────────────────────────────────────
-            material = str(
-                item.get("material")
-                or attrs.get("MATERIAL")
-                or attrs.get("MAT")
-                or "UNKNOWN"
-            )
-
-            parsed.append({
-                "id":           equipment_id,
-                "handle":       handle,
-                "type":         resolved_type,
-                "raw_type":     raw_type,
-                "layer":        layer,
-                "position":     position,
-                "diameter_mm":  diameter_mm,
-                "pressure_mpa": pressure_mpa,
-                "slope_pct":    slope_pct,
-                "material":     material,
-                "attributes":   attrs,
-            })
+        arch_parsed: list[dict] = []
+        for item in arch_raw:
+            el = self._item_to_parsed_element(item, term_map, entity_type_map)
+            if el is not None:
+                arch_parsed.append(el)
 
         if settings.CAD_JSON_DEBUG:
             _log.info(
-                "[ParserAgent] parsed=%s skipped_missing_handle_type=%s",
+                "[ParserAgent] parsed=%s arch_parsed=%s skipped_missing=%s",
                 len(parsed),
+                len(arch_parsed),
                 skipped_no_required,
             )
             for i, el in enumerate(parsed[:3]):
@@ -215,7 +239,22 @@ class ParserAgent:
                     ak,
                 )
 
-        return {"elements": parsed}
+        out: dict[str, Any] = {"elements": parsed}
+        if arch_parsed:
+            out["arch_elements"] = arch_parsed
+        if layer_role_stats is not None:
+            out["layer_role_stats"] = layer_role_stats
+        if isinstance(data, dict):
+            lr = data.get("layer_roles")
+            if isinstance(lr, dict) and lr:
+                out["layer_roles"] = lr
+            li = data.get("layers_indexed")
+            if isinstance(li, list) and li:
+                out["layers_indexed"] = li
+            sp = data.get("spatial_hints")
+            if isinstance(sp, dict) and sp:
+                out["spatial_hints"] = sp
+        return out
 
     # ── 다중 객체 매핑 (공통 모듈 활용) ─────────────────────────────────────
 

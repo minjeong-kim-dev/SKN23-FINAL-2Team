@@ -11,7 +11,9 @@ Modification History :
     - 2026-04-17 (김지우) : _sparse_score_subquery함수에 대해 상수 관리로 변경 (가독성 위함)
     - 2026-04-18 (김지우) : local_files_only=True 추가 (모델 로컬 저장소 사용)
     - 2026-04-20 (김지우) : Reranker → Qwen3-Reranker-0.6B 교체 (CUDA 우선, CPU 폴백)
+    - 2026-04-24 : Qwen3 로컬 models/·QWEN3_RERANKER_LOCAL_PATH·RERANKER_HF_OFFLINE
 """
+import contextlib
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -19,12 +21,16 @@ os.environ["TRANSFORMERS_OFFLINE"] = "1"
 import asyncio
 import logging
 import threading
+from pathlib import Path
+
 import torch
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from FlagEmbedding import BGEM3FlagModel
 from transformers import AutoTokenizer, AutoModelForCausalLM
-from backend.models.schema import TempDocumentChunk, DocumentChunk
+
+from backend.core.config import settings
+from backend.models.schema import DocumentChunk, TempDocumentChunk
 
 # ──────────────────────────────────────────────
 # 디바이스 선택
@@ -51,25 +57,79 @@ embedding_model = BGEM3FlagModel(
 # ──────────────────────────────────────────────
 # Qwen3-Reranker (생성형 Yes/No 리랭커)
 # ──────────────────────────────────────────────
-_RERANKER_MODEL_ID   = "Qwen/Qwen3-Reranker-0.6B"
-_RERANKER_MAX_LEN    = 4096
-_RERANKER_SYSTEM     = (
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_RERANKER_MODEL_ID = "Qwen/Qwen3-Reranker-0.6B"
+_RERANKER_MAX_LEN = 4096
+_RERANKER_SYSTEM = (
     "Judge whether the Document is relevant to the Query. "
     "Reply 'yes' if relevant, 'no' if not."
 )
 
+
+def _resolve_qwen_reranker_ref() -> tuple[str, bool]:
+    """
+    (model_id_or_path, local_files_only)
+    1) QWEN3_RERANKER_LOCAL_PATH 가 유효한 디렉터리면 그 경로
+    2) <프로젝트>/models/Qwen__Qwen3-Reranker-0.6B 가 있으면 사용 (gitignore된 로컬 가중치)
+    3) 아니면 HF id — RERANKER_HF_OFFLINE True면 캐시만, False면 허브 다운로드 허용
+    """
+    env_p = (settings.QWEN3_RERANKER_LOCAL_PATH or "").strip()
+    if env_p:
+        p = Path(env_p).expanduser()
+        if p.is_dir():
+            logging.info("[vector_service] Qwen3-Reranker 로컬: %s", p)
+            return str(p), True
+        logging.warning("[vector_service] QWEN3_RERANKER_LOCAL_PATH 가 디렉터리가 아님: %s", p)
+
+    default_dir = _REPO_ROOT / "models" / "Qwen__Qwen3-Reranker-0.6B"
+    if default_dir.is_dir():
+        logging.info("[vector_service] Qwen3-Reranker 로컬(기본): %s", default_dir)
+        return str(default_dir), True
+
+    lfo = bool(settings.RERANKER_HF_OFFLINE)
+    logging.info(
+        "[vector_service] Qwen3-Reranker HF id=%s local_files_only=%s",
+        _RERANKER_MODEL_ID,
+        lfo,
+    )
+    return _RERANKER_MODEL_ID, lfo
+
+
+@contextlib.contextmanager
+def _reranker_load_env():
+    """RERANKER_HF_OFFLINE=False 이면 모듈 전역 OFFLINE 을 잠시 해제해 허브에서 받을 수 있게 함."""
+    if settings.RERANKER_HF_OFFLINE:
+        yield
+        return
+    keys = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+    saved = {k: os.environ.get(k) for k in keys}
+    for k in keys:
+        os.environ.pop(k, None)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 class _Qwen3Reranker:
     """FlagReranker와 동일한 compute_score() 인터페이스를 제공하는 Qwen3 래퍼."""
 
-    def __init__(self, model_id: str, device: str):
+    def __init__(self, model_id: str, device: str, *, local_files_only: bool = True):
         dtype = torch.float16 if device == "cuda" else torch.float32
-        self.device    = device
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_id, padding_side="left", local_files_only=True
-        )
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_id, torch_dtype=dtype, local_files_only=True
-        ).to(device).eval()
+        self.device = device
+        with _reranker_load_env():
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                model_id, padding_side="left", local_files_only=local_files_only,
+                trust_remote_code=True,
+            )
+            self.model = AutoModelForCausalLM.from_pretrained(
+                model_id, torch_dtype=dtype, local_files_only=local_files_only,
+                trust_remote_code=True,
+            ).to(device).eval()
         # 정답 토큰 ID (단어 단위 마지막 토큰)
         self._yes_id = self.tokenizer("yes", add_special_tokens=False)["input_ids"][-1]
         self._no_id  = self.tokenizer("no",  add_special_tokens=False)["input_ids"][-1]
@@ -102,8 +162,14 @@ class _Qwen3Reranker:
 
 def _load_reranker() -> _Qwen3Reranker | None:
     try:
-        r = _Qwen3Reranker(_RERANKER_MODEL_ID, _device)
-        logging.info("[vector_service] Qwen3-Reranker 로드 완료 (device=%s)", _device)
+        ref, lfo = _resolve_qwen_reranker_ref()
+        r = _Qwen3Reranker(ref, _device, local_files_only=lfo)
+        logging.info(
+            "[vector_service] Qwen3-Reranker 로드 완료 ref=%s local_files_only=%s device=%s",
+            ref,
+            lfo,
+            _device,
+        )
         return r
     except Exception as e:
         logging.warning("[vector_service] Qwen3-Reranker 로드 실패, rerank 비활성화: %s", e)

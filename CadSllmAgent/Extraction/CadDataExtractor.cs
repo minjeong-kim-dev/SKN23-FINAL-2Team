@@ -74,6 +74,41 @@ namespace CadSllmAgent.Extraction
             "SPLINE", "ELLIPSE", "SOLID", "HATCH", "MLEADER"
         };
 
+        // 도메인 인식 추출 우선순위 — 배관(MEP) 레이어와 건축(A-/S-) 레이어를 구분해
+        // 캡 적용 시 중요 엔티티가 먼저 선택되도록 점수화.
+        //   Priority 0(최고) — MEP/배관 레이어 BLOCK (장비, 부속)
+        //   Priority 1       — MEP/배관 레이어 기하 (LINE, ARC, CIRCLE, POLYLINE)
+        //   Priority 2       — 건축(A-/S-) 레이어 기하 (벽, 슬라브 기준선)
+        //   Priority 3       — 기타 레이어 기하
+        //   Priority 4       — TEXT/MTEXT/MLEADER (보조 정보)
+        //   Priority 5(최저) — DIMENSION/HATCH/SOLID (치수·해치)
+        private static readonly System.Text.RegularExpressions.Regex _archPrefixRe =
+            new(@"^(A-|S-)", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        private static readonly System.Text.RegularExpressions.Regex _mepHintRe =
+            new(@"(^L\d+|GAS|PIPE|PIPING|MEP|HVAC|SPRINK|CWS|HWS|CWR|HWR|DRAIN|VAV|CHW|HOT|COLD|FW|RISER|VALVE|MANHOLE|DUCT|PUMP|PFW|HFG|FIRE|FM-|FP-|ELEC-F)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        private static int GetExtractionPriority(string entityType, string layerName)
+        {
+            bool isMep  = _mepHintRe.IsMatch(layerName ?? "");
+            bool isArch = !isMep && _archPrefixRe.IsMatch(layerName ?? "");
+
+            return entityType.ToUpperInvariant() switch
+            {
+                "BLOCK" or "INSERT" when isMep  => 0,  // 배관 장비·부속
+                "LINE"   or "ARC"    or "CIRCLE"
+                    or "POLYLINE" when isMep     => 1,  // 배관 기하
+                "LINE"   or "ARC"    or "CIRCLE"
+                    or "POLYLINE" when isArch    => 2,  // 건축 기준선
+                "BLOCK" or "INSERT"              => 3,  // 기타 블록
+                "LINE"   or "ARC"    or "CIRCLE"
+                    or "POLYLINE"                => 3,  // 기타 기하
+                "MTEXT"  or "TEXT"   or "MLEADER" => 4,
+                _                               => 5,  // DIMENSION, HATCH, SOLID 등
+            };
+        }
+
         private static HashSet<string> _cachedSelectionHandles = new(StringComparer.OrdinalIgnoreCase);
         private static bool _eventHooked = false;
 
@@ -102,26 +137,29 @@ namespace CadSllmAgent.Extraction
                 var ed = doc.Editor;
                 PromptSelectionResult res = ed.SelectImplied();
 
-                List<string> broadcast = new List<string>();
-
                 if (res.Status == PromptStatus.OK && res.Value.Count > 0)
                 {
                     _cachedSelectionHandles.Clear();
+                    var broadcast = new List<string>();
                     foreach (ObjectId id in res.Value.GetObjectIds())
                     {
                         var h = id.Handle.ToString();
                         _cachedSelectionHandles.Add(h);
                         broadcast.Add(h);
                     }
-                }
-                else
-                {
-                    // 선택 해제 시 캐시·UI 카운트를 반드시 비움 (이전에 안 지워져 카운트가 고정되던 문제)
-                    _cachedSelectionHandles.Clear();
-                    broadcast.Clear();
+                    _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(broadcast));
+                    return;
                 }
 
-                _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(broadcast));
+                // Implied가 비어 있을 때(ESC 누름 or 빈 도면 클릭)
+                // 기존에는 WebView2 포커스 이슈 때문에 캐시를 유지했으나,
+                // UX상 ESC를 눌렀을 때 프론트엔드도 선택이 풀리는 것이 맞으므로 동기화합니다.
+                if (_cachedSelectionHandles.Count > 0)
+                {
+                    _cachedSelectionHandles.Clear();
+                }
+
+                _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(new List<string>()));
             }
             catch { }
         }
@@ -262,7 +300,7 @@ namespace CadSllmAgent.Extraction
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
 
             var layerCountMap = new Dictionary<string, int>();
-            var rawEntities = new List<(CadEntity ent, double area)>();
+            var rawEntities = new List<(CadEntity ent, double area, int priority)>();
 
             int skippedLayer = 0, skippedArea = 0, errorCount = 0;
 
@@ -289,8 +327,9 @@ namespace CadSllmAgent.Extraction
                         { skippedArea++; continue; }
                     }
                     double area = Math.Max(bboxW, bboxH);
+                    int priority = GetExtractionPriority(cadEnt.Type ?? "", ent.Layer ?? "");
 
-                    rawEntities.Add((cadEnt, area));
+                    rawEntities.Add((cadEnt, area, priority));
                     layerCountMap.TryGetValue(ent.Layer, out int cnt);
                     layerCountMap[ent.Layer] = cnt + 1;
                 }
@@ -306,9 +345,15 @@ namespace CadSllmAgent.Extraction
             }
 
             int cap = maxEntityCount ?? int.MaxValue;
+            // 도메인 인식 정렬: priority 낮을수록(중요도 높음) 먼저, 같은 priority는 면적 큰 순.
+            // cap 없으면(전수) 순서 유지(원본 순서로 커밋).
             IEnumerable<CadEntity> finalEntities = rawEntities.Count <= cap
                 ? rawEntities.Select(t => t.ent)
-                : rawEntities.OrderByDescending(t => t.area).Take(cap).Select(t => t.ent);
+                : rawEntities
+                    .OrderBy(t => t.priority)
+                    .ThenByDescending(t => t.area)
+                    .Take(cap)
+                    .Select(t => t.ent);
 
             foreach (var e in finalEntities) result.Entities.Add(e);
             int skippedCap = Math.Max(0, rawEntities.Count - result.Entities.Count);
@@ -362,9 +407,12 @@ namespace CadSllmAgent.Extraction
             result.EntityCount = result.Entities.Count;
             result.LayerCount = result.Layers.Count;
 
+            int mepCount  = rawEntities.Count(t => t.priority <= 1);
+            int archCount = rawEntities.Count(t => t.priority == 2);
             ed.WriteMessage(
                 $"\n[EXT-01] 추출 완료: {result.EntityCount}개 entity, " +
                 $"{result.LayerCount}개 레이어, {result.DrawingUnit}, {sw.ElapsedMilliseconds}ms\n" +
+                $"  도메인: MEP/배관={mepCount}, 건축(A-/S-)={archCount}, 기타={rawEntities.Count - mepCount - archCount}\n" +
                 $"  제외됨: 레이어OFF={skippedLayer}, 면적미달={skippedArea}, 수량캡={skippedCap}, 오류={errorCount}\n");
 
             return result;

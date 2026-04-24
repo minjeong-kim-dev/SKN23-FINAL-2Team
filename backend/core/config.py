@@ -59,10 +59,24 @@ class Settings(BaseSettings):
 
     # OpenAI 설정 추가 (테스트용)
     OPENAI_API_KEY: str | None = None
-    OPENAI_MODEL_NAME: str = "gpt-4.1-mini"
+    OPENAI_MODEL_NAME: str = "gpt-5.2"
+
+    # 배관 검토: 휴리스틱 unknown 레이어를 MEP 검토 풀에 합칠지(False면 오검↓·누락↑)
+    PIPING_REVIEW_INCLUDE_UNKNOWN: bool = True
+    PIPING_SPATIAL_HINTS_MAX: int = 32
+    NCS_DISCIPLINE_MEP_PREFIX: bool = True
 
     # 도면 JSON 파싱·규정 LLM JSON 응답 디버그 (true 시 INFO 로그에 키/샘플 출력)
     CAD_JSON_DEBUG: bool = False
+
+    # Qwen3-Reranker-0.6B — 비어 있으면 프로젝트 루트 models/Qwen__Qwen3-Reranker-0.6B 를 시도 후 HF id
+    QWEN3_RERANKER_LOCAL_PATH: str | None = None
+    # True: 캐시/로컬 폴만(기본). False: 허브에서 내려받기 허용(로컬 테스트·첫 셋업)
+    RERANKER_HF_OFFLINE: bool = True
+
+    # RAG: 시방 PDF 앞부목·목차 표가 질의어(배관·자재·시공 등)와 잘 겹쳐 상위에만 걸리는 것 완화
+    RAG_FILTER_TOC_HEURISTIC: bool = True
+    RAG_QUERY_PREFETCH_CAP: int = 64
 
     @property
     def REDIS_URL(self) -> str:

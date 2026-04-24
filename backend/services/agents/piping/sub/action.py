@@ -39,9 +39,12 @@ class ActionAgent:
         is_focus_mode = drawing_data.get("context_mode") == "full_with_focus"
 
         if active_ids:
-            # 명시적 선택 핸들 우선
-            selected    = [e for e in all_elements if e.get("handle") in active_ids]
-            surrounding = [e for e in all_elements if e.get("handle") not in active_ids]
+            # handle(CAD 원본) 또는 id(TAG_NAME 우선 → handle 폴백) 둘 다 매칭
+            selected    = [e for e in all_elements
+                           if e.get("handle") in active_ids or e.get("id") in active_ids]
+            selected_keys = {e.get("handle") for e in selected} | {e.get("id") for e in selected}
+            surrounding = [e for e in all_elements
+                           if e.get("handle") not in selected_keys and e.get("id") not in selected_keys]
         elif is_focus_mode:
             # 포커스 영역 전체 대상
             selected    = all_elements
@@ -88,6 +91,14 @@ class ActionAgent:
   * ROTATE: {{"type": "ROTATE", "angle": 각도(도), "base_x": X, "base_y": Y}}
   * SCALE: {{"type": "SCALE", "scale_x": 배율, "base_x": X, "base_y": Y}}
   * DELETE | LINETYPE | LINEWEIGHT | GEOMETRY
+  * BLOCK_REPLACE: {{"type": "BLOCK_REPLACE", "new_block_name": "도면에 로드된 블록명"}}  (심볼·독립블록 규격 상향)
+  * DYNAMIC_BLOCK_PARAM: {{"type": "DYNAMIC_BLOCK_PARAM", "param_name": "AutoCAD동적조회명", "param_value": "값"}}  (C#이 BlockReference의 DynamicBlockReferenceProperty에 직접 반영. 대상이 동적 블록·해당 파라미터가 있을 때)
+
+[수정 강도 — auto_fix.type 기준(생략 시 백엔드가 type으로 추론)]
+  - **속성만(기하 유지)**: LAYER, COLOR, TEXT_*, LINE*, ATTRIBUTE
+  - **이동/회전/블록(원본 entity에 직접, 승인 시 확인)**: **MOVE**, **ROTATE**, **BLOCK_REPLACE**
+  - **동적 블록**: DYNAMIC_BLOCK_PARAM
+  - **원본 유지+제안(AI_PROPOSAL)**: GEOMETRY(좌표 직접), DELETE, **SCALE** 등 — 복잡/위험 기하
 
 [출력 JSON 스키마]
 {{

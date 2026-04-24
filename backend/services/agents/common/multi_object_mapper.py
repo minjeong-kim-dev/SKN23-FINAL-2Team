@@ -213,7 +213,7 @@ async def llm_fallback_resolver(
     try:
         # OpenAI 환경으로 수정
         llm = ChatOpenAI(
-            model="gpt-4o",
+            model=settings.OPENAI_MODEL_NAME,
             temperature=0,
             api_key=settings.OPENAI_API_KEY,
         )

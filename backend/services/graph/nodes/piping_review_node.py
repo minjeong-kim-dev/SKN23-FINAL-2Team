@@ -36,6 +36,10 @@ from backend.services.agents.piping.sub.mapping import MappingAgent
 from backend.services.agents.piping.workflow_handler import PipingWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
+from backend.services.arch_pipe_layer_split import (
+    build_piping_review_layout,
+    entity_layer_role,
+)
 from backend.services.graph.state import (
     AgentState,
     CurrentStep,
@@ -188,55 +192,55 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         "user_request":       message,
     }
 
-    raw_layout = "{}"
+    raw_layout: str | dict = "{}"
     if has_drawing and intent != "answer":
-        # Review 또는 Action인 경우에만 도면 데이터 준비
-        # (Bug 5 fix 포함)
+        # 건축(A-/S-) / 배관(MEP) 분리 — arch는 항상 전체, mep는 포커스·선택 시 축소
         context_mode = drawing_data.get("context_mode")
         focus_entities = (drawing_data.get("focus_extraction") or {}).get("entities")
-
         if context_mode == CONTEXT_MODE_FULL_WITH_FOCUS and focus_entities:
-            focus_drawing = dict(drawing_data)
-            focus_drawing["entities"] = focus_entities
-            raw_layout = json.dumps(focus_drawing, ensure_ascii=False)
+            split = build_piping_review_layout(
+                drawing_data, focus_entities=list(focus_entities or []), org_id=org_id
+            )
         elif active_ids:
-            sel_entities = [e for e in (drawing_data.get("entities") or []) if e.get("handle") in active_ids]
-            if sel_entities:
-                sel_drawing = dict(drawing_data)
-                sel_drawing["entities"] = sel_entities
-                raw_layout = json.dumps(sel_drawing, ensure_ascii=False)
-            else:
-                raw_layout = json.dumps(drawing_data, ensure_ascii=False)
+            split = build_piping_review_layout(drawing_data, active_ids=active_ids, org_id=org_id)
         else:
-            raw_layout = json.dumps(drawing_data, ensure_ascii=False)
+            split = build_piping_review_layout(drawing_data, org_id=org_id)
+        context["layer_role_stats"] = split.get("layer_role_stats") or {}
+        raw_layout = split
+    else:
+        context["layer_role_stats"] = {}
 
     context["raw_layout_data"] = raw_layout
     context["drawing_data"] = drawing_data
 
-    # ── 3. 매핑 로직 (Answer면 생략, Action이면 Fast, Review면 Full) ───────
+    # ── 3+4b. 매핑 로직 (Answer면 생략) — 이름 매핑과 위치 매핑 병렬 실행 ────────
     if has_drawing and intent != "answer":
-        # 4a. 이름 매핑
-        mapper = MappingAgent(org_id=org_id, db=db)
-        mapping_result = mapper.execute(drawing_data)
-        
+        import asyncio as _asyncio
+
+        # Fast mode 결정: Action 요청, 또는 선택 객체 1~49개면 LLM fallback 생략
+        should_fast_map = (intent == "action") or (0 < len(active_ids) < 50)
+        if should_fast_map:
+            print(f"[PipingNode MAP] Fast Mode (intent={intent}, active_n={len(active_ids)}) → LLM fallback 생략")
+
+        session_id = str(state.get("session_id") or "")
+
+        # 이름 매핑(sync, DB 별도 엔진)과 위치 매핑(async LLM)을 병렬로 실행해 대기 시간 단축
+        def _do_name_mapping() -> dict:
+            mapper = MappingAgent(org_id=org_id, db=db)
+            return mapper.execute(drawing_data)
+
+        mapping_result, obj_mappings = await _asyncio.gather(
+            _asyncio.to_thread(_do_name_mapping),
+            _run_object_mapping(drawing_data, session_id, db, fast_mode=should_fast_map),
+        )
+
         context["mapping_table"]   = mapping_result
         context["style_map"]       = mapping_result.get("style_map", {})
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
-        lap_t = _lap("3. 이름 매핑", lap_t)
+        context["object_mapping"]  = obj_mappings
+        lap_t = _lap("3+4b. 이름/위치 매핑 병렬", lap_t)
 
-        # 4b. 위치 매핑 (Branching)
-        should_fast_map = (intent == "action") or (len(active_ids) < 50)
-        if should_fast_map:
-            print(f"[PipingNode MAP] Fast Mode 활성화 (의도={intent}) -> LLM fallback 생략")
-
-        session_id = str(state.get("session_id") or "")
-        context["object_mapping"] = await _run_object_mapping(
-            drawing_data, session_id, db, fast_mode=should_fast_map
-        )
-        lap_t = _lap("4b. 다중객체 위치 매핑", lap_t)
-
-        obj_mappings = context["object_mapping"]
         auto_cnt = sum(1 for m in obj_mappings if m.get("method") == "auto")
         llm_cnt = sum(1 for m in obj_mappings if m.get("method") == "llm_fallback")
         print(f"[PipingNode MAP]  객체 매핑 결과: 총={len(obj_mappings)}쌍 (자동={auto_cnt}, LLM={llm_cnt})")
@@ -353,10 +357,36 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"사용자 의도(라우터): {intent} — review면 전수/위반 분석, action이면 call_action_agent로 선택 객체 수정 검토."
     )
 
+    lrs = context.get("layer_role_stats") or {}
+    arch_n = lrs.get("arch_entities", 0)
+    mep_n = lrs.get("mep_review_entities", 0)
+    aux_n = lrs.get("aux_skipped", 0)
+    split_line = (
+        f"\n\n[레이어 분리(건축↔배관)] arch(건축·구조 A-/S-) 엔티티 {arch_n}개는 참고 기준, "
+        f"배관·검토 대상 mep {mep_n}개(보조 레이어 {aux_n}개는 검토·매핑에서 제외). "
+        f"call_review_agent는 배관(mep) 정합을 검사하고, 건축(arch)과의 이격·관통·층·방화는 arch_reference를 기준으로 판단."
+        if (arch_n or mep_n)
+        else ""
+    )
+    extra_layout = ""
+    rld = context.get("raw_layout_data")
+    if isinstance(rld, dict):
+        pairs = (rld.get("spatial_hints") or {}).get("pairs") or []
+        if pairs:
+            extra_layout += (
+                f"\n[기하 힌트] MEP–건축 bbox 근접 후보 {len(pairs)}개 — "
+                "raw_layout_data.spatial_hints.pairs(도면 좌표, 단위는 drawing_unit). "
+            )
+        lroles = rld.get("layer_roles")
+        if isinstance(lroles, dict) and lroles:
+            extra_layout += f"레이어→역할 요약 {len(lroles)}개 — raw_layout_data.layer_roles."
+
     return (
         f"당신은 20년 경력의 기계설비/배관 전문 엔지니어 AI 에이전트입니다.\n"
         f"{intent_line}\n"
         f"현재 상태: {drawing_status} | {mapping_status} | {pending_status}"
+        f"{split_line}"
+        f"{extra_layout}"
         f"{drawing_id_hint}"
         f"{focus_ctx}"
         f"{equipment_hint}"
@@ -896,11 +926,13 @@ async def _run_object_mapping(
         e for e in raw_entities
         if e.get("type") in ("TEXT", "MTEXT")
         and not _is_ignored_layer(str(e.get("layer", "")))
+        and entity_layer_role(e) != "arch"
     ]
     block_entities = [
         e for e in raw_entities
         if e.get("type") == "BLOCK"
         and not _is_ignored_layer(str(e.get("layer", "")))
+        and entity_layer_role(e) != "arch"
     ]
 
     if not text_entities or not block_entities:
@@ -951,6 +983,11 @@ async def _run_object_mapping(
     import asyncio
 
     _LLM_CONCURRENCY = 8
+    # 전수 검토 시 도면 엔티티가 많으면 모호 매핑 LLM fallback을 건너뜀 (응답 시간 보호)
+    _MAX_ENTITIES_FOR_LLM_FALLBACK = 300
+    if len(raw_entities) > _MAX_ENTITIES_FOR_LLM_FALLBACK and not fast_mode:
+        print(f"[PipingNode] 4b 대형 도면({len(raw_entities)}개 > {_MAX_ENTITIES_FOR_LLM_FALLBACK}) → LLM fallback 생략(자동 매핑만)")
+        fast_mode = True
 
     async def _resolve_one(
         sem: asyncio.Semaphore,
@@ -1023,15 +1060,24 @@ def _violations_from_action_fixes(fixes: list) -> list[ViolationItem]:
 
 
 def _pending_from_action_fixes(fixes: list) -> list[PendingFix]:
-    """ActionAgent LLM 분석 결과 → PendingFix 형식 변환"""
-    return [
-        {
+    """ActionAgent LLM 분석 결과 → PendingFix 형식 변환 (modification_tier·auto_fix → proposed_fix)"""
+    from backend.services.cad_modification_tiers import infer_modification_tier
+
+    out: list[PendingFix] = []
+    for f in fixes:
+        af = dict(f.get("auto_fix") or {})
+        t = f.get("modification_tier")
+        if t in (1, 2, 3, 4):
+            af["modification_tier"] = int(t)
+        elif "modification_tier" not in af:
+            af["modification_tier"] = infer_modification_tier(af, f.get("action"))
+        act = (f.get("action") or af.get("type") or "")
+        out.append({
             "fix_id":         str(uuid.uuid4()),
             "equipment_id":   f.get("handle", ""),
             "violation_type": f.get("action", "ACTION_REQUIRED"),
-            "action":         f.get("action", ""),
+            "action":         str(act),
             "description":    f.get("reason", ""),
-            "proposed_fix":   f.get("auto_fix") or {},
-        }
-        for f in fixes
-    ]
+            "proposed_fix":   af,
+        })
+    return out

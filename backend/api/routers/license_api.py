@@ -77,13 +77,35 @@ async def _upsert_device(
 
     if row:
         device_id = str(row["id"])
-        await db.execute(
-            text(
-                "UPDATE devices SET last_seen = NOW(), hostname = :h, os_user = :u "
-                "WHERE id = CAST(:did AS uuid)"
-            ),
-            {"h": hostname, "u": os_user, "did": device_id},
-        )
+        # hostname / os_user 를 NULL 로 덮어쓰지 않음(요청에 빠지면 None → 기존 행 보존)
+        h = (hostname or "").strip() or None
+        u = (os_user or "").strip() or None
+        if h and u:
+            await db.execute(
+                text(
+                    "UPDATE devices SET last_seen = NOW(), hostname = :h, os_user = :u, "
+                    "display_name = :dn WHERE id = CAST(:did AS uuid)"
+                ),
+                {"h": h, "u": u, "dn": h, "did": device_id},
+            )
+        elif h:
+            await db.execute(
+                text(
+                    "UPDATE devices SET last_seen = NOW(), hostname = :h, display_name = :dn "
+                    "WHERE id = CAST(:did AS uuid)"
+                ),
+                {"h": h, "dn": h, "did": device_id},
+            )
+        elif u:
+            await db.execute(
+                text("UPDATE devices SET last_seen = NOW(), os_user = :u WHERE id = CAST(:did AS uuid)"),
+                {"u": u, "did": device_id},
+            )
+        else:
+            await db.execute(
+                text("UPDATE devices SET last_seen = NOW() WHERE id = CAST(:did AS uuid)"),
+                {"did": device_id},
+            )
     else:
         device_id = str(_uuid.uuid4())
         display = hostname or machine_id
@@ -232,10 +254,16 @@ async def list_devices(org_id: str, db: AsyncSession = Depends(get_db)):
         for r in rows:
             fs = r["first_seen"]
             ls = r["last_seen"]
+            mid = (r["machine_id"] or "").strip()
+            label = (r["display_name"] or r["hostname"] or "").strip()
+            if not label and mid:
+                label = f"PC-{mid[:8]}"
+            if not label:
+                label = "알 수 없음"
             devices.append({
                 "id":           str(r["id"]),
-                "machine_id":   r["machine_id"] or "",
-                "display_name": r["display_name"] or r["hostname"] or "알 수 없음",
+                "machine_id":   mid,
+                "display_name": label,
                 "hostname":     r["hostname"]  or "",
                 "os_user":      r["os_user"]   or "",
                 "is_active":    r["is_active"],

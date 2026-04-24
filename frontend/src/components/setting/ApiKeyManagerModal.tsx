@@ -16,7 +16,7 @@
  *   - 2026-04-20 : MACHINE_INFO 수신 + 실 API 연동 + 디바이스 목록 실 DB 조회로 전환
  */
 
-import React78, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback } from "react";
 import {
   Key,
   Eye,
@@ -30,7 +30,8 @@ import {
   RefreshCw,
 } from "lucide-react";
 
-const API_BASE = "http://localhost:8000/api/v1";
+// VITE_API_BASE_URL 환경변수로 EC2/원격 서버 URL 주입 가능. 기본값 localhost:8000
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") || "http://localhost:8000") + "/api/v1";
 
 // ── AutoCAD 다크 테마 팔레트 ──────────────────────────────────────────────
 const T = {
@@ -232,9 +233,17 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           api_key: apiKey.trim(),
-          machine_id: machineInfo.machine_id || undefined,
-          hostname: machineInfo.hostname || undefined,
-          os_user: machineInfo.os_user || undefined,
+          machine_id:
+            machineInfo.machine_id ||
+            localStorage.getItem("skn23_machine_id") ||
+            undefined,
+          // 빈 문자열이면 키 생략(서버가 이전 NULL 덮기) — 값이 있을 때만 전송
+          hostname:
+            machineInfo.hostname ||
+            localStorage.getItem("skn23_hostname") ||
+            undefined,
+          os_user:
+            machineInfo.os_user || localStorage.getItem("skn23_os_user") || undefined,
         }),
       });
 
