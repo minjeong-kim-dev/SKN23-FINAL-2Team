@@ -28,7 +28,14 @@ class RevisionAgent:
         return fixes
 
     def _dispatch(self, v_type: str, violation: dict, current: dict) -> dict:
-        action = _VIOLATION_ACTION_MAP.get(v_type, RevisionAction.MANUAL_REVIEW)
+        # 직접 조회 → str,Enum이므로 소문자 값이면 일치. LLM이 대/소문자를 섞을 경우를 위해 lower 폴백
+        action = _VIOLATION_ACTION_MAP.get(v_type)
+        if action is None:
+            normalized = str(v_type or "").lower().strip()
+            action = next(
+                (val for key, val in _VIOLATION_ACTION_MAP.items() if str(key).lower() == normalized),
+                RevisionAction.MANUAL_REVIEW,
+            )
 
         handlers = {
             RevisionAction.CHANGE_CABLE_SIZE: self._change_cable_size,

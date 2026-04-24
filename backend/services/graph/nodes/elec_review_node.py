@@ -33,41 +33,8 @@ from backend.services.agents.common.multi_object_mapper import (
 )
 from backend.services.agents.elec.schemas import ELEC_SUB_AGENT_TOOLS
 from backend.services.agents.elec.sub.mapping import MappingAgent
-from backend.services.agents.elec.sub.topology import TopologyBuilder
-from backend.services.agents.elec.sub.law.interpreter import InterpreterAgent
-from backend.services.agents.elec.sub.law.evaluator import EvaluatorAgent
-from backend.services.agents.elec.sub.drawing import DrawingAgent
-
-from backend.services.agents.elec.sub.retrieval.search import SearchAgent
-from backend.services.agents.elec.sub.retrieval.reranker import RerankerAgent
-from backend.services.agents.elec.sub.modification.planner import PlannerAgent
-from backend.services.agents.elec.sub.modification.solver import SolverAgent
 from backend.services.payload_service import should_preserve_full_entities
 
-logger = logging.getLogger(__name__)
-
-state_manager = RedisStateManager()
-audit_logger = SystemAuditLogger()
-
-mapping_agent = MappingAgent()
-topology_builder = TopologyBuilder()
-search_agent = SearchAgent(db=None)
-reranker_agent = RerankerAgent()
-interpreter_agent = InterpreterAgent()
-evaluator_agent = EvaluatorAgent()
-planner_agent = PlannerAgent()
-drawing_agent = DrawingAgent()
-
-use_sllm = getattr(settings, "USE_SLLM", False)
-model_name = settings.LLM_MODEL_NAME if use_sllm else settings.OPENAI_MODEL_NAME
-api_val = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
-base_url_val = settings.LLM_ENDPOINT_URL if use_sllm else None
-
-llm = ChatOpenAI(
-    model=model_name,
-    temperature=0,
-    api_key=api_val,
-    base_url=base_url_val,
 from backend.services.agents.elec.workflow_handler import ElecWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
@@ -79,6 +46,8 @@ from backend.services.graph.state import (
     ReviewResult,
     ViolationItem,
 )
+
+logger = logging.getLogger(__name__)
 
 # 전기 도메인 레이어 보너스 설정 (L4=전기 블록, TEX=전기 주석 텍스트)
 _PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
@@ -520,7 +489,6 @@ def _lines_to_bullet_block(p: str) -> str:
             out.append(f"- **{m5.group(1)}** {m5.group(2).strip()}")
             continue
         out.append(t)
-    # 빈 행이 과하면 정리
     return "\n".join(out)
 
 

@@ -57,8 +57,22 @@ namespace CadSllmAgent.Services
                 switch (action)
                 {
                     case "EXTRACT_DATA": // 백엔드에서 데이터 추출을 원격으로 요청할 경우
-                        HandleExtractData(ed);
+                    {
+                        string extractDomain = "pipe";
+                        if (root.TryGetProperty("payload", out var epayload)
+                            && epayload.TryGetProperty("domain", out var dProp)
+                            && dProp.ValueKind == JsonValueKind.String)
+                        {
+                            extractDomain = dProp.GetString() ?? "pipe";
+                        }
+                        else if (root.TryGetProperty("domain", out var dTop)
+                            && dTop.ValueKind == JsonValueKind.String)
+                        {
+                            extractDomain = dTop.GetString() ?? "pipe";
+                        }
+                        HandleExtractData(ed, extractDomain);
                         break;
+                    }
 
                     case "REVIEW_RESULT": // 파이썬 AI의 검토 결과 수신
                         HandleReviewResult(root, ed);
@@ -94,23 +108,23 @@ namespace CadSllmAgent.Services
             }
         }
 
-        private static void HandleExtractData(Editor? ed)
+        private static void HandleExtractData(Editor? ed, string domainType = "pipe")
         {
             try
             {
                 // 전체 도면은 항상 추출. 선택이 있으면 같은 요청에 선택 구간 스냅샷을 추가로 실어
                 // 서버/LLM이 전체 맥락과 관심 영역을 함께 보도록 함.
-                ed?.WriteMessage("\n[CAD-Agent] 도면 전체 추출 중... (선택이 있으면 해당 구간 스냅샷도 함께 전송)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] 도면 전체 추출 중... 도메인={domainType} (선택이 있으면 해당 구간 스냅샷도 함께 전송)\n");
                 var focus = CadDataExtractor.ExtractSelected();
                 var full = CadDataExtractor.Extract(maxEntityCount: null);
                 if (focus != null && focus.EntityCount > 0)
                 {
                     ed?.WriteMessage($"[CAD-Agent] 선택 스냅샷: {focus.EntityCount}개 엔티티 (전체 {full.EntityCount}개와 병행 전송)\n");
-                    _ = ApiClient.SendCadDataAsync(full, focus);
+                    _ = ApiClient.SendCadDataAsync(full, focus, domainType);
                 }
                 else
                 {
-                    _ = ApiClient.SendCadDataAsync(full, null);
+                    _ = ApiClient.SendCadDataAsync(full, null, domainType);
                 }
             }
             catch (Exception ex)

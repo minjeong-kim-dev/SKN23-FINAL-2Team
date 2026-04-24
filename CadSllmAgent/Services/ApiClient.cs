@@ -19,7 +19,6 @@ using Autodesk.AutoCAD.ApplicationServices;
 using CadSllmAgent.Models;
 using CadSllmAgent.Extraction;
 using CadSllmAgent.UI;
-using static CadSllmAgent.AgentToolNames;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
@@ -80,6 +79,7 @@ namespace CadSllmAgent.Services
             var all = fullDrawing.Entities ?? new List<CadEntity>();
             int total = (int)Math.Ceiling(all.Count / (double)ExtractionEntityChunkSize);
             CadDrawingData? focus0 = focusDrawing;
+
             if (focus0 != null && focus0.EntityCount > ExtractionEntityChunkSize)
             {
                 ed?.WriteMessage(
@@ -126,7 +126,7 @@ namespace CadSllmAgent.Services
                     org_id = PluginEntry.OrgId,
                     device_id = PluginEntry.DeviceId,
                     machine_id = PluginEntry.MachineId,
-                    piping_tool = CallReviewAgent,
+                    review_tool = "call_review_agent", // 문자열 하드코딩으로 변경 (오류 해결)
                     domain_type = domainType,
                     dwg_compare_mode = dwgCompareMode,
                     extraction_chunk = new { index = i, count = total },
@@ -203,7 +203,7 @@ namespace CadSllmAgent.Services
                         org_id = PluginEntry.OrgId,
                         device_id = PluginEntry.DeviceId,
                         machine_id = PluginEntry.MachineId,
-                        review_tool = CallReviewAgent,
+                        review_tool = "call_review_agent", // 문자열 하드코딩으로 변경 (오류 해결)
                         domain_type = domainType,
                         dwg_compare_mode = dwgCompareMode,
                     }
