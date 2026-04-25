@@ -43,7 +43,7 @@ from backend.services.state_service import (
 )
 from backend.services.memory_service import load_session_memory, update_recent_chat, update_summary_text
 from backend.services.graph.nodes.memory_summary_node import (
-    format_turn_text, split_turns, join_turns, summarize_oldest_turn,
+    format_turn_text, split_turns, join_turns, compress_memory,
     MAX_RECENT_TURNS,
 )
 from langchain_openai import ChatOpenAI
@@ -389,8 +389,7 @@ class AgentService:
                                 api_key=settings.OPENAI_API_KEY,
                                 temperature=0,
                             )
-                            summarized = await summarize_oldest_turn(roll_llm, oldest)
-                            summary_text = f"{summary_text}\n{summarized}".strip() if summary_text else summarized
+                            summary_text = await compress_memory(roll_llm, summary_text, oldest)
 
                         recent_chat = join_turns(turns)
                         await update_recent_chat(db, session_id, recent_chat)

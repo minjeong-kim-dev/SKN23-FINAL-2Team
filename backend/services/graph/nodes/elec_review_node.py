@@ -97,7 +97,39 @@ async def elec_review_node(state: AgentState) -> AgentState:
 # ── 내부 로직 ────────────────────────────────────────────────────────────────
 
 async def _classify_intent(user_message: str) -> str:
-    """사용자 메시지를 분석하여 3대 갈래(answer, review, action)로 분류합니다."""
+    """사용자 메시지를 분석하여 3대 갈래(answer, review, action)로 분류합니다.
+    1단계: 명확한 키워드 → 즉시 반환 (LLM 호출 없음)
+    2단계: 모호한 경우만 LLM 분류
+    """
+    msg = user_message.strip().lower()
+
+    # ── 1단계: 키워드 기반 사전 분류 (LLM 불필요) ─────────────────────────
+    # action 키워드
+    _ACTION_KEYWORDS = (
+        "삭제", "지워", "이동", "옮겨", "수정해", "바꿔", "교체", "변경해줘",
+        "delete", "move", "modify", "fix it", "apply",
+    )
+    if any(k in msg for k in _ACTION_KEYWORDS):
+        return "action"
+
+    # review 키워드
+    _REVIEW_KEYWORDS = (
+        "전수 검토", "전수검토", "도면 검토", "위반 검토", "규정 검토",
+        "전체 검토", "위반 사항", "위반사항", "검토해줘", "분석해줘",
+        "review", "compliance check",
+    )
+    if any(k in msg for k in _REVIEW_KEYWORDS):
+        return "review"
+
+    # answer 키워드 (인사·간단 질문 — LLM 완전 패스)
+    _ANSWER_KEYWORDS = (
+        "안녕", "고마워", "감사", "잘 부탁", "응", "네", "알겠", "좋아",
+        "뭐야", "어떻게", "알려줘", "뭔지", "설명해", "hello", "hi", "thanks",
+    )
+    if any(k in msg for k in _ANSWER_KEYWORDS):
+        return "answer"
+
+    # ── 2단계: 모호한 경우만 LLM 호출 ────────────────────────────────────
     system_prompt = """당신은 전기 설비 AI 라우터입니다. 사용자의 요청을 다음 3가지 중 하나로 분류하세요:
 - answer: 일반적인 질문, 인사, 시방서 조회, 법규 검색 등 (도면 객체 수정/검토가 아닌 경우)
 - review: 도면 전체에 대한 규정 위반 검토, 전수 조사 요청
@@ -110,13 +142,13 @@ async def _classify_intent(user_message: str) -> str:
         {"role": "user", "content": user_message}
     ]
     try:
-        # GPT-4o-mini 등 빠른 모델 사용 (response_format 지원)
         res = await llm_service.generate_answer(messages=messages, response_format={"type": "json_object"})
         if isinstance(res, dict):
             return res.get("intent", "answer")
         return "answer"
     except Exception:
         return "answer"
+
 
 async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
     import time as _time

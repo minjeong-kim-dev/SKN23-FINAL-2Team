@@ -1262,6 +1262,14 @@ function ChatApp() {
           setResolved(new Set());
           setActiveTab("chat");
         }
+        if (msg.action === "CAD_SELECTION_CHANGED") {
+          const ids: string[] = Array.isArray(msg.payload?.active_object_ids)
+            ? msg.payload.active_object_ids
+            : Array.isArray(msg.payload?.handles)
+            ? msg.payload.handles
+            : [];
+          useAgentStore.getState().setActiveObjectIds(ids, "focus");
+        }
       } catch { }
     };
 

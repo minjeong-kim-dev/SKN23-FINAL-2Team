@@ -162,6 +162,13 @@ def normalize_elec_violations(
         else:
             description = reason
 
+        auto_fix = _normalize_auto_fix(
+            v.get("auto_fix_type"), v.get("auto_fix_value")
+        )
+        # LLM이 auto_fix 객체를 직접 반환한 경우도 수용
+        if auto_fix is None and isinstance(v.get("auto_fix"), dict):
+            auto_fix = v["auto_fix"]
+
         result.append({
             "handle": handle,
             "type": entity.get("type", "") if entity else "",
@@ -173,8 +180,8 @@ def normalize_elec_violations(
                 "severity": _infer_severity_from_type(v.get("violation_type", "")),
                 "rule": v.get("reference_rule", ""),
                 "description": description,
-                "suggestion": "",  # 전기 포맷에 suggestion 없음
-                "auto_fix": None,  # 전기 포맷에 auto_fix 없음
+                "suggestion": v.get("suggestion") or v.get("required_value") or "",
+                "auto_fix": auto_fix,
             },
         })
 
