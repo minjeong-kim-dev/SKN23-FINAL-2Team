@@ -314,8 +314,18 @@ async def run_agent_background_task(
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
             cache_key = cad_cache_id or session_id
+            logging.info(
+                "[Agent DEBUG] drawing 조회 시작 — cache_key=%r "
+                "(cad_cache_id=%r, session_id=%r)", cache_key, cad_cache_id, session_id
+            )
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
+                entity_cnt = len(runtime_drawing_data.get("entities") or runtime_drawing_data.get("elements") or [])
+                logging.info(
+                    "[Agent DEBUG] Redis/S3 조회 결과 — cache_key=%r "
+                    "data_keys=%s entities=%d", cache_key,
+                    list(runtime_drawing_data.keys())[:6], entity_cnt
+                )
             if not (runtime_drawing_data.get("focus_extraction") or {}):
                 red_focus = await cad_service.get_focus_drawing(str(cache_key))
                 if red_focus:
@@ -389,8 +399,10 @@ async def run_agent_background_task(
                             logging.info(
                                 f"[DomainClassifier] DOMAIN_MISMATCH 전송 — "
                                 f"{user_kr}({domain}) → {predicted_kr}({predicted_domain})"
+                                f" / 경고만 전송, 사용자 선택 도메인({domain})으로 계속 진행"
                             )
-                            return  # 에이전트 실행 중단, 사용자 확인 대기
+                            # ✅ [버그 수정] 도메인 불일치 경고를 보내되 검토는 계속 진행.
+                            # 이전 코드의 return은 전체 도메인에서 검토가 아예 안 되는 주요 원인이었음.
                 except Exception as clf_err:
                     logging.warning(f"[DomainClassifier] 분류 실패 (무시하고 계속): {clf_err}")
             if entities:
