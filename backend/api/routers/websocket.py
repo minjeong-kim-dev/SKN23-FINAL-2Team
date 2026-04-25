@@ -73,6 +73,10 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                     cad_session_id=cad_session_id,
                 )
 
+                # CRIT-3: 반환값이 str이 아닌 경우(None·dict 등) 방어 처리
+                if not isinstance(ai_response, str):
+                    ai_response = str(ai_response) if ai_response else "응답을 생성하지 못했습니다."
+
                 # 요청한 소켓에만 응답 — payload 신규 포맷 + message 레거시 키 병행
                 await websocket.send_json(
                     make_ws_message("CHAT_RESPONSE", {"message": ai_response})

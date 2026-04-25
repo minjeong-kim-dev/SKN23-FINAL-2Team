@@ -52,7 +52,9 @@ namespace CadSllmAgent.Services
             {
                 using var jsonDoc = JsonDocument.Parse(jsonMessage);
                 JsonElement root = jsonDoc.RootElement;
-                string action = root.GetProperty("action").GetString() ?? "";
+                // CRIT-8: action 필드 없으면 KeyNotFoundException → TryGetProperty로 방어
+                if (!root.TryGetProperty("action", out var actionProp)) return;
+                string action = actionProp.GetString() ?? "";
 
                 switch (action)
                 {
@@ -138,7 +140,12 @@ namespace CadSllmAgent.Services
         {
             try
             {
-                var payload = root.GetProperty("payload");
+                // CRIT-8: GetProperty → TryGetProperty (payload 없으면 KeyNotFoundException 방지)
+                if (!root.TryGetProperty("payload", out var payload))
+                {
+                    CadDebugLog.Warn("HandleReviewResult: payload 필드 없음");
+                    return;
+                }
                 var result = JsonSerializer.Deserialize<ReviewResult>(payload.GetRawText(), _reviewResultJson);
                 if (result == null)
                 {
@@ -153,6 +160,7 @@ namespace CadSllmAgent.Services
                         .Where(ShouldDrawPipeReviewCloud)
                         .ToList();
                 }
+                RevCloudDrawer.RemoveAllCadSllmReviewMarks(); // 재검토 시 이전 구름마크 중첩 방지
                 RevCloudDrawer.DrawAll(_pendingEntities);
                 CadDebugLog.Info($"REVIEW_RESULT entities={_pendingEntities.Count}");
                 ed?.WriteMessage($"\n[CAD-Agent] AI 검토 결과 반영 완료 ({_pendingEntities.Count}건)");
@@ -261,7 +269,8 @@ namespace CadSllmAgent.Services
             if (ed == null) return;
             try
             {
-                var payload = root.GetProperty("payload");
+                // CRIT-8: GetProperty → TryGetProperty
+                if (!root.TryGetProperty("payload", out var payload)) return;
                 string? handle = null;
                 if (payload.TryGetProperty("handle", out var hProp) && hProp.ValueKind == JsonValueKind.String)
                 {

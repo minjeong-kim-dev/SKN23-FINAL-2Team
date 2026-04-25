@@ -19,9 +19,12 @@ class ConnectionManager:
         }
 
     async def connect(self, websocket: WebSocket, client_type: str):
+        # CRIT-2: 허용되지 않은 클라이언트 타입은 accept 전 즉시 거절 → 소켓 누수 방지
+        if client_type not in self.active_connections:
+            await websocket.close(code=1008, reason="Invalid client type")
+            return
         await websocket.accept()
-        if client_type in self.active_connections:
-            self.active_connections[client_type].append(websocket)
+        self.active_connections[client_type].append(websocket)
 
     def disconnect(self, websocket: WebSocket, client_type: str):
         if client_type in self.active_connections:
@@ -29,11 +32,14 @@ class ConnectionManager:
                 self.active_connections[client_type].remove(websocket)
 
     async def send_to_group(self, message: dict, client_type: str):
-        # 메시지 전송 실패 시 리스트에서 자동 제거하여 메모리 누수 방지
-        for connection in self.active_connections.get(client_type, []):
+        # CRIT-1: 순회 중 리스트 수정 금지 → dead 목록 분리 후 일괄 제거
+        dead: list = []
+        for connection in list(self.active_connections.get(client_type, [])):
             try:
                 await connection.send_json(message)
             except Exception:
-                self.disconnect(connection, client_type)
+                dead.append(connection)
+        for conn in dead:
+            self.disconnect(conn, client_type)
 
 manager = ConnectionManager()
