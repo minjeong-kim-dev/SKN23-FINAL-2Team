@@ -323,7 +323,8 @@ const AGENTS = ["전기", "배관", "건축", "소방"] as const;
 function Header({
   agent,
   dwg,
-  onBack,
+  onShowList,
+  onNewChat,
   activeCount = 0,
   onAgentChange,
   forceOpen = false,
@@ -344,13 +345,14 @@ function Header({
       className="relative z-30 flex h-9 shrink-0 items-center gap-2 px-2 sm:px-3"
       style={{ borderBottom: `1px solid ${C.border}`, background: C.panel }}
     >
-      {onBack && (
+      {onShowList && (
         <button
           type="button"
-          onClick={onBack}
-          className="shrink-0 pr-1 text-gray-400 transition-colors hover:text-gray-200"
+          onClick={onShowList}
+          className="shrink-0 rounded px-2 py-0.5 text-[11px] font-medium transition-colors hover:text-gray-200"
+          style={{ color: C.textSub, border: `1px solid ${C.border}` }}
         >
-          ←
+          목록
         </button>
       )}
 
@@ -391,6 +393,17 @@ function Header({
         >
           {dwg}
         </span>
+      )}
+      {onNewChat && (
+        <button
+          type="button"
+          onClick={onNewChat}
+          className="ml-auto shrink-0 flex items-center justify-center w-6 h-6 rounded transition-colors hover:text-gray-200"
+          style={{ color: C.textSub, border: `1px solid ${C.border}` }}
+          title="새 채팅"
+        >
+          +
+        </button>
       )}
 
       {open && (
@@ -1175,19 +1188,31 @@ function ChatApp() {
       }
       setAgent(id);
       setDwg(file);
-      setSessionId("");
       clearReviewUiFully();
-      setMessages([
-        {
-          id: "1",
-          sender: "agent",
-          text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
-          timestamp: new Date().toISOString(),
-        },
-      ]);
       const list = await fetchSessionList(id).catch(() => []);
       setSessions(list);
-      setView("sessions");
+      if (list.length > 0) {
+        const last = list[0];
+        setSessionId(last.id);
+        const dbMessages = await fetchSessionMessages(last.id).catch(() => []);
+        if (dbMessages.length > 0) {
+          setMessages(
+            dbMessages.map((m) => ({
+              id: m.id,
+              ts: new Date(m.created_at).getTime(),
+              sender: m.role === "user" ? "user" : "agent",
+              text: m.content,
+            }))
+          );
+        } else {
+          setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+        }
+        setView("chat");
+      } else {
+        setSessionId("");
+        setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+        setView("sessions");
+      }
     },
     [clearReviewUiFully, setMessages],
   );
@@ -1441,6 +1466,17 @@ function ChatApp() {
     setShowDomainDropdown(true);
   };
 
+  const newSession = async () => {
+    if (!isApiRegistered()) { setShowApiAlert(true); return; }
+    if (!agent || agent === "자유질의") return;
+    const ns = await createSession(agent, dwg);
+    setSessionId(ns.id);
+    setSessions((p) => [ns, ...p]);
+    clearReviewUiFully();
+    setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+    setView("chat");
+  };
+
   const newSessionAndStartReview = async () => {
     if (!isApiRegistered()) { setShowApiAlert(true); return; }
     if (reviewing) return;
@@ -1449,6 +1485,7 @@ function ChatApp() {
     const ns = await createSession(agent, dwg);
     setSessionId(ns.id);
     setSessions((p) => [ns, ...p]);
+    clearReviewUiFully();
     setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
     setView("chat");
     runDrawReviewExtract();
@@ -1639,12 +1676,24 @@ function ChatApp() {
           </div>
           <div className="shrink-0" style={{ borderTop: `1px solid ${C.border}` }}>
             {agent !== "자유질의" && (
-              <div className="px-3 pt-2">
+              <div className="px-3 pt-2 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => void newSession()}
+                  className="flex-1 py-1.5 rounded text-[12px] font-medium transition-all"
+                  style={{
+                    border: `1px solid ${C.border}`,
+                    color: C.textSub,
+                    background: "transparent",
+                  }}
+                >
+                  새 채팅
+                </button>
                 <button
                   type="button"
                   onClick={() => void newSessionAndStartReview()}
                   disabled={reviewing || !isConnected}
-                  className="w-full py-1.5 rounded text-[12px] font-medium transition-all"
+                  className="flex-[2] py-1.5 rounded text-[12px] font-medium transition-all"
                   style={{
                     border: `1px solid ${reviewing || !isConnected ? C.borderSubtle : C.accent}`,
                     color: reviewing || !isConnected ? C.textMuted : C.accent,
@@ -1665,24 +1714,16 @@ function ChatApp() {
           <Header
             agent={agent}
             dwg={dwg}
-            onBack={async () => {
+            onShowList={async () => {
               setView("sessions");
               setSessionId("");
-              clearResults();
-              setResolved(new Set());
-              setMessages([
-                {
-                  id: "welcome",
-                  sender: "agent",
-                  text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
-                },
-              ]);
               clearReviewUiFully();
               if (agent) {
                 const list = await fetchSessionList(agent).catch(() => []);
                 setSessions(list);
               }
             }}
+            onNewChat={() => void newSession()}
             activeCount={activeObjectIds?.length || 0}
             onAgentChange={(id: string) => openAgent(id, dwg)}
             forceOpen={showDomainDropdown}

@@ -232,6 +232,7 @@ async def search_permanent_chunks(
     document_id: str | None = None,
     domain: str | None = None,
     category: str | None = None,
+    doc_name: str | None = None,
     limit: int = 5,
 ) -> list[DocumentChunk]:
     q = select(DocumentChunk)
@@ -241,6 +242,8 @@ async def search_permanent_chunks(
         q = q.where(DocumentChunk.domain == domain)
     if category:
         q = q.where(DocumentChunk.category == category)
+    if doc_name:
+        q = q.where(DocumentChunk.doc_name.ilike(f"%{doc_name}%"))
     q = q.order_by(DocumentChunk.dense_embedding.cosine_distance(query_vector)).limit(limit)
     result = await db.execute(q)
     return result.scalars().all()
@@ -260,9 +263,9 @@ async def search_temp_chunks_lexical(
     """tsvector(키워드) 및 pg_trgm(오타/유사도) 기반 임시 청크 검색"""
     where_clauses = [
         "c.org_id = :org_id",
-        "(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query)",
+        "(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query OR c.doc_name ILIKE :query_like)",
     ]
-    params: dict = {"query": query, "org_id": org_id, "limit": limit}
+    params: dict = {"query": query, "query_like": f"%{query}%", "org_id": org_id, "limit": limit}
 
     if spec_guid:
         where_clauses.append("c.temp_document_id = :spec_guid")
@@ -272,7 +275,8 @@ async def search_temp_chunks_lexical(
     stmt = text(f"""
         SELECT c.id,
                (ts_rank_cd(c.search_vector, websearch_to_tsquery('simple', :query)) +
-                COALESCE(similarity(c.section_id, :query), 0)) AS lexical_score
+                COALESCE(similarity(c.section_id, :query), 0) +
+                CASE WHEN c.doc_name ILIKE :query_like THEN 1.0 ELSE 0.0 END) AS lexical_score
         FROM temp_document_chunks c
         WHERE {where_sql}
         ORDER BY lexical_score DESC
@@ -299,11 +303,12 @@ async def search_permanent_chunks_lexical(
     document_id: str | None = None,
     domain: str | None = None,
     category: str | None = None,
+    doc_name: str | None = None,
     limit: int = 5,
 ) -> list[DocumentChunk]:
     """tsvector(키워드) 및 pg_trgm(오타/유사도) 기반 영구 청크 검색"""
-    where_clauses = ["(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query)"]
-    params: dict = {"query": query, "limit": limit}
+    where_clauses = ["(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query OR c.doc_name ILIKE :query_like)"]
+    params: dict = {"query": query, "query_like": f"%{query}%", "limit": limit}
 
     if document_id:
         where_clauses.append("c.document_id = :document_id")
@@ -314,12 +319,16 @@ async def search_permanent_chunks_lexical(
     if category:
         where_clauses.append("c.category = :category")
         params["category"] = category
+    if doc_name:
+        where_clauses.append("c.doc_name ILIKE :doc_name")
+        params["doc_name"] = f"%{doc_name}%"
 
     where_sql = " AND ".join(where_clauses)
     stmt = text(f"""
         SELECT c.id,
                (ts_rank_cd(c.search_vector, websearch_to_tsquery('simple', :query)) +
-                COALESCE(similarity(c.section_id, :query), 0)) AS lexical_score
+                COALESCE(similarity(c.section_id, :query), 0) +
+                CASE WHEN c.doc_name ILIKE :query_like THEN 1.0 ELSE 0.0 END) AS lexical_score
         FROM document_chunks c
         WHERE {where_sql}
         ORDER BY lexical_score DESC
@@ -386,15 +395,16 @@ async def hybrid_search_permanent_chunks(
     document_id: str | None = None,
     domain: str | None = None,
     category: str | None = None,
+    doc_name: str | None = None,
     limit: int = 5,
 ) -> list[DocumentChunk]:
     dense_vec = await get_embedding(query)
 
     dense_results   = await search_permanent_chunks(
-        db, dense_vec, document_id=document_id, domain=domain, category=category, limit=limit * 2
+        db, dense_vec, document_id=document_id, domain=domain, category=category, doc_name=doc_name, limit=limit * 2
     )
     lexical_results = await search_permanent_chunks_lexical(
-        db, query, document_id=document_id, domain=domain, category=category, limit=limit * 2
+        db, query, document_id=document_id, domain=domain, category=category, doc_name=doc_name, limit=limit * 2
     )
 
     return _rrf_merge(dense_results, lexical_results, limit=limit)
@@ -435,16 +445,17 @@ async def hybrid_search_permanent_chunks_with_rerank(
     document_id: str | None = None,
     domain: str | None = None,
     category: str | None = None,
+    doc_name: str | None = None,
     rrf_limit: int = 20,
     final_limit: int = 5,
 ) -> list[DocumentChunk]:
     dense_vec = await get_embedding(query)
 
     dense_results   = await search_permanent_chunks(
-        db, dense_vec, document_id=document_id, domain=domain, category=category, limit=rrf_limit * 2
+        db, dense_vec, document_id=document_id, domain=domain, category=category, doc_name=doc_name, limit=rrf_limit * 2
     )
     lexical_results = await search_permanent_chunks_lexical(
-        db, query, document_id=document_id, domain=domain, category=category, limit=rrf_limit * 2
+        db, query, document_id=document_id, domain=domain, category=category, doc_name=doc_name, limit=rrf_limit * 2
     )
 
     rrf_results = _rrf_merge(dense_results, lexical_results, limit=rrf_limit)

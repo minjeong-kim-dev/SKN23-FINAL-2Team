@@ -25,14 +25,15 @@ from typing import Any
 from backend.core.config import settings
 
 from backend.services.agents.common.multi_object_mapper import (
-    LayerBonusConfig,
     MappingResult,
-    auto_map_entities,
     find_best_match,
 )
+from backend.services.agents.common.object_mapping_utils import (
+    map_texts_to_blocks as _map_texts_to_blocks_util,
+    PIPE_LAYER_BONUS,
+)
 
-# 배관 도메인 레이어 보너스 설정 (공통 모듈을 도메인 파라미터로 특화)
-_PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
+_PIPING_LAYER_BONUS = PIPE_LAYER_BONUS
 
 
 class ParserAgent:
@@ -295,24 +296,17 @@ class ParserAgent:
     ) -> list[dict]:
         """
         (비동기) 텍스트-블록 자동 매핑 + 모호 케이스 LLM fallback.
+        OOM 방지 전역 세마포어 및 label 필드 포함.
 
         Returns:
-            [
-                {
-                    "text_handle":  str,
-                    "block_handle": str,
-                    "score":        float,
-                    "method":       "auto" | "llm_fallback",
-                },
-                ...
-            ]
+            [{"text_handle", "block_handle", "label", "score", "method"}, ...]
         """
-        return await auto_map_entities(
+        return await _map_texts_to_blocks_util(
             text_entities,
             block_entities,
-            ambiguity_threshold=ambiguity_threshold,
             domain_hint="배관",
-            score_kwargs={"layer_bonus_config": _PIPING_LAYER_BONUS},
+            layer_bonus_config=_PIPING_LAYER_BONUS,
+            ambiguity_threshold=ambiguity_threshold,
         )
 
     # ── 정적 헬퍼 ────────────────────────────────────────────────────────────

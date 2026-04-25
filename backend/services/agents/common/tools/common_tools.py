@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 async def search_law_tool(
     query: str,
     domain: str = "",
+    doc_name: str = "",
     spec_guid: str | None = None,
     org_id: str | None = None,
     limit: int = 5,
@@ -49,14 +50,22 @@ async def search_law_tool(
 
     Args:
         query     : 검색 키워드 (예: "배관 경사 기준", "방화구획 면적")
-        domain    : 도메인 힌트 (예: "pipe", "arch", "elec", "fire").
-                    지정하면 해당 도메인 관련 법규를 우선 검색합니다.
+        domain    : 도메인 필터 (예: "pipe", "arch", "elec", "fire").
+                    ※ doc_name 을 지정한 경우 이 값은 무시됩니다.
+                    사용자가 특정 문서를 언급하지 않았을 때만 현재 도메인을 지정하세요.
+                    사용자가 다른 도메인 법규를 물어보면 해당 도메인으로 바꾸거나 빈 문자열로 두세요.
+        doc_name  : 특정 문서명 또는 문서번호 필터 (부분 일치).
+                    사용자가 특정 시방서·법규·문서번호를 언급한 경우 반드시 이 값을 채우세요.
+                    doc_name 이 있으면 domain 필터는 자동으로 해제되어 전 도메인에서 해당 문서를 검색합니다.
+                    예: "324010", "KEC 232", "소방시설 설치기준", "건축물방화구조규칙"
+                    사용자가 특정 문서를 지정하지 않으면 빈 문자열("")로 두세요.
         spec_guid : 프로젝트 전용 임시 시방서 GUID (있으면 추가 검색)
         org_id    : 조직 ID (spec_guid 와 함께 사용)
         limit     : 검색 결과 최대 개수 (기본 5)
 
     Returns:
         검색된 법규 텍스트 (str). 영구 시방서 → 임시 시방서 순으로 반환.
+        각 결과 앞에 [문서명·섹션ID] 접두사가 붙습니다.
     """
     from backend.core.database import SessionLocal
     from backend.services import vector_service
@@ -65,15 +74,20 @@ async def search_law_tool(
     try:
         results: list[str] = []
 
+        # doc_name 지정 시 domain 필터 해제 — 다른 도메인 에이전트에서도 해당 문서 접근 가능
+        effective_domain = None if doc_name else (domain or None)
+
         # 1. 영구 시방서 검색 (국가 표준 / 관리자 업로드)
         perm_chunks = await vector_service.hybrid_search_permanent_chunks(
             db,
             query,
-            domain=domain or None,
+            domain=effective_domain,
+            doc_name=doc_name or None,
             limit=limit,
         )
         for chunk in perm_chunks:
-            prefix = f"[영구·{chunk.domain or domain}]"
+            doc = getattr(chunk, "doc_name", None) or chunk.domain or domain or ""
+            prefix = f"[{doc}]" if doc else "[영구]"
             if getattr(chunk, "section_id", None):
                 prefix += f" {chunk.section_id}"
             results.append(f"{prefix} {chunk.content}")
@@ -88,7 +102,8 @@ async def search_law_tool(
                 limit=limit,
             )
             for chunk in temp_chunks:
-                prefix = f"[임시·{chunk.domain or domain}]"
+                doc = getattr(chunk, "doc_name", None) or chunk.domain or domain
+                prefix = f"[임시·{doc}]"
                 if getattr(chunk, "section_id", None):
                     prefix += f" {chunk.section_id}"
                 results.append(f"{prefix} {chunk.content}")
@@ -96,7 +111,8 @@ async def search_law_tool(
         if results:
             return "\n\n".join(results)
 
-        return f"[법규 검색 결과 없음 — query: {query!r}, domain: {domain!r}]"
+        hint = f"doc_name={doc_name!r}, " if doc_name else ""
+        return f"[법규 검색 결과 없음 — {hint}query: {query!r}, domain: {domain!r}]"
 
     except Exception as exc:
         logger.error("[search_law_tool] RAG 검색 오류: %s", exc)

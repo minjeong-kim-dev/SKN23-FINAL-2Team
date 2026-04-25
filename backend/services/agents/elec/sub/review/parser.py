@@ -1,5 +1,5 @@
 """
-File    : backend/services/agents/electric/sub/review/parser.py
+File    : backend/services/agents/elec/sub/review/parser.py
 Author  : 김지우
 Description : C# 클라이언트가 전송한 전기 도면 JSON을 정규화합니다.
 """
@@ -8,14 +8,10 @@ import json
 import re
 import logging
 from typing import Any
-from backend.services.agents.common.multi_object_mapper import (
-    LayerBonusConfig,
-    MappingResult,
-    auto_map_entities,
-    find_best_match,
+from backend.services.agents.common.object_mapping_utils import (
+    map_texts_to_blocks as _map_texts_to_blocks_util,
+    ELEC_LAYER_BONUS,
 )
-
-_ELECTRIC_LAYER_BONUS = LayerBonusConfig(block_layer="L3", text_layer="TEX", bonus=20.0)
 
 # 레이어명에서 전선 굵기(SQ) 추출 — "Cable_2.5SQ", "W-4SQ", "E-CABLE-6SQ", "2.5sq" 등
 _SQ_PATTERN = re.compile(r'(\d+(?:\.\d+)?)\s*[Ss][Qq]')
@@ -119,6 +115,31 @@ class ParserAgent:
             }
         except (KeyError, TypeError, ValueError):
             return None
+
+    # ── 다중 객체 매핑 (공통 유틸 사용) ─────────────────────────────────────────
+
+    async def async_map_texts_to_blocks(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> list[dict]:
+        """
+        (비동기) 텍스트 → 전기 블록 매핑 + 모호 케이스 LLM fallback.
+        OOM 방지 전역 세마포어 및 label 필드 포함.
+
+        Returns
+        -------
+        [{"text_handle", "block_handle", "label", "score", "method"}, ...]
+        """
+        return await _map_texts_to_blocks_util(
+            text_entities,
+            block_entities,
+            domain_hint="전기",
+            layer_bonus_config=ELEC_LAYER_BONUS,
+            ambiguity_threshold=ambiguity_threshold,
+        )
 
     @staticmethod
     def _to_float(value: Any) -> float:

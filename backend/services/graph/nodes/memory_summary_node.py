@@ -49,17 +49,29 @@ def build_combined_memory(summary_text: str, recent_chat: str) -> str:
     return "\n\n".join(parts)
 
 
-async def summarize_oldest_turn(llm: ChatOpenAI, oldest_turn_text: str) -> str:
+async def compress_memory(llm: ChatOpenAI, existing_summary: str, oldest_turn_text: str) -> str:
     structured_llm = llm.with_structured_output(TurnSummaryResult)
+    
+    if existing_summary:
+        prompt_content = (
+            f"기존 대화 요약본:\n{existing_summary}\n\n"
+            f"추가된 대화 내용:\n{oldest_turn_text}\n\n"
+            f"기존 요약본의 맥락을 유지하면서, 추가된 대화 내용을 반영하여 전체 대화의 핵심을 3~4문장 내외로 다시 압축하여 요약하세요."
+        )
+        sys_content = "당신은 대화 메모리 압축기입니다. 기존 대화 요약의 핵심 맥락과 새로운 대화 내용을 자연스럽게 통합하여 간결하게 요약하세요."
+    else:
+        prompt_content = f"다음 대화를 2~3문장으로 요약하세요.\n\n{oldest_turn_text}"
+        sys_content = "당신은 대화 메모리 압축기입니다. 주어진 1턴 대화를 다음 추론에 필요한 핵심만 짧게 요약하세요."
+
     result: TurnSummaryResult = await structured_llm.ainvoke(
         [
             {
                 "role": "system",
-                "content": "당신은 대화 메모리 압축기입니다. 주어진 1턴 대화를 다음 추론에 필요한 핵심만 짧게 요약하세요.",
+                "content": sys_content,
             },
             {
                 "role": "user",
-                "content": f"다음 대화를 2~3문장으로 요약하세요.\n\n{oldest_turn_text}",
+                "content": prompt_content,
             },
         ]
     )
@@ -97,11 +109,7 @@ async def memory_summary_node(state: AgentState) -> AgentState:
 
         if len(turns) > MAX_RECENT_TURNS:
             oldest_turn = turns.pop(0)
-            summarized = await summarize_oldest_turn(llm, oldest_turn)
-            if summary_text:
-                summary_text = f"{summary_text}\n{summarized}"
-            else:
-                summary_text = summarized
+            summary_text = await compress_memory(llm, summary_text, oldest_turn)
 
         recent_chat = join_turns(turns)
 
