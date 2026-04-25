@@ -16,6 +16,8 @@ import logging
 import re
 from typing import Any
 
+from backend.services.agents.common.object_mapping_utils import map_texts_to_blocks as _map_texts_to_blocks_util
+
 # ── 소방 카테고리 추론 패턴 ──────────────────────────────────────────────────
 _FIRE_CAT_MAP: list[tuple[re.Pattern, str]] = [
     (re.compile(r"SPK|SPRIN|스프링|헤드|HEAD",        re.IGNORECASE), "sprinkler"),
@@ -170,6 +172,31 @@ class ParserAgent:
             "total_count":     len(parsed_entities),
             "status":          "success",
         }
+
+    # ── 다중 객체 매핑 (공통 유틸 사용) ─────────────────────────────────────────
+
+    async def async_map_texts_to_blocks(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> list[dict]:
+        """
+        (비동기) 텍스트 → 소방 블록 매핑 + 모호 케이스 LLM fallback.
+        OOM 방지 전역 세마포어 및 label 필드 포함.
+
+        Returns
+        -------
+        [{"text_handle", "block_handle", "label", "score", "method"}, ...]
+        """
+        return await _map_texts_to_blocks_util(
+            text_entities,
+            block_entities,
+            domain_hint="소방",
+            layer_bonus_config=None,   # 소방은 레이어 보너스 없음
+            ambiguity_threshold=ambiguity_threshold,
+        )
 
     # ── 헬퍼 ─────────────────────────────────────────────────────────────────
 

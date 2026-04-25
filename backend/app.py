@@ -24,6 +24,7 @@ from backend.api.routers import (
 )
 from backend.workers.scheduler import setup_scheduler
 from backend.core.database import engine
+from backend.startup.model_check import ensure_models_ready
 from sqlalchemy import text
 
 import warnings
@@ -73,6 +74,9 @@ async def _run_migrations():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import asyncio
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, ensure_models_ready)
     await _run_migrations()
     sc = setup_scheduler()
     sc.start()

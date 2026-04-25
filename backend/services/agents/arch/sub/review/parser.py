@@ -40,13 +40,15 @@ from typing import Any
 from backend.services.agents.common.multi_object_mapper import (
     LayerBonusConfig,
     MappingResult,
-    auto_map_entities,
     find_best_match,
 )
+from backend.services.agents.common.object_mapping_utils import (
+    map_texts_to_blocks as _map_texts_to_blocks_util,
+    ARCH_LAYER_BONUS,
+)
 
-# 건축 도메인 텍스트-지오메트리 매핑 레이어 보너스
-# 주석(A-ANNO/A-TEXT) ↔ 공간·개구부(A-AREA/A-DOOR) 쌍에 가산점
-_ARCH_TEXT_BONUS = LayerBonusConfig(block_layer="A-AREA", text_layer="A-ANNO", bonus=15.0)
+# 건축 도메인 레이어 보너스 — object_mapping_utils.ARCH_LAYER_BONUS 와 동일 (호환용 alias)
+_ARCH_TEXT_BONUS = ARCH_LAYER_BONUS
 
 # ── 단위 변환 계수 ──────────────────────────────────────────────────────────
 _UNIT_TO_MM: dict[str, float] = {
@@ -480,17 +482,18 @@ class ArchParserAgent:
     ) -> list[dict]:
         """
         (비동기) 주석 텍스트 → 지오메트리 매핑 + 모호 케이스 LLM fallback.
+        OOM 방지 전역 세마포어 및 label 필드 포함.
 
         Returns
         -------
-        [{"text_handle": str, "block_handle": str, "score": float, "method": "auto"|"llm_fallback"}, ...]
+        [{"text_handle", "block_handle", "label", "score", "method"}, ...]
         """
-        return await auto_map_entities(
+        return await _map_texts_to_blocks_util(
             text_entities,
             block_entities,
-            ambiguity_threshold=ambiguity_threshold,
             domain_hint="건축",
-            score_kwargs={"layer_bonus_config": _ARCH_TEXT_BONUS},
+            layer_bonus_config=_ARCH_TEXT_BONUS,
+            ambiguity_threshold=ambiguity_threshold,
         )
 
     # ── 헬퍼 ─────────────────────────────────────────────────────────────────

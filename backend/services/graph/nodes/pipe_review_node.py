@@ -26,20 +26,16 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.core.database import SessionLocal
 from backend.services import llm_service
-from backend.services.agents.common.multi_object_mapper import (
-    LayerBonusConfig,
-    find_best_match,
-    llm_fallback_resolver,
+from backend.services.agents.common.object_mapping_utils import (
+    run_object_mapping,
+    PIPE_LAYER_BONUS,
 )
 from backend.services.agents.common.tools.pipe_tools import PIPE_SUB_AGENT_TOOLS
 from backend.services.agents.pipe.sub.mapping import MappingAgent
 from backend.services.agents.pipe.workflow_handler import PipeWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
-from backend.services.arch_pipe_layer_split import (
-    build_pipe_review_layout,
-    entity_layer_role,
-)
+from backend.services.arch_pipe_layer_split import build_pipe_review_layout
 from backend.services.graph.state import (
     AgentState,
     CurrentStep,
@@ -49,12 +45,6 @@ from backend.services.graph.state import (
     ViolationItem,
 )
 
-# 배관 도메인 레이어 보너스 설정 (L4=배관 블록, TEX=배관 주석 텍스트)
-_PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
-
-# 다중객체 매핑 파라미터
-_MAPPING_MAX_DIST_MM    = 10_000.0  # 도면 스케일 고려 (mm)
-_MAPPING_AMBIG_THRESHOLD = 30.0     # 강화된 스코어링에 맞춰 조정 (기존 10 → 30)
 
 
 # ── LangGraph 노드 진입점 ─────────────────────────────────────────────────────
@@ -217,11 +207,6 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
     if has_drawing and intent != "answer":
         import asyncio as _asyncio
 
-        # Fast mode 결정: Action 요청, 또는 선택 객체 1~49개면 LLM fallback 생략
-        should_fast_map = (intent == "action") or (0 < len(active_ids) < 50)
-        if should_fast_map:
-            print(f"[PipingNode MAP] Fast Mode (intent={intent}, active_n={len(active_ids)}) → LLM fallback 생략")
-
         session_id = str(state.get("session_id") or "")
 
         # 이름 매핑(sync, DB 별도 엔진)과 위치 매핑(async LLM)을 병렬로 실행해 대기 시간 단축
@@ -231,7 +216,13 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
 
         mapping_result, obj_mappings = await _asyncio.gather(
             _asyncio.to_thread(_do_name_mapping),
-            _run_object_mapping(drawing_data, session_id, db, fast_mode=should_fast_map),
+            run_object_mapping(
+                drawing_data,
+                domain_hint="배관",
+                log_prefix="[PipingNode]",
+                layer_bonus_config=PIPE_LAYER_BONUS,
+                filter_arch_layers=True,
+            ),
         )
 
         context["mapping_table"]   = mapping_result
@@ -267,7 +258,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
             intent,
             len(tool_calls.strip()),
         )
-        return _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
+        return await _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
 
     if not isinstance(tool_calls, list) or not tool_calls:
         # 일반 인사/단순 대화 → RAG 없이 직접 LLM 답변 (빠름)
@@ -280,7 +271,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
                 ],
             )
             if isinstance(direct, str) and direct.strip():
-                return _format_state(state, [{"agent": "direct", "result": direct.strip()}])
+                return await _format_state(state, [{"agent": "direct", "result": direct.strip()}])
         logging.warning(
             "[PipingNode] LLM tool 미선택, fallback 적용 (drawing=%s intent=%s)",
             has_drawing,
@@ -305,7 +296,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
     lap_t = _lap(f"6. Tool 실행 ({','.join(tool_names)})", lap_t)
 
     # 7. 결과 → AgentState 변환 후 반환
-    result = _format_state(state, workflow_results)
+    result = await _format_state(state, workflow_results)
     print(f"[PipingNode TRACK] ■ pipe_review_node 총 {_time.time() - t0:.1f}s")
     return result
 
@@ -577,7 +568,7 @@ def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 5)
 
 # ── AgentState 변환 ──────────────────────────────────────────────────────────
 
-def _format_state(state: AgentState, workflow_results: list) -> AgentState:
+async def _format_state(state: AgentState, workflow_results: list) -> AgentState:
     """
     WorkflowHandler 결과를 AgentState 필수 키로 변환합니다.
 
@@ -601,7 +592,20 @@ def _format_state(state: AgentState, workflow_results: list) -> AgentState:
         # ── query 결과 ────────────────────────────────────────────────────
         if agent == "query" and isinstance(result, list):
             ch_list = [r for r in result if isinstance(r, dict) and (r.get("content") or "").strip()]
-            final_message = _rag_chunks_to_readable_markdown(ch_list) if ch_list else "관련 시방 조항을 찾지 못했습니다."
+            if ch_list:
+                context_text = _rag_chunks_to_readable_markdown(ch_list)
+                prompt = (
+                    f"다음은 검색된 배관 시방서 및 규정 내용입니다. 이 정보를 바탕으로 사용자의 질문에 자연스럽고 친절하게 요약된 답변을 작성해주세요.\n"
+                    f"답변은 Markdown 형식을 사용하여 보기 좋게 정리해주세요.\n\n"
+                    f"[검색 결과]\n{context_text}\n\n"
+                    f"사용자 질문: {state.get('user_request')}"
+                )
+                from backend.services import llm_service
+                summary = await llm_service.generate_answer([{"role": "user", "content": prompt}])
+                final_message = summary if isinstance(summary, str) else context_text
+            else:
+                final_message = "관련 시방 조항을 찾지 못했습니다."
+                
             current_step   = "query_completed"
             retrieved_laws = _to_law_references(result)
             meta_rows = [_chunk_to_meta_row(r) for r in result if isinstance(r, dict)]
@@ -924,147 +928,6 @@ def _make_fallback_call(
             ),
         }
     }
-
-
-# ── 4b. 다중 객체 위치 매핑 ───────────────────────────────────────────────────
-
-async def _run_object_mapping(
-    drawing_data: dict,
-    session_id: str,
-    db,
-    fast_mode: bool = False,
-) -> list[dict]:
-    """
-    도면 내 TEXT/MTEXT 엔티티와 BLOCK 엔티티를 공간적으로 매핑합니다.
-
-    1차: 거리·회전각·레이어 가중치 점수 → 자동 확정
-    2차: 모호 케이스(점수 차 ≤ 10) → sLLM 최종 판단
-
-    결과를 cad_entities.properties 에 저장하고
-    매핑 목록 [{"text_handle", "block_handle", "label", "score", "method"}, ...] 를 반환합니다.
-    """
-    from backend.services.agents.pipe.sub.mapping import _is_ignored_layer
-
-    raw_entities: list = (
-        drawing_data.get("entities") or drawing_data.get("elements") or []
-    )
-    text_entities = [
-        e for e in raw_entities
-        if e.get("type") in ("TEXT", "MTEXT")
-        and not _is_ignored_layer(str(e.get("layer", "")))
-        and entity_layer_role(e) != "arch"
-    ]
-    block_entities = [
-        e for e in raw_entities
-        if e.get("type") == "BLOCK"
-        and not _is_ignored_layer(str(e.get("layer", "")))
-        and entity_layer_role(e) != "arch"
-    ]
-
-    if not text_entities or not block_entities:
-        logging.info("[PipingNode] 4b 스킵 — 설비 텍스트 또는 블록 없음 (보조 레이어 제외 후)")
-        return []
-
-    logging.info(
-        "[PipingNode] 4b. 다중객체 위치 매핑 시작 — TEXT:%d, BLOCK:%d (보조 레이어 제외)",
-        len(text_entities), len(block_entities),
-    )
-
-    score_kwargs = {
-        "layer_bonus_config": _PIPING_LAYER_BONUS,
-        "max_distance_mm":    _MAPPING_MAX_DIST_MM,
-    }
-
-    auto_results: list[dict] = []
-    ambiguous_tasks: list[tuple[dict, dict, dict]] = []  # (text_ent, best, second)
-
-    # ── 1차: 규칙 기반 점수 계산 ─────────────────────────────────────────────
-    for text_ent in text_entities:
-        result = find_best_match(
-            text_ent,
-            block_entities,
-            ambiguity_threshold=_MAPPING_AMBIG_THRESHOLD,
-            score_kwargs=score_kwargs,
-        )
-        if result.best is None:
-            continue
-
-        if result.is_ambiguous and result.second is not None:
-            ambiguous_tasks.append((text_ent, result.best, result.second))
-        else:
-            auto_results.append({
-                "text_handle":  str(text_ent.get("handle", "")),
-                "block_handle": str(result.best.get("handle", "")),
-                "label":        _clean_text(text_ent.get("text", "")),
-                "score":        result.best_score,
-                "method":       "auto",
-            })
-
-    logging.info(
-        "[PipingNode] 4b 1차 완료 — 자동:%d, sLLM 대기:%d",
-        len(auto_results), len(ambiguous_tasks),
-    )
-
-    # ── 2차: sLLM fallback (모호 케이스) — 병렬 호출 ────────────────────────
-    import asyncio
-
-    _LLM_CONCURRENCY = 8
-    # 전수 검토 시 도면 엔티티가 많으면 모호 매핑 LLM fallback을 건너뜀 (응답 시간 보호)
-    _MAX_ENTITIES_FOR_LLM_FALLBACK = 300
-    if len(raw_entities) > _MAX_ENTITIES_FOR_LLM_FALLBACK and not fast_mode:
-        print(f"[PipingNode] 4b 대형 도면({len(raw_entities)}개 > {_MAX_ENTITIES_FOR_LLM_FALLBACK}) → LLM fallback 생략(자동 매핑만)")
-        fast_mode = True
-
-    async def _resolve_one(
-        sem: asyncio.Semaphore,
-        text_ent: dict,
-        best: dict,
-        second: dict,
-    ) -> dict | None:
-        async with sem:
-            try:
-                winner_handle = await llm_fallback_resolver(
-                    text_ent, best, second, domain_hint="배관"
-                )
-                return {
-                    "text_handle":  str(text_ent.get("handle", "")),
-                    "block_handle": winner_handle,
-                    "label":        _clean_text(text_ent.get("text", "")),
-                    "score":        _MAPPING_AMBIG_THRESHOLD,
-                    "method":       "llm_fallback",
-                }
-            except Exception as exc:
-                logging.warning(
-                    "[PipingNode] sLLM fallback 실패 (text=%s): %s",
-                    text_ent.get("handle"), exc,
-                )
-                return None
-
-    llm_results: list[dict] = []
-    if ambiguous_tasks and not fast_mode:
-        sem = asyncio.Semaphore(_LLM_CONCURRENCY)
-        coros = [
-            _resolve_one(sem, t, b, s) for t, b, s in ambiguous_tasks
-        ]
-        print(f"[PipingNode] 4b sLLM 병렬 호출: {len(coros)}건 (동시 최대 {_LLM_CONCURRENCY})")
-        resolved = await asyncio.gather(*coros)
-        llm_results = [r for r in resolved if r is not None]
-    elif ambiguous_tasks and fast_mode:
-        print(f"[PipingNode] 4b Fast Mode: 모호한 {len(ambiguous_tasks)}건에 대해 LLM fallback 생략 (자동 매핑만 반환)")
-
-    all_mappings = auto_results + llm_results
-
-    logging.info(
-        "[PipingNode] 4b 완료 — 총 %d쌍 (자동:%d, sLLM:%d)",
-        len(all_mappings), len(auto_results), len(llm_results),
-    )
-    return all_mappings
-
-
-def _clean_text(raw: str) -> str:
-    """MTEXT RTF escape 제거 후 실제 텍스트 반환."""
-    return re.sub(r"\\[A-Za-z0-9]+;", "", raw).strip()
-
 
 
 # ── ActionAgent 결과 변환 헬퍼 ───────────────────────────────────────────────

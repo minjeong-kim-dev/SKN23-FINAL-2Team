@@ -153,7 +153,7 @@ class ArchAgent(BaseAgent):
         # 선택된 tool(s) 실행
         workflow = ArchWorkflowHandler(session=context, db=db)
         workflow_results = await workflow.handle_tool_calls(tool_calls, context)
-        return self._format_agent_response(payload, workflow_results)
+        return await self._format_agent_response(payload, workflow_results)
 
     def _format_direct_response(self, payload: dict[str, Any], message: str) -> dict[str, Any]:
         """LLM 직접 텍스트 응답 (일반 대화) 처리"""
@@ -182,7 +182,7 @@ class ArchAgent(BaseAgent):
         merged["message"] = message
         return await self.run(merged, db=db)
 
-    def _format_agent_response(
+    async def _format_agent_response(
         self,
         payload: dict[str, Any],
         workflow_results: Any,
@@ -223,11 +223,22 @@ class ArchAgent(BaseAgent):
 
             if agent == "query" and isinstance(result, list):
                 parts = [r.get("content", "") for r in result[:5] if r.get("content")]
-                final_message = (
-                    "\n\n---\n\n".join(parts)
-                    if parts
-                    else "관련 건축법 조항을 찾지 못했습니다."
-                )
+                if parts:
+                    context_text = "\n\n---\n\n".join(parts)
+                    prompt = (
+                        f"다음은 검색된 건축법 및 규정 내용입니다. 이 정보를 바탕으로 사용자의 질문에 자연스럽고 친절하게 요약된 답변을 작성해주세요.\n"
+                        f"답변은 Markdown 형식을 사용하여 보기 좋게 정리해주세요.\n\n"
+                        f"[검색 결과]\n{context_text}\n\n"
+                        f"사용자 질문: {payload.get('message') or payload.get('user_request') or ''}"
+                    )
+                    from backend.services import llm_service
+                    summary = await llm_service.generate_answer([{"role": "user", "content": prompt}])
+                    final_message = summary if isinstance(summary, str) else context_text
+                    
+                    refs = [f"«{r.get('doc_name') or '건축도면'}»#{r.get('chunk_index', '-')}" for r in result[:5]]
+                    final_message += f"\n\n---\n[출처] 시방RAG {' · '.join(refs)} (총{len(result)}건)."
+                else:
+                    final_message = "관련 건축법 조항을 찾지 못했습니다."
                 current_step = "query_completed"
 
             elif agent == "review" and isinstance(result, dict):

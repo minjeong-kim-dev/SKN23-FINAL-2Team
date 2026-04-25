@@ -59,7 +59,7 @@ class Settings(BaseSettings):
 
     # OpenAI 설정 추가 (테스트용)
     OPENAI_API_KEY: str | None = None
-    OPENAI_MODEL_NAME: str = "gpt-5.2"
+    OPENAI_MODEL_NAME: str = "gpt-4o-mini"
 
     # 배관 검토: 휴리스틱 unknown 레이어를 MEP 검토 풀에 합칠지(False면 오검↓·누락↑)
     PIPING_REVIEW_INCLUDE_UNKNOWN: bool = True
