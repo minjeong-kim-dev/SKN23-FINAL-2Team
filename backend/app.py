@@ -28,6 +28,7 @@ from sqlalchemy import text
 
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=UserWarning, module='paramiko')
 
 
 async def _run_migrations():

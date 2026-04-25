@@ -1708,14 +1708,14 @@ function ChatApp() {
                     </button>
                   </div>
                 )}
+                {chat.map((m, i) => (
+                  <ChatMessageRow key={`${m.id}-${i}`} message={m} />
+                ))}
                 {reviewing && (
                   <div className="px-3 pt-2 pb-1" aria-live="polite">
                     <ChatStatusStrip agentName={agent} />
                   </div>
                 )}
-                {chat.map((m, i) => (
-                  <ChatMessageRow key={`${m.id}-${i}`} message={m} />
-                ))}
                 {domainMismatch && (
                   <div className="rounded-lg px-4 py-3 text-[12px] space-y-2.5" style={{ background: "rgba(245,158,11,0.10)", border: "1px solid rgba(245,158,11,0.5)" }}>
                     <p className="leading-relaxed font-medium" style={{ color: "#fbbf24" }}>{domainMismatch.message}</p>
@@ -1745,6 +1745,22 @@ function ChatApp() {
             )}
           </div>
           <div className="shrink-0" style={{ borderTop: `1px solid ${C.border}` }}>
+            {agent !== "자유질의" && (
+              <button
+                onClick={() => startReview()}
+                disabled={reviewing}
+                className="w-full py-1.5 text-[12px] font-medium transition-all"
+                style={{
+                  border: "none",
+                  borderBottom: `1px solid ${C.border}`,
+                  color: reviewing ? C.textMuted : C.accent,
+                  background: reviewing ? "transparent" : C.accentDim,
+                  borderRadius: 0,
+                }}
+              >
+                {reviewing ? "AI 모델 분석 중..." : activeObjectIds.length > 0 ? `도면 규격 검토 (${activeObjectIds.length}개 객체)` : "도면 규격 검토 (AI)"}
+              </button>
+            )}
             <InputBar input={input} setInput={setInput} onKey={onKey} onSend={() => send(input)} placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."} disabled={!isConnected} />
           </div>
         </div>

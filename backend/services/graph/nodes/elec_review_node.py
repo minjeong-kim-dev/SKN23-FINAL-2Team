@@ -350,8 +350,10 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
 
     intent = context.get("intent") or "answer"
     intent_line = (
-        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 위주 — 이때는 call_query_agent 또는 짧은 텍스트로 답하고, "
-        "call_review_agent(전수 검토)는 사용자가 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
+        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 — "
+        "인사나 일상 대화(안녕, 고마워 등)에는 도구 없이 직접 짧은 텍스트로만 답하세요. "
+        "전기설비 법규·시방서·설계 기준 등 기술 질문이면 call_query_agent를 쓰세요. "
+        "call_review_agent(전수 검토)는 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
         if intent == "answer"
         else
         f"사용자 의도(라우터): {intent} — review면 전수/위반 분석, action이면 call_action_agent로 선택 객체 수정 검토."
@@ -367,6 +369,7 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"{pending_hint}"
         f"\n\n[대화 메모리]\n{memory_text}"
         f"\n\n[도구 선택 기준]\n"
+        f"반드시 올바른 JSON 형식을 유지해주세요."
         f"- call_query_agent  : 시방서·규정·기준 정보 조회 요청\n"
         f"- call_review_agent : 도면 검토 및 위반사항 분석 요청\n"
         f"  ※ target_id: 설비 id 하나, 또는 'ALL'. 사용자가 드로잉에서 객쳐만 골랐으면 "

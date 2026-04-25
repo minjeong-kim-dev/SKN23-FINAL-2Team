@@ -35,13 +35,13 @@ class QueryAgent:
         search_domains = self.ELECTRIC_DOMAINS if domain in ("electric", "elec", "전기") else (domain,)
         perm_chunks_all = []
         for d in search_domains:
-            chunks = await vector_service.hybrid_search_permanent_chunks(
+            chunks = await vector_service.hybrid_search_permanent_chunks_with_rerank(
                 self.db,
                 query,
                 document_id=None,
                 domain=d,
                 category=permanent_category,
-                limit=limit,
+                final_limit=limit,
             )
             perm_chunks_all.extend(chunks)
             
@@ -70,12 +70,12 @@ class QueryAgent:
 
         # 임시 시방서 검색
         if spec_guid and org_id:
-            temp_chunks = await vector_service.hybrid_search_temp_chunks(
+            temp_chunks = await vector_service.hybrid_search_temp_chunks_with_rerank(
                 self.db,
                 query,
                 spec_guid=spec_guid,
                 org_id=org_id,
-                limit=limit,
+                final_limit=limit,
             )
             for chunk in temp_chunks:
                 results.append({
