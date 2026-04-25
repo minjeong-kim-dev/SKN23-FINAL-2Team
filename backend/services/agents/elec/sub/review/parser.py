@@ -32,7 +32,6 @@ def _voltage_from_layer(layer: str) -> float:
 
 
 class ParserAgent:
-    _REQUIRED = {"handle", "type"}
 
     def parse(self, layout_data: str | dict, mapping_table: dict | None = None) -> dict:
         try:
@@ -45,12 +44,30 @@ class ParserAgent:
         raw_entities = data.get("entities") or data.get("elements") or []
 
         parsed = []
-        for item in raw_entities:
+        skipped = 0
+        for idx, item in enumerate(raw_entities):
             if not isinstance(item, dict): continue
-            if not self._REQUIRED.issubset(item.keys()): continue
 
-            handle   = str(item["handle"])
-            raw_type = str(item["type"])
+            # handle 없으면 layer+index 기반 합성 ID 생성 (RevCloud 위치 지정은 안 되지만 AI 검토는 가능)
+            raw_handle = item.get("handle")
+            if raw_handle:
+                handle = str(raw_handle)
+            else:
+                layer_hint = str(item.get("layer") or "")[:8]
+                handle = f"__gen_{idx}_{layer_hint}"
+
+            # type 없으면 block_name(→INSERT), layer 접두어(→추론), 없으면 스킵
+            raw_type = item.get("type")
+            if not raw_type:
+                block_name_hint = item.get("block_name") or ""
+                if block_name_hint:
+                    raw_type = "INSERT"
+                elif item.get("layer"):
+                    raw_type = "LINE"
+                else:
+                    skipped += 1
+                    continue
+            raw_type = str(raw_type)
             layer    = str(item.get("layer", ""))
             attrs    = item.get("attributes") or {}
 

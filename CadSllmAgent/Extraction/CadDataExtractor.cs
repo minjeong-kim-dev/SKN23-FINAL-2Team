@@ -44,6 +44,8 @@
  *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추출 추가 (SFT 거리 판단용)
  *   - 2026-04-19 (김지우) : C# active_object_ids 추출 로직 추가
  *   - 2026-04-22 : Extract(maxEntityCount) — null이면 캡 없음(청크 업로드용)
+ *   - 2026-04-25 : ExtractLayoutRegions() 추가 (Paper Space 뷰포트 → 모델 좌표 범위)
+ *                  Extract()에서 entity마다 layout_name 할당
  */
 
 using System;
@@ -287,6 +289,12 @@ namespace CadSllmAgent.Extraction
 
             using var tr = db.TransactionManager.StartTransaction();
 
+            // Paper Space 레이아웃/뷰포트 범위 추출 (DWG에 다수 도면 배치 시 구분용)
+            var layouts = ExtractLayoutRegions(db, tr);
+            result.Layouts.AddRange(layouts);
+            if (layouts.Count > 0)
+                ed.WriteMessage($"\n[EXT-01] Paper Space 레이아웃 {layouts.Count}개 뷰포트 감지\n");
+
             var layerTable = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
             var layerState = new Dictionary<string, bool[]>();
 
@@ -318,6 +326,17 @@ namespace CadSllmAgent.Extraction
                     var cadEnt = BuildCadEntity(tr, ent);
                     if (cadEnt == null) continue;
 
+                    // 엔티티 중심이 어느 레이아웃 뷰포트 범위에 속하는지 판단
+                    if (layouts.Count > 0 && cadEnt.BBox != null)
+                    {
+                        double cx = (cadEnt.BBox.X1 + cadEnt.BBox.X2) / 2.0;
+                        double cy = (cadEnt.BBox.Y1 + cadEnt.BBox.Y2) / 2.0;
+                        foreach (var lay in layouts)
+                        {
+                            if (lay.Contains(cx, cy)) { cadEnt.LayoutName = lay.Name; break; }
+                        }
+                    }
+
                     double bboxW = 0, bboxH = 0;
                     if (cadEnt.BBox != null)
                     {
@@ -330,8 +349,8 @@ namespace CadSllmAgent.Extraction
                     int priority = GetExtractionPriority(cadEnt.Type ?? "", ent.Layer ?? "");
 
                     rawEntities.Add((cadEnt, area, priority));
-                    layerCountMap.TryGetValue(ent.Layer, out int cnt);
-                    layerCountMap[ent.Layer] = cnt + 1;
+                    layerCountMap.TryGetValue(ent.Layer ?? "", out int cnt);
+                    layerCountMap[ent.Layer ?? ""] = cnt + 1;
                 }
                 catch (Autodesk.AutoCAD.Runtime.Exception ex)
                 {
@@ -780,7 +799,67 @@ namespace CadSllmAgent.Extraction
             Dimension => "DIMENSION",
             Spline => "SPLINE",
             Ellipse => "ELLIPSE",
+            Hatch => "HATCH",
+            Solid => "SOLID",
+            MLeader => "MLEADER",
             _ => ent.GetType().Name.ToUpper()
         };
+    /// <summary>
+    /// Paper Space 레이아웃에 포함된 뷰포트들이 참조하는 모델 좌표 범위를 추출한다.
+    ///
+    /// 하나의 DWG에 여러 도면(층별 평면도 등)이 Model Space에 배치되고
+    /// 각 Layout이 해당 영역을 Viewport로 참조하는 일반적인 구성에서,
+    /// 각 entity가 어느 도면(Layout 이름)에 속하는지 판별하는 데 사용한다.
+    ///
+    /// 반환 목록이 비면: Model Space 전용 DWG이거나 Paper Space 없음.
+    /// </summary>
+    public static List<DrawingLayout> ExtractLayoutRegions(Database db, Transaction tr)
+    {
+        var result = new List<DrawingLayout>();
+        try
+        {
+            var layoutDict = (DBDictionary)tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead);
+            foreach (System.Collections.DictionaryEntry entry in layoutDict)
+            {
+                Layout? layout = null;
+                try { layout = entry.Value is ObjectId oid ? tr.GetObject(oid, OpenMode.ForRead) as Layout : null; }
+                catch { }
+                if (layout == null) continue;
+                if (layout.LayoutName.Equals("Model", StringComparison.OrdinalIgnoreCase)) continue;
+
+                var btr = (BlockTableRecord)tr.GetObject(layout.BlockTableRecordId, OpenMode.ForRead);
+                foreach (ObjectId vpId in btr)
+                {
+                    Viewport? vp = null;
+                    try { vp = tr.GetObject(vpId, OpenMode.ForRead) as Viewport; }
+                    catch { }
+
+                    // Number==1 은 전체 페이퍼 뷰포트(출력 영역 자체) → 건너뜀
+                    if (vp == null || vp.Number <= 1) continue;
+
+                    double scale  = vp.CustomScale > 0 ? vp.CustomScale : 1.0;
+                    double halfW  = (vp.Width  / scale) / 2.0;
+                    double halfH  = (vp.Height / scale) / 2.0;
+                    double cx     = vp.ViewCenter.X;
+                    double cy     = vp.ViewCenter.Y;
+
+                    result.Add(new DrawingLayout
+                    {
+                        Name = layout.LayoutName,
+                        X1   = cx - halfW,
+                        Y1   = cy - halfH,
+                        X2   = cx + halfW,
+                        Y2   = cy + halfH,
+                    });
+                }
+            }
+        }
+        catch (System.Exception ex)
+        {
+            AcApp.DocumentManager.MdiActiveDocument?.Editor
+                 .WriteMessage($"\n[EXT-01] Layout 감지 실패(무시): {ex.Message}\n");
+        }
+        return result;
     }
+}
 }

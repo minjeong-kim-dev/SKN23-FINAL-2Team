@@ -25,9 +25,9 @@ from backend.services import llm_service
 
 # 128k 토큰 sLLM 한도 — 시스템 프롬프트 + 시방 RAG + 도면 JSON 합이 초과하지 않게 상한(문자)
 _MAX_SPEC_CONTEXT_CHARS = 40_000
-_MAX_LAYOUT_DATA_CHARS = 400_000
+_MAX_LAYOUT_DATA_CHARS = 200_000
 # 청크 검토: 청크당 elements JSON이 이 크기(문자)를 넘지 않게 분할 (시방+시스템과 합산 여유)
-_MAX_LAYOUT_PER_CHUNK_CHARS = 100_000
+_MAX_LAYOUT_PER_CHUNK_CHARS = 50_000
 # sLLM 동시에 너무 많이 때리지 않도록 (vLLM/런팟 OOM·큐 밀림 방지)
 _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
@@ -154,7 +154,7 @@ class ComplianceAgent:
         if (
             lay_n <= _MAX_LAYOUT_DATA_CHARS
             and spec_n <= _MAX_SPEC_CONTEXT_CHARS
-            and (lay_n + spec_n) < 450_000
+            and (lay_n + spec_n) < 250_000
         ):
             return await self.check_compliance(target_id, spec_context, layout_str)
 

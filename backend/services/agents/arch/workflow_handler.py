@@ -10,6 +10,7 @@ Description : ARCH_SUB_AGENT_TOOLS 기반 툴 호출 처리 및 서브 에이전
     비표준 레이어/블록명도 ComplianceAgent가 올바르게 해석합니다.
 """
 
+import asyncio
 import json
 import logging
 import re as _re
@@ -145,11 +146,18 @@ class ArchWorkflowHandler(BaseWorkflowHandler):
             if not spec_context:
                 logging.warning("[ArchWorkflow] RAG 결과 없음 — compliance 건너뜀")
 
-            # 5. 규정 검증
-            violations = (
-                await self.compliance_agent.check_compliance(drawing_ctx, spec_context, focus_area)
-                if spec_context else []
-            )
+            # 5. 규정 검증 — 120초 타임아웃
+            try:
+                violations = (
+                    await asyncio.wait_for(
+                        self.compliance_agent.check_compliance(drawing_ctx, spec_context, focus_area),
+                        timeout=120.0,
+                    )
+                    if spec_context else []
+                )
+            except asyncio.TimeoutError:
+                logging.error("[ArchWorkflow] compliance 검증 타임아웃(120s) — 빈 violations 반환")
+                violations = []
             t_comp = time.time() - t0 - t_parse - t_topo - t_geo - t_rag
 
             # 6. 리포트

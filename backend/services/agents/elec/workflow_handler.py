@@ -6,6 +6,7 @@ Modified: 2026-04-24 (Phase 7 — topology/geometry 주입, RAG 도메인 추론
 Description : ELEC_SUB_AGENT_TOOLS 기반 툴 호출 처리 및 서브 에이전트 연동
 """
 
+import asyncio
 import json
 import logging
 import re as _re
@@ -150,10 +151,17 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 spec_context = _KEC_FALLBACK_SPEC
             t_rag = time.time() - t0 - t_parse - t_topo - t_geo
 
-            # 5. 규정 검증
-            violations = await self.compliance_agent.check_compliance_parsed(
-                effective_target, spec_context, parsed
-            )
+            # 5. 규정 검증 — 120초 타임아웃
+            try:
+                violations = await asyncio.wait_for(
+                    self.compliance_agent.check_compliance_parsed(
+                        effective_target, spec_context, parsed
+                    ),
+                    timeout=120.0,
+                )
+            except asyncio.TimeoutError:
+                logging.error("[ElecWorkflow] compliance 검증 타임아웃(120s) — 빈 violations 반환")
+                violations = []
             t_comp = time.time() - t0 - t_parse - t_topo - t_geo - t_rag
 
             # 6. 리포트

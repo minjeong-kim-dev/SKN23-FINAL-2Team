@@ -19,6 +19,9 @@
  *
  * Modification History :
  *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추가 (SFT 거리 판단용)
+ *   - 2026-04-25        : DrawingLayout 추가 (Paper Space 레이아웃/뷰포트 모델 좌표 범위)
+ *                         CadDrawingData.layouts 필드 추가
+ *                         CadEntity.layout_name 필드 추가 (어느 레이아웃 뷰포트에 속하는지)
  */
 
 using System.Collections.Generic;
@@ -37,11 +40,34 @@ namespace CadSllmAgent.Models
         /// 도면 좌표 단위. LLM·SFT가 치수(measurement, length 등)를 건축법 기준과 비교할 때 필수.
         /// AutoCAD db.Insunits 기반: "mm" | "cm" | "m" | "inch" | "feet" | "unknown"
         /// </summary>
-        [JsonPropertyName("drawing_unit")]  public string           DrawingUnit { get; set; } = "unknown";
-        [JsonPropertyName("layer_count")]   public int              LayerCount  { get; set; } // 레이어 개수
-        [JsonPropertyName("entity_count")]  public int              EntityCount { get; set; } // 엔티티 개수
-        [JsonPropertyName("layers")]        public List<CadLayer>   Layers      { get; set; } = new(); // 레이어 목록
-        [JsonPropertyName("entities")]      public List<CadEntity>  Entities    { get; set; } = new(); // 엔티티 목록
+        [JsonPropertyName("drawing_unit")]  public string              DrawingUnit { get; set; } = "unknown";
+        [JsonPropertyName("layer_count")]   public int                 LayerCount  { get; set; }
+        [JsonPropertyName("entity_count")]  public int                 EntityCount { get; set; }
+        [JsonPropertyName("layers")]        public List<CadLayer>      Layers      { get; set; } = new();
+        [JsonPropertyName("entities")]      public List<CadEntity>     Entities    { get; set; } = new();
+        /// <summary>
+        /// Paper Space 레이아웃별 뷰포트가 참조하는 모델 좌표 범위 목록.
+        /// 하나의 DWG에 여러 도면이 배치된 경우 각 도면 영역을 구분하는 데 사용.
+        /// 빈 배열이면 Model Space 전수 추출이거나 Paper Space 없음.
+        /// </summary>
+        [JsonPropertyName("layouts")]       public List<DrawingLayout> Layouts     { get; set; } = new();
+    }
+
+    /// <summary>
+    /// Paper Space 레이아웃의 뷰포트가 가리키는 모델 좌표 범위.
+    /// CadDataExtractor.ExtractLayoutRegions()에서 추출.
+    /// 하나의 Layout에 여러 Viewport가 있으면 Viewport마다 항목 1개씩 생성.
+    /// </summary>
+    public class DrawingLayout
+    {
+        [JsonPropertyName("name")]    public string Name { get; set; } = "";
+        [JsonPropertyName("x1")]     public double X1   { get; set; }
+        [JsonPropertyName("y1")]     public double Y1   { get; set; }
+        [JsonPropertyName("x2")]     public double X2   { get; set; }
+        [JsonPropertyName("y2")]     public double Y2   { get; set; }
+
+        public bool Contains(double cx, double cy) =>
+            cx >= X1 && cx <= X2 && cy >= Y1 && cy <= Y2;
     }
 
     /// <summary>EXT-02: 레이어 메타데이터 (색상, 잠금 포함)</summary>
@@ -72,6 +98,12 @@ namespace CadSllmAgent.Models
         [JsonPropertyName("color")]       public string?                     Color       { get; set; }
         [JsonPropertyName("linetype")]    public string?                     Linetype    { get; set; }
         [JsonPropertyName("lineweight")]  public string?                     Lineweight  { get; set; }
+        /// <summary>
+        /// 이 entity가 속하는 Paper Space 레이아웃 이름.
+        /// null이면 어느 뷰포트 범위에도 해당 없음(또는 레이아웃 없는 DWG).
+        /// 하나의 DWG에 여러 도면이 배치된 경우 도면 구분에 사용.
+        /// </summary>
+        [JsonPropertyName("layout_name")] public string?                    LayoutName  { get; set; }
 
         // ── LINE ─────────────────────────────────────────────────────
         [JsonPropertyName("start")]       public CadPoint?                   Start       { get; set; }

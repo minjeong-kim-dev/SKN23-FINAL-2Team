@@ -13,6 +13,7 @@ Description : FIRE_SUB_AGENT_TOOLS 기반 툴 호출 처리 및 서브 에이전
     action     : analyze_and_fix() 우선, 없으면 execute()
 """
 
+import asyncio
 import json
 import logging
 import re as _re
@@ -143,14 +144,22 @@ class FireWorkflowHandler(BaseWorkflowHandler):
                 elements[0]["id"] if elements else context.get("current_drawing_id", "UNKNOWN")
             )
 
-            # 5. 규정 검증 (구형 check_rules / 신형 check_compliance_parsed 어댑터)
-            if hasattr(self.compliance_agent, "check_compliance_parsed"):
-                violations = await self.compliance_agent.check_compliance_parsed(
-                    target_id, spec_context, parsed
-                )
-            else:
-                result_dict = await self.compliance_agent.check_rules(parsed, spec_context)
-                violations  = result_dict.get("violations", [])
+            # 5. 규정 검증 — 120초 타임아웃 (구형 check_rules / 신형 check_compliance_parsed 어댑터)
+            try:
+                if hasattr(self.compliance_agent, "check_compliance_parsed"):
+                    violations = await asyncio.wait_for(
+                        self.compliance_agent.check_compliance_parsed(target_id, spec_context, parsed),
+                        timeout=120.0,
+                    )
+                else:
+                    result_dict = await asyncio.wait_for(
+                        self.compliance_agent.check_rules(parsed, spec_context),
+                        timeout=120.0,
+                    )
+                    violations = result_dict.get("violations", [])
+            except asyncio.TimeoutError:
+                logging.error("[FireWorkflow] compliance 검증 타임아웃(120s) — 빈 violations 반환")
+                violations = []
             t_comp = time.time() - t0 - t_parse - t_topo - t_geo - t_rag
 
             # 6. 리포트 (구형 execute / 신형 generate 어댑터)
