@@ -158,8 +158,16 @@ export const useSocket = () => {
           } | null;
           if (!p?.message) break;
           if (p.stage === "cad_data_ready") {
-            setPipelineProgress(null);
-            setAnalyzing(false);
+            // ✅ 수정: cad_data_ready는 도면 데이터가 백엔드에 도착한 중간 단계.
+            // 분석을 종료하지 않고, 진행 메시지만 업데이트 (isAnalyzing 유지).
+            // 이전 코드: setAnalyzing(false) → pendingReviewRef 기반 검토 트리거가 차단되던 버그
+            setPipelineProgress({
+              pipelineStartedAtIso: p.pipeline_started_at,
+              message: "도면 데이터 준비 완료, 에이전트 분석 시작 중...",
+              stage: p.stage,
+              stepMs: p.step_elapsed_ms ?? 0,
+              totalMs: p.total_elapsed_ms ?? 0,
+            });
             break;
           }
           setPipelineProgress({
