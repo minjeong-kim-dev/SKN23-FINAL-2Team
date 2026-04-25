@@ -199,7 +199,8 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
       );
       if (!res.ok) throw new Error(`${res.status}`);
       const data: DeviceEntry[] = await res.json();
-      setDeviceList(data);
+      const myId = localStorage.getItem("skn23_device_id") || "";
+      setDeviceList([...data].sort((a, b) => (a.id === myId ? -1 : b.id === myId ? 1 : 0)));
     } catch (e) {
       console.error("디바이스 목록 조회 실패:", e);
       setDeviceList([]);
@@ -327,7 +328,7 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
         setMyDeviceId("");
       }
       setShowDeleteModal(null);
-      showAlert("삭제 완료", "기기가 비활성화되었습니다.", "success");
+      showAlert("삭제 완료", "기기가 삭제되었습니다.", "success");
       fetchDevices();
     } catch {
       showAlert("오류", "기기 삭제 중 문제가 발생했습니다.", "error");
@@ -342,7 +343,7 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
 
   if (!isOpen) return null;
 
-  const activeDevices = deviceList.filter((d) => d.is_active);
+  const activeDevices = deviceList;
 
   return (
     <div
@@ -774,7 +775,6 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
               >
                 <div style={{ flex: 2.5 }}>기기 / 사용자</div>
                 <div style={{ flex: 2 }}>마지막 접속</div>
-                <div style={{ flex: 1, textAlign: "center" }}>상태</div>
                 <div style={{ width: "40px", textAlign: "center" }}>관리</div>
               </div>
 
@@ -844,17 +844,6 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
                             </span>
                           )}
                         </div>
-                        <div
-                          style={{
-                            color: T.textMuted,
-                            fontSize: "11px",
-                            marginTop: "3px",
-                          }}
-                        >
-                          {dev.os_user
-                            ? `${dev.os_user}@${dev.hostname}`
-                            : dev.hostname || "-"}
-                        </div>
                         {dev.machine_id && (
                           <div
                             style={{
@@ -876,43 +865,6 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
                       </div>
                       <div
                         style={{
-                          flex: 1,
-                          display: "flex",
-                          justifyContent: "center",
-                        }}
-                      >
-                        {dev.is_active ? (
-                          <span
-                            style={{
-                              background: "rgba(78,201,176,0.1)",
-                              color: T.success,
-                              padding: "4px 10px",
-                              borderRadius: "20px",
-                              fontSize: "11px",
-                              border: `1px solid rgba(78,201,176,0.2)`,
-                              display: "flex",
-                              alignItems: "center",
-                              gap: "4px",
-                            }}
-                          >
-                            <Check size={10} /> 활성
-                          </span>
-                        ) : (
-                          <span
-                            style={{
-                              background: "rgba(128,128,128,0.1)",
-                              color: T.textMuted,
-                              padding: "4px 10px",
-                              borderRadius: "20px",
-                              fontSize: "11px",
-                            }}
-                          >
-                            비활성
-                          </span>
-                        )}
-                      </div>
-                      <div
-                        style={{
                           width: "40px",
                           display: "flex",
                           justifyContent: "center",
@@ -928,7 +880,7 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
                               cursor: "pointer",
                               display: "flex",
                             }}
-                            title="이 기기 비활성화"
+                            title="이 기기 삭제"
                           >
                             <Trash2 size={16} />
                           </button>
@@ -1081,12 +1033,12 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
                 color: T.danger,
               }}
             >
-              기기 비활성화 확인
+              기기 삭제 확인
             </div>
             <div
               style={{ padding: "24px", textAlign: "center", color: T.text }}
             >
-              이 기기를 비활성화하시겠습니까?
+              이 기기를 영구 삭제하시겠습니까?
             </div>
             <div style={{ padding: "16px", display: "flex", gap: "8px" }}>
               <button
@@ -1101,7 +1053,7 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
                   cursor: "pointer",
                 }}
               >
-                예, 비활성화
+                예, 삭제합니다
               </button>
               <button
                 onClick={() => setShowDeleteModal(null)}

@@ -89,7 +89,7 @@ class Device(Base):
     is_active = Column(Boolean, default=True)
     first_seen = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True), onupdate=func.now())
-    display_name = Column(text)
+    display_name = Column(Text)
 
 
 class Payment(Base):
