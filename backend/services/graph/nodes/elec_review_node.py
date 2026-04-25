@@ -33,41 +33,8 @@ from backend.services.agents.common.multi_object_mapper import (
 )
 from backend.services.agents.elec.schemas import ELEC_SUB_AGENT_TOOLS
 from backend.services.agents.elec.sub.mapping import MappingAgent
-from backend.services.agents.elec.sub.topology import TopologyBuilder
-from backend.services.agents.elec.sub.law.interpreter import InterpreterAgent
-from backend.services.agents.elec.sub.law.evaluator import EvaluatorAgent
-from backend.services.agents.elec.sub.drawing import DrawingAgent
-
-from backend.services.agents.elec.sub.retrieval.search import SearchAgent
-from backend.services.agents.elec.sub.retrieval.reranker import RerankerAgent
-from backend.services.agents.elec.sub.modification.planner import PlannerAgent
-from backend.services.agents.elec.sub.modification.solver import SolverAgent
 from backend.services.payload_service import should_preserve_full_entities
 
-logger = logging.getLogger(__name__)
-
-state_manager = RedisStateManager()
-audit_logger = SystemAuditLogger()
-
-mapping_agent = MappingAgent()
-topology_builder = TopologyBuilder()
-search_agent = SearchAgent(db=None)
-reranker_agent = RerankerAgent()
-interpreter_agent = InterpreterAgent()
-evaluator_agent = EvaluatorAgent()
-planner_agent = PlannerAgent()
-drawing_agent = DrawingAgent()
-
-use_sllm = getattr(settings, "USE_SLLM", False)
-model_name = settings.LLM_MODEL_NAME if use_sllm else settings.OPENAI_MODEL_NAME
-api_val = settings.LLM_API_KEY if use_sllm else settings.OPENAI_API_KEY
-base_url_val = settings.LLM_ENDPOINT_URL if use_sllm else None
-
-llm = ChatOpenAI(
-    model=model_name,
-    temperature=0,
-    api_key=api_val,
-    base_url=base_url_val,
 from backend.services.agents.elec.workflow_handler import ElecWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
@@ -79,6 +46,8 @@ from backend.services.graph.state import (
     ReviewResult,
     ViolationItem,
 )
+
+logger = logging.getLogger(__name__)
 
 # 전기 도메인 레이어 보너스 설정 (L4=전기 블록, TEX=전기 주석 텍스트)
 _PIPING_LAYER_BONUS = LayerBonusConfig(block_layer="L4", text_layer="TEX", bonus=20.0)
@@ -381,8 +350,10 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
 
     intent = context.get("intent") or "answer"
     intent_line = (
-        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 위주 — 이때는 call_query_agent 또는 짧은 텍스트로 답하고, "
-        "call_review_agent(전수 검토)는 사용자가 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
+        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 — "
+        "인사나 일상 대화(안녕, 고마워 등)에는 도구 없이 직접 짧은 텍스트로만 답하세요. "
+        "전기설비 법규·시방서·설계 기준 등 기술 질문이면 call_query_agent를 쓰세요. "
+        "call_review_agent(전수 검토)는 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
         if intent == "answer"
         else
         f"사용자 의도(라우터): {intent} — review면 전수/위반 분석, action이면 call_action_agent로 선택 객체 수정 검토."
@@ -398,6 +369,7 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"{pending_hint}"
         f"\n\n[대화 메모리]\n{memory_text}"
         f"\n\n[도구 선택 기준]\n"
+        f"반드시 올바른 JSON 형식을 유지해주세요."
         f"- call_query_agent  : 시방서·규정·기준 정보 조회 요청\n"
         f"- call_review_agent : 도면 검토 및 위반사항 분석 요청\n"
         f"  ※ target_id: 설비 id 하나, 또는 'ALL'. 사용자가 드로잉에서 객쳐만 골랐으면 "
@@ -520,7 +492,6 @@ def _lines_to_bullet_block(p: str) -> str:
             out.append(f"- **{m5.group(1)}** {m5.group(2).strip()}")
             continue
         out.append(t)
-    # 빈 행이 과하면 정리
     return "\n".join(out)
 
 

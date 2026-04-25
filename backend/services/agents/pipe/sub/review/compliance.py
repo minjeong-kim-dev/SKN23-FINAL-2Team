@@ -53,8 +53,8 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 
 [도면 데이터 필드 설명]
 각 설비(element)는 다음 필드를 가집니다:
-  - id           : 설비 식별자 (TAG_NAME 또는 CAD handle — 위반 보고 시 반드시 이 값을 equipment_id로 사용)
-  - handle       : 원본 CAD handle
+  - id           : 설비 식별자 (TAG_NAME 또는 CAD handle)
+  - handle       : 원본 CAD handle (위반 보고 시 반드시 이 값을 equipment_id로 사용)
   - type         : 설비 유형 (한국어 전문 용어, 예: "게이트밸브 50A", "펌프 #01")
   - raw_type     : 원본 CAD 엔티티 타입 (LINE / CIRCLE / BLOCK 등)
   - layer        : CAD 레이어명

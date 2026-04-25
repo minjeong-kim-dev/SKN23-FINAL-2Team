@@ -16,7 +16,7 @@ Modification History :
 import contextlib
 import os
 os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
+# os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
 import asyncio
 import logging

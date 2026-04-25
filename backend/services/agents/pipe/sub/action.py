@@ -141,7 +141,10 @@ class ActionAgent:
                 response_format={"type": "json_object"},
             )
             if not isinstance(result, dict):
-                result = json.loads(result) if isinstance(result, str) else {}
+                if isinstance(result, str) and result.strip():
+                    result = json.loads(result)
+                else:
+                    result = {}
             result.setdefault("fixes", [])
             result.setdefault("analysis", "분석 완료")
             result.setdefault("message", f"선택 객체 {len(selected)}개 분석 완료. {len(result['fixes'])}개 수정 필요.")

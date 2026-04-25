@@ -43,7 +43,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
         while True:
             data = await websocket.receive_json()
             action = data.get("action", "")
-            domain = data.get("domain", "elec")
+            domain = data.get("domain", "pipe")
             session_id = data.get("session_id")
 
             # 1. React → C# 도면 재추출 요청 릴레이

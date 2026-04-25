@@ -270,6 +270,17 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         return _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
 
     if not isinstance(tool_calls, list) or not tool_calls:
+        # 일반 인사/단순 대화 → RAG 없이 직접 LLM 답변 (빠름)
+        if intent == "answer" and _is_casual_message(message):
+            logging.info("[PipingNode] casual message detected, direct LLM answer (no RAG)")
+            direct = await llm_service.generate_answer(
+                messages=[
+                    {"role": "system", "content": "당신은 친절한 배관 설비 전문 AI 어시스턴트입니다. 짧고 자연스럽게 대화하세요."},
+                    *([{"role": "user", "content": message}]),
+                ],
+            )
+            if isinstance(direct, str) and direct.strip():
+                return _format_state(state, [{"agent": "direct", "result": direct.strip()}])
         logging.warning(
             "[PipingNode] LLM tool 미선택, fallback 적용 (drawing=%s intent=%s)",
             has_drawing,
@@ -350,8 +361,10 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
 
     intent = context.get("intent") or "answer"
     intent_line = (
-        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 위주 — 이때는 call_query_agent 또는 짧은 텍스트로 답하고, "
-        "call_review_agent(전수 검토)는 사용자가 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
+        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 — "
+        "인사나 일상 대화(안녕, 고마워 등)에는 도구 없이 직접 짧은 텍스트로만 답하세요. "
+        "배관 법규·시방서·설계 기준 등 기술 질문이면 call_query_agent를 쓰세요. "
+        "call_review_agent(전수 검토)는 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
         if intent == "answer"
         else
         f"사용자 의도(라우터): {intent} — review면 전수/위반 분석, action이면 call_action_agent로 선택 객체 수정 검토."
@@ -848,6 +861,19 @@ async def _llm_map_unmapped(unmapped: list[str]) -> dict[str, str]:
     except Exception as exc:
         logging.warning("[PipingNode] 2차 LLM 매핑 실패: %s", exc)
     return {}
+
+
+_CASUAL_RE = re.compile(
+    r"^[\s!?.]*"
+    r"(안녕|하이|hi|hello|반가워|반갑|고마워|감사|ㅎㅇ|ㅋ+|ㅠ+|ㅎ+|헬로|잘있어|bye|바이|"
+    r"괜찮아|잘부탁|잘 부탁|맞아|그래|응|네|아니|알겠|좋아|오케이|ok|okay|"
+    r"수고|수고해|잠깐|잠시만|이봐|여보세요|뭐야|뭐임|뭐에요|어|오|아)"
+    r"[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+def _is_casual_message(message: str) -> bool:
+    return bool(_CASUAL_RE.match((message or "").strip())) and len((message or "").strip()) < 30
 
 
 def _make_fallback_call(

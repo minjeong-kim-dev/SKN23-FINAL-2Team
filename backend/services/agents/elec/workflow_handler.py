@@ -92,6 +92,11 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             return {"agent": "query", "result": result}
 
         # ── call_review_agent ─────────────────────────────────────────────────
+        # intent == "answer" 일 때 LLM이 review 도구를 잘못 선택한 경우 강제 전환
+        if func_name == "call_review_agent" and context.get("intent") == "answer":
+            logging.info("[ElecWorkflow] intent=answer → call_review_agent 차단, call_query_agent로 전환")
+            return await self._dispatch_tool("call_query_agent", args, context)
+
         if func_name == "call_review_agent":
             t0 = time.time()
             target_id  = args.get("target_id", "ALL")

@@ -26,8 +26,8 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '전기설비 �
 
 [도면 데이터 필드 설명]
 각 설비(element)는 다음 필드를 가집니다:
-  - id           : 설비 식별자 (TAG_NAME 또는 CAD handle — 위반 보고 시 반드시 이 값을 equipment_id로 사용)
-  - handle       : 원본 CAD handle
+  - id           : 설비 식별자 (TAG_NAME 또는 CAD handle)
+  - handle       : 원본 CAD handle (위반 보고 시 반드시 이 값을 equipment_id로 사용)
   - type         : 설비 유형
   - layer        : CAD 레이어명
   - position     : 설치 좌표 {{"x": float, "y": float}}
@@ -42,14 +42,17 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '전기설비 �
 
 [출력 JSON 스키마]
 반드시 아래 구조의 JSON 객체만 반환하고, 부가 설명은 절대 포함하지 마십시오.
+violation_type 은 반드시 아래 목록 중 정확히 하나의 소문자 문자열로 지정하십시오:
+  {_VIOLATION_TYPES_STR}
+current_value / required_value 는 빈 문자열 대신 실제 수치·단위를 포함한 문자열로 채우십시오.
 {{
   "violations": [
     {{
       "equipment_id":   "도면 데이터의 id 필드 값 (CAD handle — 예: '1A5F')",
-      "violation_type": "{_VIOLATION_TYPES_STR} 중 정확히 하나",
+      "violation_type": "위 목록 중 정확히 하나 (소문자, 예: voltage_drop_error)",
       "reference_rule": "위반 근거 시방서 원문 (직접 인용)",
-      "current_value":  "현재 도면 수치",
-      "required_value": "규정 요구 수치",
+      "current_value":  "현재 도면 수치 (예: 2.5SQ, 220V)",
+      "required_value": "규정 요구 수치 (예: 4.0SQ, 380V)",
       "reason":         "논리적 위반 사유 요약 (한국어)"
     }}
   ]
