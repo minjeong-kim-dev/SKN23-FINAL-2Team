@@ -22,14 +22,14 @@ namespace CadSllmAgent.Review
     public static class RevCloudDrawer
     {
         public const string ReviewLayer = "AI_REVIEW";
-        private const string XDataApp   = "CADSLLM";
-        private const string SummaryId  = "__SUMMARY__";
+        private const string XDataApp = "CADSLLM";
+        private const string SummaryId = "__SUMMARY__";
 
         private static readonly Dictionary<string, short> SeverityColor = new()
         {
             ["Critical"] = 1,   // 빨강
-            ["Major"]    = 30,  // 주황
-            ["Minor"]    = 50,  // 노랑
+            ["Major"] = 30,  // 주황
+            ["Minor"] = 50,  // 노랑
         };
 
         /// <summary>위반 entity 목록 전체에 RevCloud + 번호 마커를 그리고, 하단에 통합 요약 테이블을 생성한다.</summary>
@@ -73,8 +73,10 @@ namespace CadSllmAgent.Review
                                     var ext = ent.GeometricExtents;
                                     entity.BBox = new BoundingBox
                                     {
-                                        X1 = ext.MinPoint.X, Y1 = ext.MinPoint.Y,
-                                        X2 = ext.MaxPoint.X, Y2 = ext.MaxPoint.Y,
+                                        X1 = ext.MinPoint.X,
+                                        Y1 = ext.MinPoint.Y,
+                                        X2 = ext.MaxPoint.X,
+                                        Y2 = ext.MaxPoint.Y,
                                     };
                                     // Layer가 비어 있으면 실제 레이어로 보완
                                     if (string.IsNullOrEmpty(entity.Layer))
@@ -210,23 +212,23 @@ namespace CadSllmAgent.Review
         /// <summary>개별 구름마크 + 번호 마커(#N) 그리기.</summary>
         private static void DrawCloud(Transaction tr, Database db, AnnotatedEntity entity, int stackIndex, int number)
         {
-            var bbox   = entity.BBox!;
-            var viol   = entity.Violation!;
+            var bbox = entity.BBox!;
+            var viol = entity.Violation!;
             short colorIdx = SeverityColor.TryGetValue(viol.Severity, out short c) ? c : (short)1;
 
-            double margin    = Math.Max((bbox.X2 - bbox.X1 + bbox.Y2 - bbox.Y1) * 0.05, 1.0);
+            double margin = Math.Max((bbox.X2 - bbox.X1 + bbox.Y2 - bbox.Y1) * 0.05, 1.0);
             const double step = 52.0;
             double ox = stackIndex * step * 0.72, oy = stackIndex * step * 0.72;
             double x1 = bbox.X1 - margin + ox, y1 = bbox.Y1 - margin + oy;
             double x2 = bbox.X2 + margin + ox, y2 = bbox.Y2 + margin + oy;
 
-            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
             // RevCloud 폴리라인
             var cloud = BuildCloudPolyline(x1, y1, x2, y2);
             cloud.Layer = ReviewLayer;
-            cloud.Color = Color.FromColorIndex(ColorMethod.ByAci, colorIdx);
+            cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx);
             btr.AppendEntity(cloud);
             tr.AddNewlyCreatedDBObject(cloud, true);
             cloud.XData = MakeXData(viol.Id);
@@ -266,8 +268,8 @@ namespace CadSllmAgent.Review
             double baseSize = Math.Max(drawingW, drawingH);
 
             // 텍스트 높이·폭을 도면 크기에 비례하여 결정
-            double textH    = Math.Clamp(baseSize * 0.018, 4.0, 80.0);
-            double tableW   = Math.Clamp(drawingW * 0.9,  200.0, 3000.0);
+            double textH = Math.Clamp(baseSize * 0.018, 4.0, 80.0);
+            double tableW = Math.Clamp(drawingW * 0.9, 200.0, 3000.0);
 
             // 요약 테이블 위치: 도면 전체 bbox 하단 + 여백
             double tableX = minX;
@@ -287,11 +289,11 @@ namespace CadSllmAgent.Review
                 string sev = v.Severity switch
                 {
                     "Critical" => "◆ Critical",
-                    "Major"    => "▲ Major",
-                    _          => "● Minor",
+                    "Major" => "▲ Major",
+                    _ => "● Minor",
                 };
                 string handle = string.IsNullOrEmpty(e.Handle) ? "?" : e.Handle;
-                string layer  = string.IsNullOrEmpty(e.Layer)  ? "?" : e.Layer;
+                string layer = string.IsNullOrEmpty(e.Layer) ? "?" : e.Layer;
 
                 // #N 행
                 sb.Append($"{{\\H1.15x;#{i + 1}  {sev}}}  ");
@@ -315,18 +317,18 @@ namespace CadSllmAgent.Review
                 sb.Append("\\P");  // 항목 간 빈 줄
             }
 
-            var bt  = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
             var mtext = new MText
             {
-                Location    = new Point3d(tableX, tableY, 0),
-                TextHeight  = textH,
-                Width       = tableW,
-                Contents    = sb.ToString(),
-                Layer       = ReviewLayer,
-                Color       = Color.FromColorIndex(ColorMethod.ByAci, 7),  // 흰색
-                Attachment  = AttachmentPoint.TopLeft,
+                Location = new Point3d(tableX, tableY, 0),
+                TextHeight = textH,
+                Width = tableW,
+                Contents = sb.ToString(),
+                Layer = ReviewLayer,
+                Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, 7),  // 흰색
+                Attachment = AttachmentPoint.TopLeft,
             };
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
@@ -370,12 +372,12 @@ namespace CadSllmAgent.Review
             double textH = Math.Clamp(Math.Min(cloudW, cloudH) * 0.18, 3.0, 60.0);
             return new MText
             {
-                Location   = new Point3d(x, y + textH * 0.3, 0),
+                Location = new Point3d(x, y + textH * 0.3, 0),
                 TextHeight = textH,
-                Width      = cloudW,
-                Contents   = $"#{number}",
-                Layer      = ReviewLayer,
-                Color      = Color.FromColorIndex(ColorMethod.ByAci, colorIdx),
+                Width = cloudW,
+                Contents = $"#{number}",
+                Layer = ReviewLayer,
+                Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx),
                 Attachment = AttachmentPoint.BottomLeft,
             };
         }
@@ -389,8 +391,8 @@ namespace CadSllmAgent.Review
 
         private static ResultBuffer MakeXData(string id) =>
             new(
-                new TypedValue((int)DxfCode.ExtendedDataRegAppName,   XDataApp),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString,  id)
+                new TypedValue((int)DxfCode.ExtendedDataRegAppName, XDataApp),
+                new TypedValue((int)DxfCode.ExtendedDataAsciiString, id)
             );
 
         private static void EnsureLayer(Database db, Transaction tr)
