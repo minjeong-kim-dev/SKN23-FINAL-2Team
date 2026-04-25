@@ -7,6 +7,7 @@ Modification History :
     - 2026-04-21 : API Key(org) 검증, GET temp/{id}/chunks
 """
 
+import asyncio
 import datetime
 import logging
 
@@ -91,35 +92,56 @@ async def upload_temp_document(
                 detail="RunPod가 설정되지 않았습니다. .env에 RUNPOD_ENDPOINT_ID, RUNPOD_API_KEY를 넣고 서버를 재시작하세요.",
             )
 
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            response = await client.post(
-                f"https://api.runpod.ai/v2/{ep}/runsync",
-                headers={"Authorization": f"Bearer {rk}"},
-                json={
-                    "input": {
-                        "doc_type": "temp",
-                        "file_url": presigned_url,
-                        "doc_name": original_name,
-                        "domain": domain_type,
-                        "category": category,
-                        "org_id": org_id,
-                        "temp_document_id": str(doc_id),
-                    }
-                },
-            )
+        max_retries = 3
+        retry_delay = 2.0
+        
+        for attempt in range(max_retries):
+            try:
+                async with httpx.AsyncClient(timeout=300.0) as client:
+                    response = await client.post(
+                        f"https://api.runpod.ai/v2/{ep}/runsync",
+                        headers={"Authorization": f"Bearer {rk}"},
+                        json={
+                            "input": {
+                                "doc_type": "temp",
+                                "file_url": presigned_url,
+                                "doc_name": original_name,
+                                "domain": domain_type,
+                                "category": category,
+                                "org_id": org_id,
+                                "temp_document_id": str(doc_id),
+                            }
+                        },
+                    )
 
-            if response.status_code != 200:
-                await document_service.update_document_status(db, doc_id, "error")
-                body_preview = (response.text or "")[:500]
-                logger.error(
-                    "RunPod HTTP %s: %s",
-                    response.status_code,
-                    body_preview,
-                )
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"RunPod API 호출 실패 (HTTP {response.status_code}). 키·엔드포인트 ID·크레딧을 확인하세요.",
-                )
+                if response.status_code == 200:
+                    break
+                elif response.status_code in (500, 502, 503, 504) and attempt < max_retries - 1:
+                    logger.warning(
+                        "RunPod HTTP %s: %s, retrying in %ss... (attempt %s/%s)",
+                        response.status_code, (response.text or "")[:100], retry_delay, attempt + 1, max_retries
+                    )
+                    await asyncio.sleep(retry_delay)
+                    retry_delay *= 2
+                    continue
+                else:
+                    if response.status_code != 200:
+                        await document_service.update_document_status(db, doc_id, "error")
+                        body_preview = (response.text or "")[:500]
+                        logger.error("RunPod HTTP %s: %s", response.status_code, body_preview)
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"RunPod API 호출 실패 (HTTP {response.status_code}). 키·엔드포인트 ID·크레딧을 확인하세요.",
+                        )
+                    break
+            except (httpx.RequestError, httpx.TimeoutException) as exc:
+                if attempt < max_retries - 1:
+                    logger.warning("RunPod Network Error: %s, retrying in %ss... (attempt %s/%s)", exc, retry_delay, attempt + 1, max_retries)
+                    await asyncio.sleep(retry_delay)
+                    retry_delay *= 2
+                else:
+                    await document_service.update_document_status(db, doc_id, "error")
+                    raise HTTPException(status_code=500, detail=f"RunPod API 통신 실패: {exc}")
 
             result = response.json()
             if result.get("status") != "COMPLETED":

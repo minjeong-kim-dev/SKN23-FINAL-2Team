@@ -14,6 +14,7 @@ Modification History :
     - 2026-04-22 : call_review — ComplianceAgent.check_compliance_parsed (elements 다회 LLM)
 """
 
+import asyncio
 import json
 import logging
 import re as _re
@@ -224,15 +225,25 @@ class PipeWorkflowHandler:
                         effective_target,
                     )
 
-                # 4. 규정 검증 (spec_context 없으면 건너뜀) — 컨텍스트 한도 시 elements 를 쪼개 LLM 병행 호출
+                # 4. 규정 검증 (spec_context 없으면 건너뜀) — 120초 타임아웃 적용
                 t0 = time.time()
-                violations = (
-                    await self.compliance_agent.check_compliance_parsed(
-                        effective_target, spec_context, parsed
+                try:
+                    violations = (
+                        await asyncio.wait_for(
+                            self.compliance_agent.check_compliance_parsed(
+                                effective_target, spec_context, parsed
+                            ),
+                            timeout=120.0,
+                        )
+                        if spec_context
+                        else []
                     )
-                    if spec_context
-                    else []
-                )
+                except asyncio.TimeoutError:
+                    logging.error(
+                        "[WorkflowHandler] compliance 검증 타임아웃(120s) target=%s — 빈 violations 반환",
+                        effective_target,
+                    )
+                    violations = []
                 t_compliance = time.time() - t0
 
                 # 5. 리포트 생성

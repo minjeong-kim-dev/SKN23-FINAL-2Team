@@ -113,17 +113,51 @@ class CadDataService:
             logger.warning("[CadDataService] focus 키 삭제 실패 session=%s: %s", session_id, e)
 
     async def set_extraction_staging(self, session_id: str, data: dict[str, Any]) -> None:
-        """C# /analyze 청크 병합: merged_cad + staged_focus (첫 청크) 임시 보관."""
+        """
+        청크 병합 메타데이터 저장 (entities 배열 제외 — 별도 list key에 RPUSH).
+        merged_cad 의 entities 키는 제거하고 merged_cad_meta 로 저장합니다.
+        """
         if not session_id or not data:
             return
+        meta: dict[str, Any] = {}
+        for k, v in data.items():
+            if k == "merged_cad" and isinstance(v, dict):
+                meta["merged_cad_meta"] = {ek: ev for ek, ev in v.items() if ek != "entities"}
+            else:
+                meta[k] = v
         key = f"cad_extraction_staging:{session_id}"
         try:
             await self.redis.setex(
-                key, self.EXTRACTION_STAGING_TTL, json.dumps(data, ensure_ascii=False)
+                key, self.EXTRACTION_STAGING_TTL, json.dumps(meta, ensure_ascii=False)
             )
         except Exception as e:
             logger.error("[CadDataService] extraction staging 저장 실패 session=%s: %s", session_id, e)
             raise
+
+    async def push_extraction_chunk_entities(self, session_id: str, entities: list) -> None:
+        """청크 엔티티를 Redis list 에 RPUSH — 값 하나씩 추가하므로 단일 값이 커지지 않음."""
+        if not session_id or not entities:
+            return
+        key = f"cad_extraction_entities:{session_id}"
+        try:
+            pipe = self.redis.pipeline(transaction=True)
+            for ent in entities:
+                pipe.rpush(key, json.dumps(ent, ensure_ascii=False))
+            pipe.expire(key, self.EXTRACTION_STAGING_TTL)
+            await pipe.execute()
+        except Exception as e:
+            logger.error("[CadDataService] entity chunk RPUSH 실패 session=%s: %s", session_id, e)
+            raise
+
+    async def pop_all_extraction_entities(self, session_id: str) -> list:
+        """Redis list 에서 누적된 모든 엔티티를 읽어 반환."""
+        key = f"cad_extraction_entities:{session_id}"
+        try:
+            raws = await self.redis.lrange(key, 0, -1)
+            return [json.loads(r) for r in raws]
+        except Exception as e:
+            logger.warning("[CadDataService] entity list 조회 실패 session=%s: %s", session_id, e)
+            return []
 
     async def get_extraction_staging(self, session_id: str) -> dict[str, Any] | None:
         key = f"cad_extraction_staging:{session_id}"
@@ -140,7 +174,10 @@ class CadDataService:
 
     async def clear_extraction_staging(self, session_id: str) -> None:
         try:
-            await self.redis.delete(f"cad_extraction_staging:{session_id}")
+            await self.redis.delete(
+                f"cad_extraction_staging:{session_id}",
+                f"cad_extraction_entities:{session_id}",
+            )
         except Exception as e:
             logger.warning(
                 "[CadDataService] extraction staging 삭제 실패 session=%s: %s", session_id, e

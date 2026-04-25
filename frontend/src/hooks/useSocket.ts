@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 // src/hooks/useSocket.ts
 import { useEffect, useRef, useCallback, useState } from "react";
 import useAgentStore from "../store/agentStore";
@@ -109,15 +110,14 @@ export const useSocket = () => {
           setAnalyzing(false);
           setProgressMessage(null);
           const t = Date.now();
+          const hasSources = Array.isArray(data.sources) && data.sources.length > 0;
           addMessage({
             id: `c-${t}`,
             ts: t,
             sender: "agent",
             text: data.message ?? data.payload?.message ?? "",
             timestamp: new Date().toISOString(),
-            sources: Array.isArray(data.sources) && data.sources.length > 0
-              ? data.sources
-              : undefined,
+            sources: hasSources ? data.sources : undefined,
             streaming: true,
           });
           break;

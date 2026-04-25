@@ -1191,28 +1191,15 @@ function ChatApp() {
       clearReviewUiFully();
       const list = await fetchSessionList(id).catch(() => []);
       setSessions(list);
-      if (list.length > 0) {
-        const last = list[0];
-        setSessionId(last.id);
-        const dbMessages = await fetchSessionMessages(last.id).catch(() => []);
-        if (dbMessages.length > 0) {
-          setMessages(
-            dbMessages.map((m) => ({
-              id: m.id,
-              ts: new Date(m.created_at).getTime(),
-              sender: m.role === "user" ? "user" : "agent",
-              text: m.content,
-            }))
-          );
-        } else {
-          setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
-        }
-        setView("chat");
+      const ns = await createSession(id, file).catch(() => null);
+      if (ns) {
+        setSessionId(ns.id);
+        setSessions((p) => [ns, ...p]);
       } else {
         setSessionId("");
-        setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
-        setView("sessions");
       }
+      setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+      setView("chat");
     },
     [clearReviewUiFully, setMessages],
   );
