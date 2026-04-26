@@ -18,6 +18,43 @@ _MAX_LAYOUT_DATA_CHARS = 48_000
 _MAX_LAYOUT_PER_CHUNK_CHARS = 32_000
 _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
+# ── LLM 전송 전 element 경량화 ──────────────────────────────────────────────────
+# 기하 좌표(bbox, position 등) 및 내부 CAD 메타는 규정 검증에 불필요 → 제거해 TPM 절감
+_ELEMENT_GEO_STRIP: frozenset[str] = frozenset({
+    "bbox", "start", "end", "extents", "rotation",
+    "coordinates", "position", "raw_type", "tag_name",
+})
+# attributes / properties 에서 규정 검토에 필요한 키만 유지
+_ATTRS_COMPLIANCE_KEYS: frozenset[str] = frozenset({
+    "voltage", "capacity", "phase", "usage",
+    "sq", "ampere",
+})
+
+
+def _slim_element(el: dict) -> dict:
+    """element dict에서 기하·내부 필드를 제거하고 attributes를 필터링한다."""
+    slim = {k: v for k, v in el.items() if k not in _ELEMENT_GEO_STRIP}
+    raw_attrs = slim.pop("attributes", None)
+    if isinstance(raw_attrs, dict) and raw_attrs:
+        kept = {k: v for k, v in raw_attrs.items() if k.lower() in _ATTRS_COMPLIANCE_KEYS}
+        if kept:
+            slim["attributes"] = kept
+    return slim
+
+
+def _slim_parsed_for_llm(parsed: dict) -> dict:
+    """check_compliance_parsed 진입 시 parsed 전체를 경량화.
+    elements 목록만 slim하고 topology·clearances 등 공간 분석 결과는 그대로 유지한다.
+    """
+    slimmed = dict(parsed)
+    if "elements" in slimmed:
+        slimmed["elements"] = [
+            _slim_element(el)
+            for el in (slimmed["elements"] or [])
+            if isinstance(el, dict)
+        ]
+    return slimmed
+
 _VIOLATION_TYPES_STR = " | ".join(v.value for v in ElectricViolationType)
 
 _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '전기설비 규정 검증 서브 에이전트'입니다.
@@ -101,26 +138,40 @@ class ComplianceAgent:
         elements = (parsed or {}).get("elements") or []
         if not elements:
             return []
-        layout_str = json.dumps(parsed, ensure_ascii=False)
+
+        # ── LLM 전송 전 경량화: 기하 좌표·내부 메타 제거, attributes 필터링 ────
+        slim = _slim_parsed_for_llm(parsed)
+        slim_elements = slim.get("elements", [])
+        layout_str = json.dumps(slim, ensure_ascii=False)
+        orig_chars = len(json.dumps(parsed, ensure_ascii=False))
+        logging.info(
+            "[ComplianceAgent] 경량화 완료: %d → %d chars (%.0f%% 절감)",
+            orig_chars, len(layout_str),
+            (1 - len(layout_str) / max(orig_chars, 1)) * 100,
+        )
+
         spec_n = len(spec_context or "")
-        lay_n = len(layout_str)
-        
+        lay_n  = len(layout_str)
+
         if lay_n <= _MAX_LAYOUT_DATA_CHARS and spec_n <= _MAX_SPEC_CONTEXT_CHARS and (lay_n + spec_n) < 70_000:
             return await self.check_compliance(target_id, spec_context, layout_str)
 
-        parts = _split_elements_by_json_size(elements)
+        # 청크 분할도 slim된 elements 기준으로 수행
+        parts = _split_elements_by_json_size(slim_elements)
         total = len(parts)
-        if not parts: return []
+        if not parts:
+            return []
 
         sem = asyncio.Semaphore(_MAX_COMPLIANCE_LLM_CONCURRENT)
 
         async def _one(k: int, el_chunk: list) -> list:
             async with sem:
                 sub: dict = {"elements": el_chunk}
-                if k == 0 and isinstance(parsed, dict):
-                    for key in ("error", "metadata"):
-                        if key in parsed and parsed.get(key) is not None:
-                            sub[key] = parsed[key]
+                if k == 0 and isinstance(slim, dict):
+                    for key in ("error", "metadata", "elec_topology",
+                                "conduit_clearances", "panel_clearances"):
+                        if key in slim and slim.get(key) is not None:
+                            sub[key] = slim[key]
                 sub_str = json.dumps(sub, ensure_ascii=False)
                 t_id = target_id
                 if (target_id or "") == "ALL" and el_chunk:
@@ -128,7 +179,9 @@ class ComplianceAgent:
                 info = f"\n(검토 구간: {k + 1}/{total} 청크)"
                 return await self.check_compliance(t_id, spec_context, sub_str, extra_user_suffix=info)
 
-        chunk_results = await asyncio.gather(*(_one(k, parts[k]) for k in range(total)), return_exceptions=True)
+        chunk_results = await asyncio.gather(
+            *(_one(k, parts[k]) for k in range(total)), return_exceptions=True
+        )
         merged: list = []
         for r in chunk_results:
             if isinstance(r, list):

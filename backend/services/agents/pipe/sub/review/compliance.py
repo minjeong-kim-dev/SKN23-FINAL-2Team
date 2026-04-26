@@ -31,6 +31,45 @@ _MAX_LAYOUT_PER_CHUNK_CHARS = 50_000
 # sLLM 동시에 너무 많이 때리지 않도록 (vLLM/런팟 OOM·큐 밀림 방지)
 _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
+# ── LLM 전송 전 element 경량화 ──────────────────────────────────────────────────
+# 기하 좌표(bbox, start, end 등) 및 내부 CAD 메타는 규정 검증에 불필요 → 제거해 TPM 절감.
+# pipe는 position(이격·위치 판단)과 diameter_mm·pressure_mpa·slope_pct·material을 유지한다.
+_ELEMENT_GEO_STRIP: frozenset[str] = frozenset({
+    "bbox", "start", "end", "extents", "rotation",
+    "coordinates", "raw_type",
+})
+# attributes 에서 규정 검토에 필요한 키만 유지 (TAG_NAME·SIZE·MATERIAL 포함)
+_ATTRS_COMPLIANCE_KEYS: frozenset[str] = frozenset({
+    "tag_name", "size", "material",
+    "voltage", "capacity", "phase", "usage",
+})
+
+
+def _slim_element(el: dict) -> dict:
+    """element dict에서 기하·내부 필드를 제거하고 attributes를 필터링한다."""
+    slim = {k: v for k, v in el.items() if k not in _ELEMENT_GEO_STRIP}
+    raw_attrs = slim.pop("attributes", None)
+    if isinstance(raw_attrs, dict) and raw_attrs:
+        kept = {k: v for k, v in raw_attrs.items() if k.lower() in _ATTRS_COMPLIANCE_KEYS}
+        if kept:
+            slim["attributes"] = kept
+    return slim
+
+
+def _slim_parsed_for_llm(parsed: dict) -> dict:
+    """check_compliance_parsed 진입 시 parsed 전체를 경량화.
+    elements 목록만 slim하고 pipe_topology·mep_clearances·wall_clearances 등
+    공간 분석 결과는 그대로 유지한다.
+    """
+    slimmed = dict(parsed)
+    if "elements" in slimmed:
+        slimmed["elements"] = [
+            _slim_element(el)
+            for el in (slimmed["elements"] or [])
+            if isinstance(el, dict)
+        ]
+    return slimmed
+
 _VIOLATION_TYPES_STR = " | ".join(v.value for v in PipingViolationType)
 
 _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 규정 검증 서브 에이전트'입니다.
@@ -146,11 +185,21 @@ class ComplianceAgent:
         elements = (parsed or {}).get("elements") or []
         if not elements:
             return []
-        layout_str = json.dumps(parsed, ensure_ascii=False)
+
+        # ── LLM 전송 전 경량화: 기하 좌표·내부 메타 제거, attributes 필터링 ────
+        slim = _slim_parsed_for_llm(parsed)
+        slim_elements = slim.get("elements", [])
+        layout_str = json.dumps(slim, ensure_ascii=False)
+        orig_chars = len(json.dumps(parsed, ensure_ascii=False))
+        logging.info(
+            "[ComplianceAgent] 경량화 완료: %d → %d chars (%.0f%% 절감)",
+            orig_chars, len(layout_str),
+            (1 - len(layout_str) / max(orig_chars, 1)) * 100,
+        )
+
         # 1회 호출: 잘림 없이(각각 cap 이하) + 합이 대략 모델 한도 안. — **실제** len 으로 판정해야 함.
-        # (이전) min(len, cap) 으로 합산하면 40만 자 레이아웃이 4.8만처럼 보여 잘못 단일 호출 → 내부 48k 절단만 발생.
         spec_n = len(spec_context or "")
-        lay_n = len(layout_str)
+        lay_n  = len(layout_str)
         if (
             lay_n <= _MAX_LAYOUT_DATA_CHARS
             and spec_n <= _MAX_SPEC_CONTEXT_CHARS
@@ -158,7 +207,8 @@ class ComplianceAgent:
         ):
             return await self.check_compliance(target_id, spec_context, layout_str)
 
-        parts = _split_elements_by_json_size(elements)
+        # 청크 분할도 slim된 elements 기준으로 수행
+        parts = _split_elements_by_json_size(slim_elements)
         total = len(parts)
         if not parts:
             return []
@@ -166,7 +216,7 @@ class ComplianceAgent:
         logging.info(
             "[ComplianceAgent] LLM 다중 청크 검토(병렬, 동시최대=%s): elements=%s → %s회, 레이아웃~%s자/청크",
             _MAX_COMPLIANCE_LLM_CONCURRENT,
-            len(elements),
+            len(slim_elements),
             total,
             _MAX_LAYOUT_PER_CHUNK_CHARS,
         )
@@ -175,8 +225,8 @@ class ComplianceAgent:
         async def _one(k: int, el_chunk: list) -> list:
             async with sem:
                 sub: dict = {"elements": el_chunk}
-                if k == 0 and isinstance(parsed, dict):
-                    ae = parsed.get("arch_elements")
+                if k == 0 and isinstance(slim, dict):
+                    ae = slim.get("arch_elements")
                     if isinstance(ae, list) and ae:
                         sub["arch_elements"] = ae
                     for key in (
@@ -190,8 +240,8 @@ class ComplianceAgent:
                         "mep_clearances",
                         "wall_clearances",
                     ):
-                        if key in parsed and parsed.get(key) is not None:
-                            sub[key] = parsed[key]
+                        if key in slim and slim.get(key) is not None:
+                            sub[key] = slim[key]
                 sub_str = json.dumps(sub, ensure_ascii=False)
                 t_id = target_id
                 info = (
