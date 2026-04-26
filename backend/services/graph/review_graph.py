@@ -15,6 +15,12 @@ Modification History :
 
     - 2026-04-18 (김지우) : 전기 도메인 그래프 인스턴스 추가 (electric_review_graph 파일 필요 부분만 가져옴)
 
+    - 2026-04-25 (김다빈) : arch_review_graph를 전용 노드(arch_review_node)로 교체.
+                            기존 공통 템플릿(review_agent_node)은 handle→RevCloud 정합이 없어
+                            건축 위반 엔티티가 CAD에 정확히 표시되지 않는 버그가 있었음.
+                            arch_review_node는 ArchAgent._violations_from_report_items()와
+                            _build_pending_fixes()를 재사용하여 handle→object_id 체인 보장.
+
 """
 from __future__ import annotations
 
@@ -43,6 +49,7 @@ def build_review_graph(node_fn: Callable = review_agent_node):
     return workflow.compile()
 
 from backend.services.graph.nodes.elec_review_node import elec_review_node
+from backend.services.graph.nodes.arch_review_node import arch_review_node
 
 def build_electric_graph():
     """하위 호환: 전기 그래프 인스턴스(지연 생성)."""
@@ -53,6 +60,6 @@ electric_review_graph = build_review_graph(node_fn=elec_review_node)
 
 
 pipe_review_graph = build_review_graph(node_fn=pipe_review_node)
-arch_review_graph = build_review_graph(node_fn=review_agent_node)
+arch_review_graph = build_review_graph(node_fn=arch_review_node)
 fire_review_graph = build_review_graph(node_fn=review_agent_node)
 review_graph = build_review_graph()
