@@ -113,10 +113,9 @@ class ParserAgent:
             "material": material,
             "attributes": attrs,
         }
-        for k in ("start", "end", "bbox"):
-            if k in item:
-                out_el[k] = item[k]
-                
+        # start/end/bbox 기하 좌표는 LLM 프롬프트 토큰을 낭비하므로 전달하지 않음
+        # (ComplianceAgent는 규정 검증에 이 필드를 직접 사용하지 않음)
+
         lr = item.get("layer_role")
         if lr is not None:
             out_el["layer_role"] = lr

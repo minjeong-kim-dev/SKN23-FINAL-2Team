@@ -244,27 +244,30 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
 
     # ── 3. 매핑 로직 (Answer면 생략, Action이면 Fast, Review면 Full) ───────
     if has_drawing and intent != "answer":
-        # 4a. 이름 매핑
-        mapper = MappingAgent(org_id=org_id, db=db)
-        mapping_result = mapper.execute(drawing_data)
-        
+        import asyncio as _asyncio
+
+        # 이름 매핑(sync, 캐싱된 인스턴스)과 위치 매핑(async LLM)을 병렬 실행
+        def _do_name_mapping() -> dict:
+            mapper = MappingAgent.get_instance(org_id=org_id)
+            return mapper.execute(drawing_data)
+
+        mapping_result, obj_mappings = await _asyncio.gather(
+            _asyncio.to_thread(_do_name_mapping),
+            run_object_mapping(
+                drawing_data,
+                domain_hint="전기",
+                log_prefix="[ElectricNode]",
+                layer_bonus_config=ELEC_LAYER_BONUS,
+            ),
+        )
+
         context["mapping_table"]   = mapping_result
         context["style_map"]       = mapping_result.get("style_map", {})
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
-        lap_t = _lap("3. 이름 매핑", lap_t)
+        context["object_mapping"]  = obj_mappings
+        lap_t = _lap("3+4b. 이름/위치 매핑 병렬", lap_t)
 
-        # 4b. 위치 매핑
-        session_id = str(state.get("session_id") or "")
-        context["object_mapping"] = await run_object_mapping(
-            drawing_data,
-            domain_hint="전기",
-            log_prefix="[ElectricNode]",
-            layer_bonus_config=ELEC_LAYER_BONUS,
-        )
-        lap_t = _lap("4b. 다중객체 위치 매핑", lap_t)
-
-        obj_mappings = context["object_mapping"]
         auto_cnt = sum(1 for m in obj_mappings if m.get("method") == "auto")
         llm_cnt = sum(1 for m in obj_mappings if m.get("method") == "llm_fallback")
         print(f"[ElectricNode MAP]  객체 매핑 결과: 총={len(obj_mappings)}쌍 (자동={auto_cnt}, LLM={llm_cnt})")

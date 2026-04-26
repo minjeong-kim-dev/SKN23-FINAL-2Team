@@ -41,8 +41,12 @@ namespace CadSllmAgent
         {
             try
             {
-                // 1. 도면이 바뀌었으니 React의 위반사항 UI를 비워라! (새 액션 추가 권장)
+                // 1. 도면이 바뀌었으니 React의 위반사항 UI를 비워라!
                 AgentPalette.PostMessage("{\"action\":\"CLEAR_REVIEW_UI\"}");
+
+                // 2. 새 Document에 ImpliedSelectionChanged 재등록 (문서 전환 시 이벤트 복원)
+                //    기존 Document의 핸들러는 HookSelectionEvents 내부에서 자동 해제됨
+                CadDataExtractor.HookSelectionEvents(forceRehook: true);
 
                 var dir = TempSpecLinkService.GetActiveDwgDirectory();
                 if (!string.IsNullOrEmpty(dir))
