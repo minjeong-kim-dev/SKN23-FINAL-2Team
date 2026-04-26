@@ -14,6 +14,8 @@ Modification History :
     - 2026-04-23 : CAD_JSON_DEBUG 시 규정 LLM 응답 JSON 키·첫 위반 필드 키 로그
     - 2026-04-23 : 1회 호출 vs 청크 분기 — min(길이, cap)이 아닌 실제 len 으로 판단(대형 도면 오판 방지)
     - 2026-04-26 : LLM 토큰 초과(TPM) 방지를 위한 강력한 Whitelist 기반 데이터 경량화 적용
+    - 2026-04-26 : 건축(A-/S-)·치수(DIM/DIMS/CEN 등) 레이어 엔티티 검증 대상 제외,
+                  reference_rule 미제시 위반 후처리 제거
 """
 
 import asyncio
@@ -35,7 +37,7 @@ _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 # ── LLM 전송 전 element 경량화 (Whitelist 방식) ──────────────────────────────────
 # TPM 한도 초과 방지를 위해 규정 검증에 꼭 필요한 속성만 허용합니다.
 _ELEMENT_WHITELIST: frozenset[str] = frozenset({
-    "handle", "id", "type", "layer", "name", "text", 
+    "handle", "id", "type", "layer", "name", "text",
     "diameter_mm", "pressure_mpa", "slope_pct", "material"
 })
 
@@ -43,17 +45,26 @@ _ATTRS_COMPLIANCE_KEYS: frozenset[str] = frozenset({
     "tag_name", "size", "material", "flow", "pressure", "diameter", "pipe_type"
 })
 
-
 def _slim_element(el: dict) -> dict:
     """
     element dict에서 Whitelist에 있는 키만 남기고 모두 버립니다.
     특히 좌표(bbox, coordinates) 등 무거운 기하 데이터는 원천 차단됩니다.
+
+    layer_role이 "arch" 또는 "aux"인 엔티티는 배관 규정 검증 대상이 아니므로 제거.
+    layer_role이 "unknown"인 엔티티도 제거 — 레이어 역할이 불명확한 경우 오검출 방지.
+    사용자별 레이어 역할 설정은 DB mapping_rules.layer_role 컬럼으로 구성하세요.
     """
+    layer_role = str(el.get("layer_role") or "")
+    # mep만 검증 대상 — arch/aux/unknown/미분류 모두 제외
+    if layer_role and layer_role != "mep":
+        return {}
+    # layer_role 미설정(파싱 경로 차이 등) 시 fallback: 기존 동작 유지
+
     slim = {}
     for k, v in el.items():
         if k in _ELEMENT_WHITELIST:
             slim[k] = v
-            
+
     # 의미 없는 단순 선형 객체(LINE)인데 텍스트/이름도 없으면 빈 딕셔너리 반환하여 제거
     ent_type = slim.get("type", "").upper()
     if ent_type in ["LINE", "LWPOLYLINE"] and not slim.get("text") and not slim.get("name"):
@@ -64,7 +75,7 @@ def _slim_element(el: dict) -> dict:
         kept = {k: v for k, v in raw_attrs.items() if k.lower() in _ATTRS_COMPLIANCE_KEYS}
         if kept:
             slim["properties"] = kept
-            
+
     return slim
 
 
@@ -90,6 +101,21 @@ _VIOLATION_TYPES_STR = " | ".join(v.value for v in PipingViolationType)
 _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 규정 검증 서브 에이전트'입니다.
 오직 RAG를 통해 제공된 [시방서 규정]만을 근거로 [현재 도면 데이터]의 정합성을 평가하십시오.
 사전 학습된 외부 지식을 개입시켜서는 안 됩니다.
+
+[절대 금지 사항]
+1. `reference_rule`은 위에 제공된 [시방서 규정] 원문을 직접 인용해야 합니다.
+   시방서에 명시된 조항이 없다면 위반으로 보고하지 마십시오. 빈 문자열·추상적 표현은 금지입니다.
+2. `reason`은 반드시 `reference_rule`과 동일한 주제여야 합니다.
+   reference_rule이 헤드 간격 규정이라면 reason도 헤드 간격에 관한 것이어야 하며,
+   reference_rule이 가스계량기 이격에 관한 것이라면 reason도 그에 맞게 작성하십시오.
+   서로 다른 규정·설비를 섞어 위반을 만들어서는 안 됩니다.
+3. `required_value`의 수치 방향(이하/이상/미만/초과)은 `reference_rule`과 반드시 일치해야 합니다.
+   reference_rule에 "2m 이하로 한다"가 있다면 required_value는 "2m 이하"여야 합니다.
+   "이하" 규정을 "이상"으로, "이상" 규정을 "이하"로 반전시키는 것은 절대 금지입니다.
+4. 아래 레이어 유형에 속하는 엔티티는 배관 규정 검증 대상이 아니므로 절대 위반으로 보고하지 마십시오:
+   - 건축·구조 레이어: A-* / S-* 접두어, ARCH, WALL, COLUMN, SLAB, BEAM, STRUCTURE 등
+   - 치수·주석 레이어: DIM, DIMS, DIMENSION, CEN, CENTER, ANNO, ANNOTATION, 치수 등
+   - 보조·참조 레이어: DEFPOINTS, GRID, HATCH, XREF, VIEWPORT, TITLEBLOCK 등
 
 [건축·구조 참조 (arch_elements, 선택)]
   JSON에 `arch_elements` 배열이 있으면, 이는 A-/S- 레이어(건축·구조) 또는
@@ -143,6 +169,63 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
     }}
   ]
 }}"""
+
+
+def _is_direction_contradictory(v: dict) -> bool:
+    """
+    reference_rule의 기준 방향과 required_value가 모순인지 확인.
+    예) reference_rule에 "이하로 한다"가 있는데 required_value에 "이상"이 있으면 모순.
+    → LLM이 두 규정을 섞었을 가능성이 높음.
+    """
+    ref = (v.get("reference_rule") or "").lower()
+    req = (v.get("required_value") or "").lower()
+    if not ref or not req:
+        return False
+    if ("이하" in ref or "미만" in ref) and ("이상" in req or "초과" in req):
+        return True
+    if ("이상" in ref or "초과" in ref) and ("이하" in req or "미만" in req):
+        return True
+    return False
+
+
+def _filter_valid_violations(violations: list) -> list:
+    """
+    LLM 응답 후처리.
+    1. reference_rule 없는 위반 제거 (할루시네이션).
+    2. reference_rule과 required_value 방향이 모순인 위반 제거 (규정 혼동).
+    """
+    _log = logging.getLogger(__name__)
+    result = []
+    n_no_ref = 0
+    n_contradiction = 0
+    for v in violations or []:
+        if not isinstance(v, dict):
+            continue
+        ref = (v.get("reference_rule") or "").strip()
+        if not ref:
+            n_no_ref += 1
+            _log.debug(
+                "[ComplianceAgent] violation 제거(reference_rule 없음): equipment_id=%s violation_type=%s",
+                v.get("equipment_id"), v.get("violation_type"),
+            )
+            continue
+        if _is_direction_contradictory(v):
+            n_contradiction += 1
+            _log.info(
+                "[ComplianceAgent] violation 제거(규정 방향 모순): equipment_id=%s "
+                "ref=%r required=%r",
+                v.get("equipment_id"),
+                (v.get("reference_rule") or "")[:60],
+                v.get("required_value"),
+            )
+            continue
+        result.append(v)
+    if n_no_ref or n_contradiction:
+        _log.info(
+            "[ComplianceAgent] 후처리 제거: reference_rule 미제시=%d, 방향 모순=%d",
+            n_no_ref, n_contradiction,
+        )
+    return result
 
 
 def _dedupe_violations(violations: list) -> list:
@@ -345,7 +428,7 @@ class ComplianceAgent:
                     len(viols) if isinstance(viols, list) else "n/a",
                     list(v0.keys()) if v0 else [],
                 )
-            return viols
+            return _filter_valid_violations(viols)
         if isinstance(result, str):
             if "sLLM" in result or "연결" in result:
                 logging.warning(
@@ -371,7 +454,7 @@ class ComplianceAgent:
                     len(viols2) if isinstance(viols2, list) else "n/a",
                     list(v0.keys()) if v0 else [],
                 )
-            return d.get("violations", []) if isinstance(d, dict) else []
+            return _filter_valid_violations(d.get("violations", [])) if isinstance(d, dict) else []
         if settings.CAD_JSON_DEBUG:
             logging.getLogger(__name__).info(
                 "[ComplianceAgent] LLM result unexpected type=%s", type(result)

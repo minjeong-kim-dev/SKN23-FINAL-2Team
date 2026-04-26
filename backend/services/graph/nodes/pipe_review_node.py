@@ -214,16 +214,49 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
             mapper = MappingAgent.get_instance(org_id=org_id)
             return mapper.execute(drawing_data)
 
-        mapping_result, obj_mappings = await _asyncio.gather(
-            _asyncio.to_thread(_do_name_mapping),
-            run_object_mapping(
-                drawing_data,
-                domain_hint="배관",
-                log_prefix="[PipingNode]",
-                layer_bonus_config=PIPE_LAYER_BONUS,
-                filter_arch_layers=True,
-            ),
-        )
+        # 위치 매핑 결과를 Redis에 캐싱 — 같은 session_id면 LLM 재호출 없이 즉시 반환
+        _OBJ_CACHE_TTL = 7200  # 2시간
+        _obj_cache_key = f"obj_mapping:{session_id}" if session_id else None
+        obj_mappings: list[dict] = []
+        _cache_hit = False
+
+        if _obj_cache_key:
+            try:
+                from backend.core.redis_client import get_redis_client as _get_redis
+                _redis = _get_redis()
+                _raw = await _redis.get(_obj_cache_key)
+                if _raw:
+                    obj_mappings = json.loads(_raw)
+                    _cache_hit = True
+                    print(f"[PipingNode MAP]  위치 매핑 캐시 히트 — {len(obj_mappings)}쌍 재사용 (session={session_id[:8]})")
+            except Exception as _e:
+                logging.warning("[PipingNode] 위치 매핑 캐시 조회 실패: %s", _e)
+
+        if _cache_hit or intent == "action":
+            # action 의도: 선택 객체에 직접 작업 → TEXT↔BLOCK 위치 매핑 불필요 (50s 절약)
+            mapping_result = await _asyncio.to_thread(_do_name_mapping)
+            if intent == "action" and not _cache_hit:
+                print(f"[PipingNode MAP]  action 의도 — 위치 매핑 스킵 (선택 객체 직접 처리)")
+        else:
+            mapping_result, obj_mappings = await _asyncio.gather(
+                _asyncio.to_thread(_do_name_mapping),
+                run_object_mapping(
+                    drawing_data,
+                    domain_hint="배관",
+                    log_prefix="[PipingNode]",
+                    layer_bonus_config=PIPE_LAYER_BONUS,
+                    filter_arch_layers=True,
+                ),
+            )
+            # LLM 매핑 결과 캐싱 (다음 요청부터 즉시 반환)
+            if _obj_cache_key and obj_mappings:
+                try:
+                    from backend.core.redis_client import get_redis_client as _get_redis
+                    _redis = _get_redis()
+                    await _redis.setex(_obj_cache_key, _OBJ_CACHE_TTL, json.dumps(obj_mappings))
+                    print(f"[PipingNode MAP]  위치 매핑 캐시 저장 — {len(obj_mappings)}쌍 (TTL={_OBJ_CACHE_TTL}s)")
+                except Exception as _e:
+                    logging.warning("[PipingNode] 위치 매핑 캐시 저장 실패: %s", _e)
 
         context["mapping_table"]   = mapping_result
         context["style_map"]       = mapping_result.get("style_map", {})
@@ -643,15 +676,17 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                 "retrieval": _retrieval_block_compact(rmeta),
             }
 
-        # ── action 결과 (LLM 선택 객체 분석) ────────────────────────────────
+        # ── action 결과 (LLM 선택 객체 분석) — 동일 intent로 복수 호출 시 누적 ──
         elif agent == "action" and isinstance(result, dict):
-            action_fixes  = result.get("fixes") or []
-            violations    = _violations_from_action_fixes(action_fixes)
-            pending_fixes = _pending_from_action_fixes(action_fixes)
-            suggestions   = [f["description"] for f in pending_fixes if f.get("description")]
+            action_fixes   = _normalize_action_fixes(result.get("fixes") or [])
+            violations    += _violations_from_action_fixes(action_fixes)
+            pending_fixes += _pending_from_action_fixes(action_fixes)
+            suggestions   += [f["description"] for f in pending_fixes if f.get("description")]
             referenced_laws = []
-            final_message = result.get("message", "선택 객체 수정 분석이 완료되었습니다.")
-            final_message += "\n\n---\n[출처] 액션 분석(시방RAG 미호출)"
+            _msg = result.get("message", "")
+            final_message  = (final_message + "\n" + _msg).strip() if final_message else _msg
+            if not final_message:
+                final_message = "선택 객체 수정 분석이 완료되었습니다."
             current_step  = "pending_fix_review"
             response_meta = {
                 "answer_type": "action_suggestion",
@@ -931,6 +966,26 @@ def _make_fallback_call(
 
 
 # ── ActionAgent 결과 변환 헬퍼 ───────────────────────────────────────────────
+
+def _normalize_action_fixes(fixes: list) -> list:
+    """LLM이 auto_fix를 list로 반환한 경우(다중 수정) → 항목별로 분리."""
+    result = []
+    for f in fixes:
+        if not isinstance(f, dict):
+            continue
+        af = f.get("auto_fix")
+        if isinstance(af, list):
+            for single_af in af:
+                if isinstance(single_af, dict):
+                    result.append({
+                        **f,
+                        "auto_fix": single_af,
+                        "action": single_af.get("type") or f.get("action") or "",
+                    })
+        else:
+            result.append(f)
+    return result
+
 
 def _violations_from_action_fixes(fixes: list) -> list[ViolationItem]:
     """ActionAgent LLM 분석 결과 → ViolationItem 형식 변환"""

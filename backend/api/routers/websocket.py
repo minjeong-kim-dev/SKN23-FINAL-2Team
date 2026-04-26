@@ -99,3 +99,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
     except Exception as e:
         print(f"WebSocket Error: {e}")
         manager.disconnect(websocket, client_type)
+        try:
+            await websocket.close(code=1001)
+        except Exception:
+            pass
