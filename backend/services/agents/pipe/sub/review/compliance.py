@@ -13,6 +13,7 @@ Modification History :
     - 2026-04-23 : 다회 호출 — asyncio.gather + Semaphore(sLLM 동시 부하 제한)
     - 2026-04-23 : CAD_JSON_DEBUG 시 규정 LLM 응답 JSON 키·첫 위반 필드 키 로그
     - 2026-04-23 : 1회 호출 vs 청크 분기 — min(길이, cap)이 아닌 실제 len 으로 판단(대형 도면 오판 방지)
+    - 2026-04-26 : LLM 토큰 초과(TPM) 방지를 위한 강력한 Whitelist 기반 데이터 경량화 적용
 """
 
 import asyncio
@@ -31,43 +32,57 @@ _MAX_LAYOUT_PER_CHUNK_CHARS = 50_000
 # sLLM 동시에 너무 많이 때리지 않도록 (vLLM/런팟 OOM·큐 밀림 방지)
 _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
-# ── LLM 전송 전 element 경량화 ──────────────────────────────────────────────────
-# 기하 좌표(bbox, start, end 등) 및 내부 CAD 메타는 규정 검증에 불필요 → 제거해 TPM 절감.
-# pipe는 position(이격·위치 판단)과 diameter_mm·pressure_mpa·slope_pct·material을 유지한다.
-_ELEMENT_GEO_STRIP: frozenset[str] = frozenset({
-    "bbox", "start", "end", "extents", "rotation",
-    "coordinates", "raw_type",
+# ── LLM 전송 전 element 경량화 (Whitelist 방식) ──────────────────────────────────
+# TPM 한도 초과 방지를 위해 규정 검증에 꼭 필요한 속성만 허용합니다.
+_ELEMENT_WHITELIST: frozenset[str] = frozenset({
+    "handle", "id", "type", "layer", "name", "text", 
+    "diameter_mm", "pressure_mpa", "slope_pct", "material"
 })
-# attributes 에서 규정 검토에 필요한 키만 유지 (TAG_NAME·SIZE·MATERIAL 포함)
+
 _ATTRS_COMPLIANCE_KEYS: frozenset[str] = frozenset({
-    "tag_name", "size", "material",
-    "voltage", "capacity", "phase", "usage",
+    "tag_name", "size", "material", "flow", "pressure", "diameter", "pipe_type"
 })
 
 
 def _slim_element(el: dict) -> dict:
-    """element dict에서 기하·내부 필드를 제거하고 attributes를 필터링한다."""
-    slim = {k: v for k, v in el.items() if k not in _ELEMENT_GEO_STRIP}
-    raw_attrs = slim.pop("attributes", None)
+    """
+    element dict에서 Whitelist에 있는 키만 남기고 모두 버립니다.
+    특히 좌표(bbox, coordinates) 등 무거운 기하 데이터는 원천 차단됩니다.
+    """
+    slim = {}
+    for k, v in el.items():
+        if k in _ELEMENT_WHITELIST:
+            slim[k] = v
+            
+    # 의미 없는 단순 선형 객체(LINE)인데 텍스트/이름도 없으면 빈 딕셔너리 반환하여 제거
+    ent_type = slim.get("type", "").upper()
+    if ent_type in ["LINE", "LWPOLYLINE"] and not slim.get("text") and not slim.get("name"):
+        return {}
+
+    raw_attrs = el.get("properties") or el.get("attributes")
     if isinstance(raw_attrs, dict) and raw_attrs:
         kept = {k: v for k, v in raw_attrs.items() if k.lower() in _ATTRS_COMPLIANCE_KEYS}
         if kept:
-            slim["attributes"] = kept
+            slim["properties"] = kept
+            
     return slim
 
 
 def _slim_parsed_for_llm(parsed: dict) -> dict:
-    """check_compliance_parsed 진입 시 parsed 전체를 경량화.
-    elements 목록만 slim하고 pipe_topology·mep_clearances·wall_clearances 등
-    공간 분석 결과는 그대로 유지한다.
+    """
+    check_compliance_parsed 진입 시 parsed 전체를 경량화.
+    elements 목록만 slim하고 불필요한 기하 데이터 배열은 날립니다.
     """
     slimmed = dict(parsed)
     if "elements" in slimmed:
-        slimmed["elements"] = [
-            _slim_element(el)
-            for el in (slimmed["elements"] or [])
-            if isinstance(el, dict)
-        ]
+        filtered_elements = []
+        for el in (slimmed["elements"] or []):
+            if isinstance(el, dict):
+                slim_el = _slim_element(el)
+                if slim_el:  # 빈 객체가 아니면 추가
+                    filtered_elements.append(slim_el)
+        slimmed["elements"] = filtered_elements
+        
     return slimmed
 
 _VIOLATION_TYPES_STR = " | ".join(v.value for v in PipingViolationType)
@@ -95,22 +110,19 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
   - id           : 설비 식별자 (TAG_NAME 또는 CAD handle)
   - handle       : 원본 CAD handle (위반 보고 시 반드시 이 값을 equipment_id로 사용)
   - type         : 설비 유형 (한국어 전문 용어, 예: "게이트밸브 50A", "펌프 #01")
-  - raw_type     : 원본 CAD 엔티티 타입 (LINE / CIRCLE / BLOCK 등)
   - layer        : CAD 레이어명
-  - position     : 설치 좌표 {{"x": float, "y": float}}
   - diameter_mm  : 관경 (mm, 0이면 도면에 명시 없음)
   - pressure_mpa : 설계 압력 (MPa, 0이면 도면에 명시 없음)
   - slope_pct    : 배관 기울기 (%, 0이면 도면에 명시 없음)
   - material     : 재질 (UNKNOWN이면 도면에 명시 없음 — layer명으로 추정 가능: L4=배관, GAS=가스배관)
-  - attributes   : BLOCK 속성 dict (TAG_NAME, SIZE, MATERIAL 등 포함 가능)
+  - properties   : BLOCK 속성 dict (SIZE, MATERIAL 등 포함 가능)
 
 [검증 지침]
 1. 규정 수치 추출: 시방서에서 이격 거리, 허용 압력, 최소 기울기, 행거 간격,
    구경 기준, 보온재 두께, 방화충전 요건, 내진 지지 기준 등을 파악합니다.
 2. 상태 비교:
    a) 수치(diameter_mm, pressure_mpa, slope_pct) 비교: 값이 0이면 해당 수치 항목은 판단하지 마십시오.
-   b) 위치·이격 규정: position, bbox, spatial_hints 좌표로 판단 가능한 규정(이격거리·설치위치·
-      관통 여부·밸브 위치 등)은 수치가 없어도 반드시 검토하십시오.
+   b) 위치·이격 규정: 공간 분석 필드(pipe_topology, clearances)를 참조하여 이격거리·설치위치 규정을 검토하십시오.
    c) 재질·종류 추정: material이 UNKNOWN이어도 layer명(L4·GAS 등)으로 배관 종류를 추정하여
       해당 규정을 적용하십시오.
    d) 설비 존재 규정: "특정 장치를 반드시 설치해야 한다"는 규정은 elements 목록에 해당 장치가
@@ -186,18 +198,18 @@ class ComplianceAgent:
         if not elements:
             return []
 
-        # ── LLM 전송 전 경량화: 기하 좌표·내부 메타 제거, attributes 필터링 ────
+        # ── LLM 전송 전 강력한 Whitelist 경량화 적용 ────
         slim = _slim_parsed_for_llm(parsed)
         slim_elements = slim.get("elements", [])
-        layout_str = json.dumps(slim, ensure_ascii=False)
-        orig_chars = len(json.dumps(parsed, ensure_ascii=False))
+        layout_str = json.dumps(slim, ensure_ascii=False, default=str)
+        orig_chars = len(json.dumps(parsed, ensure_ascii=False, default=str))
         logging.info(
             "[ComplianceAgent] 경량화 완료: %d → %d chars (%.0f%% 절감)",
             orig_chars, len(layout_str),
             (1 - len(layout_str) / max(orig_chars, 1)) * 100,
         )
 
-        # 1회 호출: 잘림 없이(각각 cap 이하) + 합이 대략 모델 한도 안. — **실제** len 으로 판정해야 함.
+        # 1회 호출: 잘림 없이(각각 cap 이하) + 합이 대략 모델 한도 안. — **실제** len 으로 판정.
         spec_n = len(spec_context or "")
         lay_n  = len(layout_str)
         if (
@@ -230,19 +242,13 @@ class ComplianceAgent:
                     if isinstance(ae, list) and ae:
                         sub["arch_elements"] = ae
                     for key in (
-                        "error",
-                        "metadata",
-                        "layer_role_stats",
-                        "layer_roles",
-                        "layers_indexed",
-                        "spatial_hints",
                         "pipe_topology",
                         "mep_clearances",
                         "wall_clearances",
                     ):
                         if key in slim and slim.get(key) is not None:
                             sub[key] = slim[key]
-                sub_str = json.dumps(sub, ensure_ascii=False)
+                sub_str = json.dumps(sub, ensure_ascii=False, default=str)
                 t_id = target_id
                 info = (
                     f"\n(검토 구간: {k + 1}/{total} 청크 — 이 JSON elements 안의 설비만 평가. "
