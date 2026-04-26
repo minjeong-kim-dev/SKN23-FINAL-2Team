@@ -1277,12 +1277,14 @@ function ChatApp() {
       const dbMessages = await fetchSessionMessages(sid).catch(() => []);
       if (dbMessages.length > 0) {
         setMessages(
-          dbMessages.map((m) => ({
-            id: m.id,
-            sender: m.role === "agent" ? "agent" : m.role === "user" ? "user" : "agent",
-            text: m.content,
-            timestamp: m.created_at,
-          })),
+          dbMessages
+            .filter((m) => m.role !== "system")
+            .map((m) => ({
+              id: m.id,
+              sender: m.role === "user" ? "user" : "agent",
+              text: m.content,
+              timestamp: m.created_at,
+            })),
         );
       } else {
         setMessages([
@@ -1494,12 +1496,14 @@ function ChatApp() {
       const dbMessages = await fetchSessionMessages(fromListSessionId).catch(() => []);
       if (dbMessages.length > 0) {
         setMessages(
-          dbMessages.map((m) => ({
-            id: m.id,
-            ts: new Date(m.created_at).getTime(),
-            sender: m.role === "user" ? "user" : "agent",
-            text: m.content,
-          }))
+          dbMessages
+            .filter((m) => m.role !== "system")
+            .map((m) => ({
+              id: m.id,
+              ts: new Date(m.created_at).getTime(),
+              sender: m.role === "user" ? "user" : "agent",
+              text: m.content,
+            }))
         );
       } else {
         setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);

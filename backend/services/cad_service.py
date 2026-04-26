@@ -157,16 +157,19 @@ class CadDataService:
             raise
 
     async def push_extraction_chunk_entities(self, session_id: str, entities: list) -> None:
-        """청크 엔티티를 Redis list 에 RPUSH — 값 하나씩 추가하므로 단일 값이 커지지 않음."""
+        """청크 엔티티를 Redis list 에 RPUSH — 50개 배치로 나눠 전송해 Windows 소켓 버퍼 초과 방지."""
         if not session_id or not entities:
             return
         key = f"cad_extraction_entities:{session_id}"
+        _BATCH = 50
         try:
-            pipe = self.redis.pipeline(transaction=True)
-            for ent in entities:
-                pipe.rpush(key, safe_json_dumps(ent))
-            pipe.expire(key, self.EXTRACTION_STAGING_TTL)
-            await pipe.execute()
+            for i in range(0, len(entities), _BATCH):
+                batch = entities[i : i + _BATCH]
+                pipe = self.redis.pipeline(transaction=False)
+                for ent in batch:
+                    pipe.rpush(key, safe_json_dumps(ent))
+                pipe.expire(key, self.EXTRACTION_STAGING_TTL)
+                await pipe.execute()
         except Exception as e:
             logger.error("[CadDataService] entity chunk RPUSH 실패 session=%s: %s", session_id, e)
             raise

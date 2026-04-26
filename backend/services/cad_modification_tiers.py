@@ -6,12 +6,12 @@ from __future__ import annotations
 
 # C# DrawingPatcher AutoFix.type + 2/3단계 전용
 _TIER1_TYPES = frozenset(
-    "ATTRIBUTE LAYER TEXT_CONTENT TEXT_HEIGHT COLOR LINETYPE LINEWEIGHT".split()
+    "ATTRIBUTE LAYER TEXT_CONTENT TEXT_HEIGHT COLOR LINETYPE LINEWEIGHT DELETE".split()
 )
 # 이동·회전: 원본 entity에 Matrix 적용(직접 수정). 4단계(제안 복제)와 구분
-_TIER2_TYPES = frozenset("BLOCK_REPLACE ROTATE MOVE".split())  # MOVE/ROTATE — 원본 Transform
+_TIER2_TYPES = frozenset("BLOCK_REPLACE ROTATE MOVE SCALE".split())
 _TIER3_TYPES = frozenset("DYNAMIC_BLOCK_PARAM".split())
-_TIER4_TYPES = frozenset("DELETE GEOMETRY".split())  # 복잡 기하·삭제·제안(원본 보존+AI_PROPOSAL)
+_TIER4_TYPES = frozenset("GEOMETRY".split())  # 자유형상 좌표 직접 수정 — 원본 보존+AI_PROPOSAL
 
 
 def infer_modification_tier(proposed: dict | None, action: str | None = None) -> int:
@@ -30,7 +30,7 @@ def infer_modification_tier(proposed: dict | None, action: str | None = None) ->
         return 2
     if t in _TIER3_TYPES:
         return 3
-    if t in _TIER4_TYPES or t in ("SCALE", "RESIZE"):
+    if t in _TIER4_TYPES or t in ("RESIZE",):
         return 4
     a = (action or "").strip().upper()
     if a in ("ROUTE_CHANGE", "WALL_MOVE", "FREE_GEOMETRY", "STRETCH"):
