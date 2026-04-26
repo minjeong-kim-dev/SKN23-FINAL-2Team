@@ -279,7 +279,7 @@ class AgentService:
             org_id = "unknown"
             device_id = "unknown"
             s3_path = (
-                f"s3://{org_id}/{device_id}/cad/raw/{draw_cache_id}.json"
+                f"s3://org/{org_id}/{device_id}/cad/raw/{draw_cache_id}.json"
                 if drawing_data
                 else None
             )
@@ -435,7 +435,7 @@ class AgentService:
     # --- 내부 헬퍼 메서드 ---
     def _build_initial_state(self, domain, state, payload) -> dict:
         """
-        ✨ [핵심 수정] 어떠한 경우에도 session_id가 None이 되지 않도록 3중 방어막을 칩니다.
+        [핵심 수정] 어떠한 경우에도 session_id가 None이 되지 않도록 3중 방어막을 칩니다.
         또한 LangGraph 스키마 키 에러를 막기 위해 키 이름들을 강제로 맞춥니다.
         """
         # 1. session_id 추출 3중 방어
@@ -453,7 +453,7 @@ class AgentService:
         user_query = str(payload.get("message") or payload.get("user_request") or state.get("user_request") or "")
         
         drawing_data = payload.get("drawing_data") or state.get("drawing_data") or {}
-        s3_path = f"s3://{org_id}/{device_id}/cad/raw/{session_id}.json" if drawing_data else None
+        s3_path = f"s3://org/{org_id}/{device_id}/cad/raw/{session_id}.json" if drawing_data else None
 
         # 2. 기존 상태(state)를 기반으로 새로운 딕셔너리 생성 (하위 호환성 유지)
         new_state = {**state}

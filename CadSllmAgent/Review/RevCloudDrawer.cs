@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.Colors;
@@ -11,28 +12,22 @@ using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 namespace CadSllmAgent.Review
 {
     /// <summary>
-    /// RES-03: 위반 entity 주변에 RevCloud 폴리라인 + 번호 마커 생성 (AI_REVIEW 레이어)
-    /// RES-04: 도면 하단에 통합 요약 테이블(MText) 1개로 모든 위반 내용 정리
-    ///
-    /// 변경 내역:
-    ///   - 기존: 각 구름마크마다 [규칙]\n설명\n→제안 텍스트 삽입 → 도면에 텍스트 산재
-    ///   - 변경: 구름마크에는 "#N" 번호만 표시, 하단 한 곳에 전체 리스트 요약 MText 생성
+    /// RES-03: 위반 entity 주변에 RevCloud 폴리라인 생성 (AI_REVIEW 레이어)
+    /// RES-04: 구름마크 하단에 상세 내용(MText) 삽입. 겹치는 위반사항은 병합하여 리스트 형태로 출력.
     /// </summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class RevCloudDrawer
     {
         public const string ReviewLayer = "AI_REVIEW";
         private const string XDataApp = "CADSLLM";
-        private const string SummaryId = "__SUMMARY__";
 
         private static readonly Dictionary<string, short> SeverityColor = new()
         {
-            ["Critical"] = 1,   // 빨강
-            ["Major"] = 30,  // 주황
-            ["Minor"] = 50,  // 노랑
+            ["Critical"] = 1,
+            ["Major"] = 30,
+            ["Minor"] = 50,
         };
 
-        /// <summary>위반 entity 목록 전체에 RevCloud + 번호 마커를 그리고, 하단에 통합 요약 테이블을 생성한다.</summary>
         public static void DrawAll(List<AnnotatedEntity> entities)
         {
             Document? doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -53,7 +48,6 @@ namespace CadSllmAgent.Review
                 EnsureLayer(doc.Database, tr);
                 RegisterXDataApp(doc.Database, tr);
 
-                // 핸들로 실시간 bbox 갱신
                 var valid = new List<AnnotatedEntity>();
                 foreach (var entity in entities)
                 {
@@ -78,7 +72,6 @@ namespace CadSllmAgent.Review
                                         X2 = ext.MaxPoint.X,
                                         Y2 = ext.MaxPoint.Y,
                                     };
-                                    // Layer가 비어 있으면 실제 레이어로 보완
                                     if (string.IsNullOrEmpty(entity.Layer))
                                         entity.Layer = ent.Layer;
                                 }
@@ -91,9 +84,7 @@ namespace CadSllmAgent.Review
                     valid.Add(entity);
                 }
 
-                // 겹침 클러스터링 (대각 stagger)
                 int n = valid.Count;
-                var stackIndex = new int[n];
                 if (n > 0)
                 {
                     var uf = new IntUnionFind(n);
@@ -109,23 +100,16 @@ namespace CadSllmAgent.Review
                         if (!buckets.TryGetValue(r, out var list)) { list = new List<int>(); buckets[r] = list; }
                         list.Add(i);
                     }
+
                     foreach (var kv in buckets)
                     {
-                        kv.Value.Sort();
-                        for (int k = 0; k < kv.Value.Count; k++)
-                            stackIndex[kv.Value[k]] = k;
+                        var cluster = kv.Value.Select(idx => valid[idx]).ToList();
+                        DrawCluster(tr, doc.Database, cluster);
                     }
                 }
 
-                // 각 위반에 구름마크 + 번호 마커
-                for (int i = 0; i < n; i++)
-                    DrawCloud(tr, doc.Database, valid[i], stackIndex[i], i + 1);
-
-                // 하단 통합 요약 테이블
-                DrawSummaryTable(tr, doc.Database, valid);
-
                 tr.Commit();
-                doc.Editor.WriteMessage($"\n[RevCloud] {n}개 구름마크 + 요약 테이블 생성 완료 (AI_REVIEW 레이어)\n");
+                doc.Editor.WriteMessage($"\n[RevCloud] 위반 항목 표시 완료 (AI_REVIEW 레이어)\n");
             }
             catch (System.Exception ex)
             {
@@ -137,7 +121,6 @@ namespace CadSllmAgent.Review
             }
         }
 
-        /// <summary>violation_id에 해당하는 RevCloud + 번호 MText를 도면에서 제거한다 (거절 시).</summary>
         public static void RemoveCloud(string violationId)
         {
             Document doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -172,7 +155,6 @@ namespace CadSllmAgent.Review
             tr.Commit();
         }
 
-        /// <summary>AI_REVIEW 레이어의 CADSLLM XData가 있는 모든 객체(구름마크·번호·요약 포함)를 제거.</summary>
         public static void RemoveAllCadSllmReviewMarks()
         {
             Document? doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -204,138 +186,50 @@ namespace CadSllmAgent.Review
             }
         }
 
-        // ── 내부 헬퍼 ────────────────────────────────────────────────────
-
         private static bool BboxesOverlap(BoundingBox a, BoundingBox b) =>
             a.X1 < b.X2 && a.X2 > b.X1 && a.Y1 < b.Y2 && a.Y2 > b.Y1;
 
-        /// <summary>개별 구름마크 + 번호 마커(#N) 그리기.</summary>
-        private static void DrawCloud(Transaction tr, Database db, AnnotatedEntity entity, int stackIndex, int number)
+        private static void DrawCluster(Transaction tr, Database db, List<AnnotatedEntity> cluster)
         {
-            var bbox = entity.BBox!;
-            var viol = entity.Violation!;
-            short colorIdx = SeverityColor.TryGetValue(viol.Severity, out short c) ? c : (short)1;
+            double minX = cluster.Min(e => e.BBox!.X1);
+            double minY = cluster.Min(e => e.BBox!.Y1);
+            double maxX = cluster.Max(e => e.BBox!.X2);
+            double maxY = cluster.Max(e => e.BBox!.Y2);
 
-            double margin = Math.Max((bbox.X2 - bbox.X1 + bbox.Y2 - bbox.Y1) * 0.05, 1.0);
-            const double step = 52.0;
-            double ox = stackIndex * step * 0.72, oy = stackIndex * step * 0.72;
-            double x1 = bbox.X1 - margin + ox, y1 = bbox.Y1 - margin + oy;
-            double x2 = bbox.X2 + margin + ox, y2 = bbox.Y2 + margin + oy;
+            short colorIdx = 50;
+            if (cluster.Any(e => e.Violation?.Severity == "Critical")) colorIdx = 1;
+            else if (cluster.Any(e => e.Violation?.Severity == "Major")) colorIdx = 30;
+
+            double margin = Math.Max((maxX - minX + maxY - minY) * 0.05, 1.0);
+            double x1 = minX - margin, y1 = minY - margin;
+            double x2 = maxX + margin, y2 = maxY + margin;
 
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
-            // RevCloud 폴리라인
             var cloud = BuildCloudPolyline(x1, y1, x2, y2);
             cloud.Layer = ReviewLayer;
             cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx);
             btr.AppendEntity(cloud);
             tr.AddNewlyCreatedDBObject(cloud, true);
-            cloud.XData = MakeXData(viol.Id);
 
-            double w = x2 - x1, h = y2 - y1;
+            var ids = cluster.Select(e => e.Violation?.Id)
+                             .Where(id => !string.IsNullOrEmpty(id))
+                             .Select(id => id!)
+                             .Distinct()
+                             .ToList();
 
-            // 번호 마커: 구름 상단 좌측에 "#N" 만 표시
-            var marker = BuildNumberMarker(db, x1, y2, number, colorIdx, w, h);
-            btr.AppendEntity(marker);
-            tr.AddNewlyCreatedDBObject(marker, true);
-            marker.XData = MakeXData(viol.Id);
-        }
+            cloud.XData = MakeXData(ids);
 
-        /// <summary>
-        /// 모든 위반 항목을 도면 하단 한 곳에 정리해서 표시하는 통합 요약 MText.
-        /// 구름마크마다 텍스트가 산재하는 문제를 해결한다.
-        /// </summary>
-        private static void DrawSummaryTable(Transaction tr, Database db, List<AnnotatedEntity> entities)
-        {
-            if (entities.Count == 0) return;
+            double cloudW = x2 - x1;
+            double cloudH = y2 - y1;
 
-            // 전체 위반 영역의 바운딩 박스 계산
-            double minX = double.MaxValue, minY = double.MaxValue;
-            double maxX = double.MinValue, maxY = double.MinValue;
-            foreach (var e in entities)
-            {
-                if (e.BBox == null) continue;
-                minX = Math.Min(minX, e.BBox.X1);
-                minY = Math.Min(minY, e.BBox.Y1);
-                maxX = Math.Max(maxX, e.BBox.X2);
-                maxY = Math.Max(maxY, e.BBox.Y2);
-            }
-            if (minX == double.MaxValue) return;
-
-            double drawingW = maxX - minX;
-            double drawingH = maxY - minY;
-            double baseSize = Math.Max(drawingW, drawingH);
-
-            // 텍스트 높이·폭을 도면 크기에 비례하여 결정
-            double textH = Math.Clamp(baseSize * 0.018, 4.0, 80.0);
-            double tableW = Math.Clamp(drawingW * 0.9, 200.0, 3000.0);
-
-            // 요약 테이블 위치: 도면 전체 bbox 하단 + 여백
-            double tableX = minX;
-            double tableY = minY - textH * 4.0;
-
-            // ── MText 내용 구성 (AutoCAD MText 서식) ──────────────────
-            var sb = new StringBuilder();
-
-            // 헤더
-            sb.Append($"{{\\H1.5x;\\W1.0;KEC-SLM  AI 검토 결과  —  {entities.Count}건}}\\P\\P");
-
-            for (int i = 0; i < entities.Count; i++)
-            {
-                var e = entities[i];
-                var v = e.Violation!;
-
-                string sev = v.Severity switch
-                {
-                    "Critical" => "◆ Critical",
-                    "Major" => "▲ Major",
-                    _ => "● Minor",
-                };
-                string handle = string.IsNullOrEmpty(e.Handle) ? "?" : e.Handle;
-                string layer = string.IsNullOrEmpty(e.Layer) ? "?" : e.Layer;
-
-                // #N 행
-                sb.Append($"{{\\H1.15x;#{i + 1}  {sev}}}  ");
-                sb.Append($"{{\\H0.9x;H:{handle}  /  L:{layer}}}\\P");
-
-                // 규칙명
-                string rule = TruncateForCloud(v.Rule, 70);
-                if (!string.IsNullOrEmpty(rule))
-                    sb.Append($"  {{\\H0.9x;[{rule}]}}\\P");
-
-                // 설명
-                string desc = TruncateForCloud(v.Description, 100);
-                if (!string.IsNullOrEmpty(desc))
-                    sb.Append($"  {{\\H0.9x;{desc}}}\\P");
-
-                // 권고
-                string sugg = TruncateForCloud(v.Suggestion, 100);
-                if (!string.IsNullOrEmpty(sugg))
-                    sb.Append($"  {{\\H0.9x;→ {sugg}}}\\P");
-
-                sb.Append("\\P");  // 항목 간 빈 줄
-            }
-
-            var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
-            var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
-
-            var mtext = new MText
-            {
-                Location = new Point3d(tableX, tableY, 0),
-                TextHeight = textH,
-                Width = tableW,
-                Contents = sb.ToString(),
-                Layer = ReviewLayer,
-                Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, 7),  // 흰색
-                Attachment = AttachmentPoint.TopLeft,
-            };
+            var mtext = BuildClusterAnnotation(db, x1, y1, cluster, colorIdx, cloudW, cloudH);
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
-            mtext.XData = MakeXData(SummaryId);  // RemoveAll 시 함께 삭제됨
+            mtext.Width = Math.Max(cloudW * 1.5, 300.0);
+            mtext.XData = MakeXData(ids);
         }
-
-        // ── 구름 폴리라인 ──────────────────────────────────────────────
 
         private static Polyline BuildCloudPolyline(double x1, double y1, double x2, double y2)
         {
@@ -365,35 +259,55 @@ namespace CadSllmAgent.Review
             return pline;
         }
 
-        /// <summary>구름 상단 좌측에 "#N" 번호만 표시하는 간단한 MText.</summary>
-        private static MText BuildNumberMarker(Database db, double x, double y,
-            int number, short colorIdx, double cloudW, double cloudH)
+        private static MText BuildClusterAnnotation(Database db, double x, double y, List<AnnotatedEntity> cluster, short colorIdx, double cloudW, double cloudH)
         {
-            double textH = Math.Clamp(Math.Min(cloudW, cloudH) * 0.18, 3.0, 60.0);
+            double textH = Math.Max(Math.Min(cloudW, cloudH) * 0.1, 5.0);
+            double offsetY = textH * 1.5;
+            double textWidth = Math.Max(cloudW * 1.5, 300.0);
+
+            var sb = new StringBuilder();
+            if (cluster.Count == 1)
+            {
+                var v = cluster[0].Violation!;
+                sb.Append($"[{v.Rule}]\\P{v.Description}");
+                if (!string.IsNullOrWhiteSpace(v.Suggestion))
+                    sb.Append($"\\P→ {v.Suggestion}");
+            }
+            else
+            {
+                sb.Append($"{{\\H1.2x;복합 위반 사항 ({cluster.Count}건)}}\\P\\P");
+                for (int i = 0; i < cluster.Count; i++)
+                {
+                    var v = cluster[i].Violation!;
+                    sb.Append($"{i + 1}. [{v.Rule}]\\P{v.Description}");
+                    if (!string.IsNullOrWhiteSpace(v.Suggestion))
+                        sb.Append($"\\P→ {v.Suggestion}");
+                    if (i < cluster.Count - 1)
+                        sb.Append("\\P\\P");
+                }
+            }
+
             return new MText
             {
-                Location = new Point3d(x, y + textH * 0.3, 0),
+                Location = new Point3d(x, y - offsetY, 0),
                 TextHeight = textH,
-                Width = cloudW,
-                Contents = $"#{number}",
+                Width = textWidth,
+                Contents = sb.ToString(),
                 Layer = ReviewLayer,
                 Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx),
-                Attachment = AttachmentPoint.BottomLeft,
+                Attachment = AttachmentPoint.TopLeft
             };
         }
 
-        private static string TruncateForCloud(string? s, int maxLen)
+        private static ResultBuffer MakeXData(IEnumerable<string> ids)
         {
-            if (string.IsNullOrEmpty(s)) return "";
-            var t = s.Replace("\r", " ").Replace("\n", " ").Trim();
-            return t.Length <= maxLen ? t : t.Substring(0, maxLen) + "…";
+            var rb = new ResultBuffer(new TypedValue((int)DxfCode.ExtendedDataRegAppName, XDataApp));
+            foreach (var id in ids)
+            {
+                rb.Add(new TypedValue((int)DxfCode.ExtendedDataAsciiString, id));
+            }
+            return rb;
         }
-
-        private static ResultBuffer MakeXData(string id) =>
-            new(
-                new TypedValue((int)DxfCode.ExtendedDataRegAppName, XDataApp),
-                new TypedValue((int)DxfCode.ExtendedDataAsciiString, id)
-            );
 
         private static void EnsureLayer(Database db, Transaction tr)
         {

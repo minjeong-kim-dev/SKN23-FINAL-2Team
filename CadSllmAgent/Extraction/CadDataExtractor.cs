@@ -112,21 +112,42 @@ namespace CadSllmAgent.Extraction
         }
 
         private static HashSet<string> _cachedSelectionHandles = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>직전에 브로드캐스트한 핸들 집합 — 동일 선택 반복 전송 방지.</summary>
+        private static HashSet<string> _lastBroadcastedHandles = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>현재 이벤트가 등록된 Document. 문서 전환 시 재등록에 사용.</summary>
+        private static Document? _hookedDoc = null;
         private static bool _eventHooked = false;
 
-        public static void HookSelectionEvents()
+        /// <summary>
+        /// ImpliedSelectionChanged 이벤트를 현재 활성 Document에 등록한다.
+        /// <para><paramref name="forceRehook"/>=true이면 이미 등록된 경우에도 새 Document로 재등록한다.
+        /// 도면 파일 전환(DocumentActivated) 시 반드시 forceRehook=true로 호출할 것.</para>
+        /// </summary>
+        public static void HookSelectionEvents(bool forceRehook = false)
         {
-            if (_eventHooked) return;
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+
+            // 같은 Document에 이미 등록되어 있고 강제 재등록이 아니면 스킵
+            if (_eventHooked && !forceRehook && ReferenceEquals(_hookedDoc, doc)) return;
+
             try
             {
-                var doc = AcApp.DocumentManager.MdiActiveDocument;
-                if (doc != null)
+                // 이전 Document의 핸들러 해제 (중복 등록 방지)
+                if (_hookedDoc != null)
                 {
-                    doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
-                    _eventHooked = true;
+                    _hookedDoc.ImpliedSelectionChanged -= OnImpliedSelectionChanged;
                 }
+
+                doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
+                _hookedDoc   = doc;
+                _eventHooked = true;
+                CadDebugLog.Info($"[CadDataExtractor] ImpliedSelectionChanged 등록 완료: {doc.Name}");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HookSelectionEvents", ex);
+            }
         }
 
         private static void OnImpliedSelectionChanged(object? sender, EventArgs e)
@@ -141,26 +162,27 @@ namespace CadSllmAgent.Extraction
 
                 if (res.Status == PromptStatus.OK && res.Value.Count > 0)
                 {
-                    _cachedSelectionHandles.Clear();
                     var broadcast = new List<string>();
                     foreach (ObjectId id in res.Value.GetObjectIds())
-                    {
-                        var h = id.Handle.ToString();
-                        _cachedSelectionHandles.Add(h);
-                        broadcast.Add(h);
-                    }
+                        broadcast.Add(id.Handle.ToString());
+
+                    // 직전과 동일한 선택이면 불필요한 HTTP POST 생략
+                    if (broadcast.Count == _lastBroadcastedHandles.Count &&
+                        broadcast.All(h => _lastBroadcastedHandles.Contains(h)))
+                        return;
+
+                    _cachedSelectionHandles = new HashSet<string>(broadcast, StringComparer.OrdinalIgnoreCase);
+                    _lastBroadcastedHandles = new HashSet<string>(broadcast, StringComparer.OrdinalIgnoreCase);
                     _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(broadcast));
                     return;
                 }
 
                 // Implied가 비어 있을 때(ESC 누름 or 빈 도면 클릭)
-                // 기존에는 WebView2 포커스 이슈 때문에 캐시를 유지했으나,
                 // UX상 ESC를 눌렀을 때 프론트엔드도 선택이 풀리는 것이 맞으므로 동기화합니다.
-                if (_cachedSelectionHandles.Count > 0)
-                {
-                    _cachedSelectionHandles.Clear();
-                }
+                if (_lastBroadcastedHandles.Count == 0) return; // 이미 빈 상태 → 전송 불필요
 
+                _cachedSelectionHandles.Clear();
+                _lastBroadcastedHandles.Clear();
                 _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(new List<string>()));
             }
             catch { }
