@@ -211,7 +211,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
 
         # 이름 매핑(sync, DB 별도 엔진)과 위치 매핑(async LLM)을 병렬로 실행해 대기 시간 단축
         def _do_name_mapping() -> dict:
-            mapper = MappingAgent(org_id=org_id, db=db)
+            mapper = MappingAgent.get_instance(org_id=org_id)
             return mapper.execute(drawing_data)
 
         mapping_result, obj_mappings = await _asyncio.gather(

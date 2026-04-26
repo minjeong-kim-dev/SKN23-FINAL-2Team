@@ -17,6 +17,17 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+# ─── _resolve() 전용 모듈 레벨 컴파일 정규식 ─────────────────────────────────
+# re.match/search를 호출할 때마다 Python 내부 캐시를 거치는 오버헤드를 제거한다.
+_PREFIX_PATTERN = re.compile(r"^([A-Za-z]+)")
+_SIZE_PATTERN   = re.compile(r"(\d+)$")
+
+# ─── MappingAgent 인스턴스 캐시 ───────────────────────────────────────────────
+# (클래스명, org_id) → 인스턴스.  __init__의 O(n_rules) dict 조립 비용을
+# 첫 요청 이후 완전히 제거한다.  쓰기는 락으로 보호, 읽기(캐시 히트)는 락 없이 빠르게.
+_agent_instance_cache: dict[tuple[str, str], "BaseMappingAgent"] = {}
+_agent_instance_lock = threading.Lock()
+
 
 # ─── DB 룰 엔트리 ────────────────────────────────────────────────────────────
 @dataclass
@@ -339,7 +350,11 @@ class BaseMappingAgent:
                 for e in data.get("entities", [])
                 if e.get("type") in ("INSERT", "BLOCK")
             ]
-        all_names = [_to_name(x) for x in raw_layers + raw_blocks if x]
+        all_names = {
+            normalized_name
+            for x in (raw_layers + raw_blocks)
+            if x and (normalized_name := _to_name(x).strip().upper())
+        }
         skipped: list[str] = []
         for name in all_names:
             if _is_ignored_layer(name):
@@ -364,12 +379,34 @@ class BaseMappingAgent:
 
         return {"term_map": resolved, "style_map": style_map, "entity_type_map": entity_resolved, "unmapped": unmapped}
 
+    @classmethod
+    def get_instance(cls, org_id: str | None = None) -> "BaseMappingAgent":
+        """
+        (클래스, org_id) 단위로 인스턴스를 캐싱한다.
+        첫 요청 이후에는 __init__ 비용(O(n_rules) dict 조립) 없이 즉시 반환.
+        """
+        key = (cls.__name__, (org_id or "").strip())
+        cached = _agent_instance_cache.get(key)
+        if cached is not None:
+            return cached
+        with _agent_instance_lock:
+            # 락 획득 후 재확인 (double-checked locking)
+            cached = _agent_instance_cache.get(key)
+            if cached is None:
+                cached = cls(org_id=org_id)
+                _agent_instance_cache[key] = cached
+                logging.info(
+                    "[BaseMappingAgent] 인스턴스 캐시 저장 (cls=%s org_id=%s)",
+                    cls.__name__, key[1] or "—",
+                )
+        return cached
+
     def _resolve(self, name: str) -> tuple[str | None, dict]:
         if name in self._exact_map:
             rule = self._exact_map[name]
             return rule.standard_name, rule.style_config
 
-        match = re.match(r"^([A-Za-z]+)", name)
+        match = _PREFIX_PATTERN.match(name)   # 모듈 레벨 컴파일 패턴 사용
         if not match:
             return None, {}
 
@@ -380,7 +417,7 @@ class BaseMappingAgent:
             return None, {}
 
         style = db_prefix_rule.style_config if db_prefix_rule else {}
-        size_match = re.search(r"(\d+)$", name)
+        size_match = _SIZE_PATTERN.search(name)   # 모듈 레벨 컴파일 패턴 사용
         if size_match:
             size = size_match.group(1)
             suffix = f" #{size}" if prefix in _EQUIPMENT_PREFIXES else f" {size}A"

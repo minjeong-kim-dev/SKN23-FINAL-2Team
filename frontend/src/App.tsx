@@ -1773,7 +1773,7 @@ function ChatApp() {
                   resolved={resolved}
                   onApprove={approve}
                   onReject={reject}
-                  onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { bbox: e.bbox })}
+                  onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
                   onApproveAll={() => approve("ALL")}
                   onRejectAll={() => reject("ALL")}
                 />

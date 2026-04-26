@@ -124,9 +124,13 @@ export const agentApi = {
   /** 시방서 기반 AI 체크리스트 자동 생성 */
   generateChecklist: async (payload: ChecklistRequest): Promise<any> => {
     try {
+      // XCUT-7: camelCase → snake_case 변환 (백엔드 ChecklistRequest.spec_document_ids)
+      const serverPayload = {
+        spec_document_ids: payload.specDocumentIds,
+      };
       const response = await axios.post(
         `${BASE_URL}/checklist/generate`,
-        payload,
+        serverPayload,
         {
           headers: { ...getAgentApiHeaders() },
         },
