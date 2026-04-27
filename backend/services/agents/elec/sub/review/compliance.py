@@ -8,6 +8,7 @@ Description : 전기 시방서 기반 설비 배치 정합성 검증 에이전�
 import asyncio
 import json
 import logging
+import re
 
 from backend.core.config import settings
 from backend.services.agents.elec.schemas import ElectricViolationType
@@ -77,6 +78,26 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '전기설비 �
 2. 상태 비교: 도면 데이터의 실제 수치와 기준값을 대조하여 위반 여부를 계산합니다.
 3. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
 
+[규정 적용 일관성 필수 준수]
+각 위반 항목(violation)을 작성할 때 반드시 아래 규칙을 지키십시오. 위반하면 결과 자체가 폐기됩니다.
+1. reference_rule과 equipment_id 설비 유형 일치: reference_rule에 인용한 규정의 설비 유형
+   (예: 분전반, 전선관, 콘센트, 케이블 등)이 equipment_id에 해당하는 실제 설비 유형과
+   반드시 일치해야 합니다. 조명 기구 규정을 분전반에 적용하는 것처럼 전혀 다른 설비에
+   적용하는 것은 절대 금지입니다.
+2. required_value 방향 일치: required_value의 방향(이하/이상)은 reference_rule에 명시된
+   기준값의 방향과 반드시 일치해야 합니다.
+   - reference_rule이 "X 이하" / "X 미만" / "X 이내"이면 → required_value도 반드시 "X 이하(이내/미만)"
+   - reference_rule이 "X 이상" / "X 초과" / "X 이상이어야"이면 → required_value도 반드시 "X 이상(초과)"
+   - 같은 수치에 대해 reference_rule은 "이하"인데 required_value는 "이상"으로 기재하는 등
+     방향이 반전되는 것은 명백한 오류이므로 해당 항목은 violations에 포함하지 마십시오.
+3. 단일 규정 문장 적용 원칙: 하나의 reference_rule 문장을 근거로 reason·required_value를
+   작성할 때, reason이 그 문장과 전혀 다른 내용을 기술하면 안 됩니다. reason은 반드시
+   reference_rule 인용 내용의 논리적 연장선이어야 합니다.
+4. 비전기 설비 및 건축/구조물 예외 처리 (환각 방지 방어벽): 데이터(elements)에 포함된 객체라도, 
+   이름(type), 속성(attributes), 레이어 등을 확인했을 때 명백한 건축 구조물(기둥, 벽, 슬라브 등)이거나 
+   전기와 무관한 단순 기하 객체라면 억지로 전기 규정을 적용하지 말고 완전히 무시(정상 처리)하십시오. 
+   오직 명확한 전기 설비(분전반, 조명, 케이블, 전선관, 트레이 등)에 대해서만 위반을 보고해야 합니다.
+
 [출력 JSON 스키마]
 반드시 아래 구조의 JSON 객체만 반환하고, 부가 설명은 절대 포함하지 마십시오.
 violation_type 은 반드시 아래 목록 중 정확히 하나의 소문자 문자열로 지정하십시오:
@@ -110,6 +131,42 @@ def _dedupe_violations(violations: list) -> list:
         seen.add(key)
         out.append(v)
     return out
+
+# ── LLM 출력 후처리: 내부 모순 위반 제거 ────────────────────────────────────────
+_NUM_RE     = re.compile(r"(\d+(?:\.\d+)?)")
+_UPPER_KORE = re.compile(r"이하|미만|이내|초과하지\s*않|넘지\s*않")
+_LOWER_KORE = re.compile(r"이상|초과(?!하지|되지)|이상이어야|이상으로")
+
+
+def _direction(text: str) -> str | None:
+    if _UPPER_KORE.search(text):
+        return "upper"
+    if _LOWER_KORE.search(text):
+        return "lower"
+    return None
+
+
+def _validate_violations(violations: list) -> list:
+    """reference_rule과 required_value의 방향·수치가 모순인 항목을 제거한다."""
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            continue
+        ref  = str(v.get("reference_rule") or "")
+        reqv = str(v.get("required_value")  or "")
+        ref_dir  = _direction(ref)
+        reqv_dir = _direction(reqv)
+        if ref_dir and reqv_dir and ref_dir != reqv_dir:
+            if set(_NUM_RE.findall(ref)) & set(_NUM_RE.findall(reqv)):
+                logging.warning(
+                    "[ComplianceAgent] 모순 위반 제거 — equipment_id=%s "
+                    "ref_dir=%s reqv_dir=%s ref=%r reqv=%r",
+                    v.get("equipment_id"), ref_dir, reqv_dir, ref[:80], reqv[:80],
+                )
+                continue
+        clean.append(v)
+    return clean
+
 
 def _split_elements_by_json_size(elements: list) -> list[list]:
     if not elements: return []
@@ -154,7 +211,8 @@ class ComplianceAgent:
         lay_n  = len(layout_str)
 
         if lay_n <= _MAX_LAYOUT_DATA_CHARS and spec_n <= _MAX_SPEC_CONTEXT_CHARS and (lay_n + spec_n) < 70_000:
-            return await self.check_compliance(target_id, spec_context, layout_str)
+            result = await self.check_compliance(target_id, spec_context, layout_str)
+            return _validate_violations(result)
 
         # 청크 분할도 slim된 elements 기준으로 수행
         parts = _split_elements_by_json_size(slim_elements)
@@ -186,7 +244,7 @@ class ComplianceAgent:
         for r in chunk_results:
             if isinstance(r, list):
                 merged.extend(r)
-        return _dedupe_violations(merged)
+        return _validate_violations(_dedupe_violations(merged))
 
     async def check_compliance(
         self, target_id: str, spec_context: str, layout_data: str, *, extra_user_suffix: str = ""

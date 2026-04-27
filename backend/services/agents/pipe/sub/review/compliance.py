@@ -14,13 +14,12 @@ Modification History :
     - 2026-04-23 : CAD_JSON_DEBUG 시 규정 LLM 응답 JSON 키·첫 위반 필드 키 로그
     - 2026-04-23 : 1회 호출 vs 청크 분기 — min(길이, cap)이 아닌 실제 len 으로 판단(대형 도면 오판 방지)
     - 2026-04-26 : LLM 토큰 초과(TPM) 방지를 위한 강력한 Whitelist 기반 데이터 경량화 적용
-    - 2026-04-26 : 건축(A-/S-)·치수(DIM/DIMS/CEN 등) 레이어 엔티티 검증 대상 제외,
-                  reference_rule 미제시 위반 후처리 제거
 """
 
 import asyncio
 import json
 import logging
+import re
 
 from backend.core.config import settings
 from backend.services.agents.pipe.schemas import PipingViolationType
@@ -37,7 +36,7 @@ _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 # ── LLM 전송 전 element 경량화 (Whitelist 방식) ──────────────────────────────────
 # TPM 한도 초과 방지를 위해 규정 검증에 꼭 필요한 속성만 허용합니다.
 _ELEMENT_WHITELIST: frozenset[str] = frozenset({
-    "handle", "id", "type", "layer", "name", "text",
+    "handle", "id", "type", "layer", "name", "text", 
     "diameter_mm", "pressure_mpa", "slope_pct", "material"
 })
 
@@ -45,25 +44,34 @@ _ATTRS_COMPLIANCE_KEYS: frozenset[str] = frozenset({
     "tag_name", "size", "material", "flow", "pressure", "diameter", "pipe_type"
 })
 
+# 치수·주석 레이어는 LLM 컨텍스트에서도 제외 (파서 필터를 혹시 통과한 경우 이중 방어)
+_DIM_LAYER_COMPLIANCE_RE = re.compile(
+    r"치수|^DIM|DIMS?$|^ANNO|ANNOTATION|^TXT[-_]|^TEXT[-_]",
+    re.IGNORECASE,
+)
+# LLM 전송에서 제외할 raw_type (파서가 남긴 경우 대비)
+_SKIP_TYPES_COMPLIANCE: frozenset[str] = frozenset({
+    "DIMENSION", "HATCH", "VIEWPORT",
+})
+
+
 def _slim_element(el: dict) -> dict:
     """
     element dict에서 Whitelist에 있는 키만 남기고 모두 버립니다.
     특히 좌표(bbox, coordinates) 등 무거운 기하 데이터는 원천 차단됩니다.
-
-    layer_role이 "arch" 또는 "aux"인 엔티티는 배관 규정 검증 대상이 아니므로 제거.
-    layer_role이 "unknown"인 엔티티도 제거 — 레이어 역할이 불명확한 경우 오검출 방지.
-    사용자별 레이어 역할 설정은 DB mapping_rules.layer_role 컬럼으로 구성하세요.
     """
-    layer_role = str(el.get("layer_role") or "")
-    # mep만 검증 대상 — arch/aux/unknown/미분류 모두 제외
-    if layer_role and layer_role != "mep":
-        return {}
-    # layer_role 미설정(파싱 경로 차이 등) 시 fallback: 기존 동작 유지
-
     slim = {}
     for k, v in el.items():
         if k in _ELEMENT_WHITELIST:
             slim[k] = v
+
+    # 치수/해칭 타입 또는 치수 레이어 → LLM 컨텍스트에서 완전 제외
+    raw_type_upper = str(el.get("raw_type") or el.get("type") or "").upper()
+    if raw_type_upper in _SKIP_TYPES_COMPLIANCE:
+        return {}
+    layer_val = str(el.get("layer") or "")
+    if layer_val and _DIM_LAYER_COMPLIANCE_RE.search(layer_val):
+        return {}
 
     # 의미 없는 단순 선형 객체(LINE)인데 텍스트/이름도 없으면 빈 딕셔너리 반환하여 제거
     ent_type = slim.get("type", "").upper()
@@ -75,7 +83,7 @@ def _slim_element(el: dict) -> dict:
         kept = {k: v for k, v in raw_attrs.items() if k.lower() in _ATTRS_COMPLIANCE_KEYS}
         if kept:
             slim["properties"] = kept
-
+            
     return slim
 
 
@@ -101,21 +109,6 @@ _VIOLATION_TYPES_STR = " | ".join(v.value for v in PipingViolationType)
 _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 규정 검증 서브 에이전트'입니다.
 오직 RAG를 통해 제공된 [시방서 규정]만을 근거로 [현재 도면 데이터]의 정합성을 평가하십시오.
 사전 학습된 외부 지식을 개입시켜서는 안 됩니다.
-
-[절대 금지 사항]
-1. `reference_rule`은 위에 제공된 [시방서 규정] 원문을 직접 인용해야 합니다.
-   시방서에 명시된 조항이 없다면 위반으로 보고하지 마십시오. 빈 문자열·추상적 표현은 금지입니다.
-2. `reason`은 반드시 `reference_rule`과 동일한 주제여야 합니다.
-   reference_rule이 헤드 간격 규정이라면 reason도 헤드 간격에 관한 것이어야 하며,
-   reference_rule이 가스계량기 이격에 관한 것이라면 reason도 그에 맞게 작성하십시오.
-   서로 다른 규정·설비를 섞어 위반을 만들어서는 안 됩니다.
-3. `required_value`의 수치 방향(이하/이상/미만/초과)은 `reference_rule`과 반드시 일치해야 합니다.
-   reference_rule에 "2m 이하로 한다"가 있다면 required_value는 "2m 이하"여야 합니다.
-   "이하" 규정을 "이상"으로, "이상" 규정을 "이하"로 반전시키는 것은 절대 금지입니다.
-4. 아래 레이어 유형에 속하는 엔티티는 배관 규정 검증 대상이 아니므로 절대 위반으로 보고하지 마십시오:
-   - 건축·구조 레이어: A-* / S-* 접두어, ARCH, WALL, COLUMN, SLAB, BEAM, STRUCTURE 등
-   - 치수·주석 레이어: DIM, DIMS, DIMENSION, CEN, CENTER, ANNO, ANNOTATION, 치수 등
-   - 보조·참조 레이어: DEFPOINTS, GRID, HATCH, XREF, VIEWPORT, TITLEBLOCK 등
 
 [건축·구조 참조 (arch_elements, 선택)]
   JSON에 `arch_elements` 배열이 있으면, 이는 A-/S- 레이어(건축·구조) 또는
@@ -155,6 +148,38 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
       있는지 확인하여 누락 여부를 보고하십시오.
 3. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
 
+[레이어별 규정 도메인 강제 매핑 — 절대 규칙]
+element의 layer 값을 먼저 확인하고, 해당 레이어가 속하는 설비 도메인에 맞는 규정만 적용하십시오.
+도메인이 다른 규정을 교차 적용하면 결과 전체가 폐기됩니다.
+
+  ① 일반 배관·가스 레이어 (L4, L3, GAS, P-* 등):
+     → 배관 재질·관경·기울기·행거 간격·보온·내진 지지 등 일반 배관 규정만 적용.
+     → 연소방지설비, 스프링클러, 소화헤드, 헤드 간격, 살수 관련 규정은 이 레이어에
+        절대 적용하지 마십시오. 시방서에 해당 규정이 있더라도 무시하십시오.
+
+  ② 소방·연소방지 레이어 (SP-, FIRE, 소방, 스프링클러 등):
+     → 스프링클러, 연소방지설비, 소화배관 관련 규정만 적용.
+     → 일반 가스배관(L4) 규정 혼용 금지.
+
+  ③ 레이어 불명: 규정 적용 전 type 필드(설비 유형명)를 추가 확인하여 도메인을 판단하십시오.
+     설비 유형이 불명확하면 해당 element는 위반 보고에서 제외하십시오.
+
+[규정 적용 일관성 필수 준수]
+각 위반 항목(violation)을 작성할 때 반드시 아래 규칙을 지키십시오. 위반하면 결과 자체가 폐기됩니다.
+1. reference_rule과 equipment_id 설비 유형 일치: reference_rule에 인용한 규정의 설비 유형
+   (예: 스프링클러 헤드, 배관, 밸브, 펌프 등)이 equipment_id에 해당하는 실제 설비 유형과
+   반드시 일치해야 합니다. 소화헤드 규정을 가스계량기에 적용하는 것처럼 전혀 다른 설비에
+   적용하는 것은 절대 금지입니다.
+2. required_value 방향 일치: required_value의 방향(이하/이상)은 reference_rule에 명시된
+   기준값의 방향과 반드시 일치해야 합니다.
+   - reference_rule이 "X 이하" / "X 미만" / "X 이내"이면 → required_value도 반드시 "X 이하(이내/미만)"
+   - reference_rule이 "X 이상" / "X 초과" / "X 이상이어야"이면 → required_value도 반드시 "X 이상(초과)"
+   - 같은 수치에 대해 reference_rule은 "이하"인데 required_value는 "이상"으로 기재하는 등
+     방향이 반전되는 것은 명백한 오류이므로 해당 항목은 violations에 포함하지 마십시오.
+3. 단일 규정 문장 적용 원칙: 하나의 reference_rule 문장을 근거로 reason·required_value를
+   작성할 때, reason이 그 문장과 전혀 다른 내용을 기술하면 안 됩니다. reason은 반드시
+   reference_rule 인용 내용의 논리적 연장선이어야 합니다.
+
 [출력 JSON 스키마]
 반드시 아래 구조의 JSON 객체만 반환하고, 부가 설명은 절대 포함하지 마십시오.
 {{
@@ -169,63 +194,6 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
     }}
   ]
 }}"""
-
-
-def _is_direction_contradictory(v: dict) -> bool:
-    """
-    reference_rule의 기준 방향과 required_value가 모순인지 확인.
-    예) reference_rule에 "이하로 한다"가 있는데 required_value에 "이상"이 있으면 모순.
-    → LLM이 두 규정을 섞었을 가능성이 높음.
-    """
-    ref = (v.get("reference_rule") or "").lower()
-    req = (v.get("required_value") or "").lower()
-    if not ref or not req:
-        return False
-    if ("이하" in ref or "미만" in ref) and ("이상" in req or "초과" in req):
-        return True
-    if ("이상" in ref or "초과" in ref) and ("이하" in req or "미만" in req):
-        return True
-    return False
-
-
-def _filter_valid_violations(violations: list) -> list:
-    """
-    LLM 응답 후처리.
-    1. reference_rule 없는 위반 제거 (할루시네이션).
-    2. reference_rule과 required_value 방향이 모순인 위반 제거 (규정 혼동).
-    """
-    _log = logging.getLogger(__name__)
-    result = []
-    n_no_ref = 0
-    n_contradiction = 0
-    for v in violations or []:
-        if not isinstance(v, dict):
-            continue
-        ref = (v.get("reference_rule") or "").strip()
-        if not ref:
-            n_no_ref += 1
-            _log.debug(
-                "[ComplianceAgent] violation 제거(reference_rule 없음): equipment_id=%s violation_type=%s",
-                v.get("equipment_id"), v.get("violation_type"),
-            )
-            continue
-        if _is_direction_contradictory(v):
-            n_contradiction += 1
-            _log.info(
-                "[ComplianceAgent] violation 제거(규정 방향 모순): equipment_id=%s "
-                "ref=%r required=%r",
-                v.get("equipment_id"),
-                (v.get("reference_rule") or "")[:60],
-                v.get("required_value"),
-            )
-            continue
-        result.append(v)
-    if n_no_ref or n_contradiction:
-        _log.info(
-            "[ComplianceAgent] 후처리 제거: reference_rule 미제시=%d, 방향 모순=%d",
-            n_no_ref, n_contradiction,
-        )
-    return result
 
 
 def _dedupe_violations(violations: list) -> list:
@@ -245,6 +213,109 @@ def _dedupe_violations(violations: list) -> list:
         if existing is None or len(str(v.get("reason") or "")) > len(str(existing.get("reason") or "")):
             best[key] = v
     return list(best.values())
+
+
+# ── LLM 출력 후처리: 내부 모순 위반 제거 ────────────────────────────────────────
+# reference_rule과 required_value의 방향이 반대인 경우 LLM 환각으로 판단하여 제거한다.
+# 예) reference_rule: "헤드 간격 2m 이하" + required_value: "2m 이상" → 모순 → 제거
+_NUM_RE     = re.compile(r"(\d+(?:\.\d+)?)")
+_UPPER_KORE = re.compile(r"이하|미만|이내|초과하지\s*않|넘지\s*않")   # ≤ 방향
+_LOWER_KORE = re.compile(r"이상|초과(?!하지|되지)|이상이어야|이상으로")  # ≥ 방향
+
+
+def _direction(text: str) -> str | None:
+    """텍스트에서 방향 키워드를 검출한다. 'upper'(≤) / 'lower'(≥) / None"""
+    if _UPPER_KORE.search(text):
+        return "upper"
+    if _LOWER_KORE.search(text):
+        return "lower"
+    return None
+
+
+def _validate_violations(violations: list) -> list:
+    """LLM이 생성한 violations에서 내부 모순 항목을 제거한다.
+
+    모순 조건:
+    - reference_rule과 required_value에서 동일한 수치가 등장하고,
+    - 두 텍스트의 방향(이하/이상)이 서로 반대인 경우.
+    방향이 명확하지 않거나 수치가 없으면 제거하지 않는다(보수적 처리).
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            continue
+        ref   = str(v.get("reference_rule") or "")
+        reqv  = str(v.get("required_value")  or "")
+
+        ref_dir  = _direction(ref)
+        reqv_dir = _direction(reqv)
+
+        if ref_dir and reqv_dir and ref_dir != reqv_dir:
+            # 수치까지 겹치는지 확인 (수치가 다르면 다른 규정일 수 있음)
+            ref_nums  = set(_NUM_RE.findall(ref))
+            reqv_nums = set(_NUM_RE.findall(reqv))
+            if ref_nums & reqv_nums:          # 공통 수치가 있으면서 방향이 반대 → 모순
+                logging.warning(
+                    "[ComplianceAgent] 모순 위반 제거 — equipment_id=%s "
+                    "ref_dir=%s reqv_dir=%s nums=%s ref=%r reqv=%r",
+                    v.get("equipment_id"),
+                    ref_dir, reqv_dir,
+                    ref_nums & reqv_nums,
+                    ref[:80], reqv[:80],
+                )
+                continue
+
+        clean.append(v)
+    return clean
+
+
+# ── LLM 출력 후처리: 레이어-도메인 불일치 위반 제거 ──────────────────────────────
+# reference_rule이 소방(연소방지/스프링클러) 도메인인데 element 레이어가 일반 배관(L4 등)이면 환각.
+# 반대로 reference_rule이 가스 도메인인데 소방 레이어에 적용되는 경우도 제거.
+_FIRE_RULE_RE = re.compile(
+    r"연소방지설비|스프링클러\s*헤드|소화\s*헤드|헤드와\s*헤드\s*사이|살수\s*헤드|"
+    r"헤드\s*설치\s*시|헤드\s*간격|헤드\s*사이의\s*이격",
+    re.IGNORECASE,
+)
+_FIRE_LAYER_RE = re.compile(
+    r"SP[-_]|^FIRE|소방|스프링클러|연소방지|SPKL|SPRINK|^FP[-_]|^SP\d",
+    re.IGNORECASE,
+)
+# 일반 배관·가스 레이어 패턴 (L4, L3, GAS, P-, 배관 등)
+_PIPE_LAYER_RE = re.compile(
+    r"^L\d+$|^GAS|^P[-_]|배관",
+    re.IGNORECASE,
+)
+
+
+def _filter_domain_mismatch(violations: list, handle_to_layer: dict[str, str]) -> list:
+    """reference_rule 도메인과 element 레이어 도메인이 불일치하는 환각 위반을 제거한다.
+
+    대표 패턴:
+    - 소방/연소방지설비 규정 → L4(일반배관) 레이어 설비에 적용 → 제거
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+
+        ref   = str(v.get("reference_rule") or "")
+        eq_id = str(v.get("equipment_id") or "")
+        layer = handle_to_layer.get(eq_id, "")
+
+        # 소방 규정인데 소방 레이어가 아닌 경우 (예: L4, GAS 등)
+        if _FIRE_RULE_RE.search(ref):
+            if layer and not _FIRE_LAYER_RE.search(layer):
+                logging.warning(
+                    "[ComplianceAgent] 도메인 불일치 제거(소방규정→비소방레이어) "
+                    "equipment_id=%s layer=%r ref=%r",
+                    eq_id, layer, ref[:100],
+                )
+                continue
+
+        clean.append(v)
+    return clean
 
 
 def _split_elements_by_json_size(elements: list) -> list[list]:
@@ -281,6 +352,14 @@ class ComplianceAgent:
         if not elements:
             return []
 
+        # ── 원본 parsed에서 handle/id → layer 맵 구성 (도메인 불일치 필터용) ────
+        _handle_to_layer: dict[str, str] = {}
+        for _el in elements:
+            if isinstance(_el, dict):
+                _h = str(_el.get("handle") or _el.get("id") or "")
+                if _h:
+                    _handle_to_layer[_h] = str(_el.get("layer") or "")
+
         # ── LLM 전송 전 강력한 Whitelist 경량화 적용 ────
         slim = _slim_parsed_for_llm(parsed)
         slim_elements = slim.get("elements", [])
@@ -300,7 +379,9 @@ class ComplianceAgent:
             and spec_n <= _MAX_SPEC_CONTEXT_CHARS
             and (lay_n + spec_n) < 250_000
         ):
-            return await self.check_compliance(target_id, spec_context, layout_str)
+            result = await self.check_compliance(target_id, spec_context, layout_str)
+            result = _validate_violations(result)
+            return _filter_domain_mismatch(result, _handle_to_layer)
 
         # 청크 분할도 slim된 elements 기준으로 수행
         parts = _split_elements_by_json_size(slim_elements)
@@ -364,7 +445,9 @@ class ComplianceAgent:
                 )
                 continue
             merged.extend(r)
-        return _dedupe_violations(merged)
+        deduped = _dedupe_violations(merged)
+        validated = _validate_violations(deduped)
+        return _filter_domain_mismatch(validated, _handle_to_layer)
 
     async def check_compliance(
         self, target_id: str, spec_context: str, layout_data: str, *, extra_user_suffix: str = ""
@@ -428,7 +511,7 @@ class ComplianceAgent:
                     len(viols) if isinstance(viols, list) else "n/a",
                     list(v0.keys()) if v0 else [],
                 )
-            return _filter_valid_violations(viols)
+            return viols
         if isinstance(result, str):
             if "sLLM" in result or "연결" in result:
                 logging.warning(
@@ -454,7 +537,7 @@ class ComplianceAgent:
                     len(viols2) if isinstance(viols2, list) else "n/a",
                     list(v0.keys()) if v0 else [],
                 )
-            return _filter_valid_violations(d.get("violations", [])) if isinstance(d, dict) else []
+            return d.get("violations", []) if isinstance(d, dict) else []
         if settings.CAD_JSON_DEBUG:
             logging.getLogger(__name__).info(
                 "[ComplianceAgent] LLM result unexpected type=%s", type(result)
