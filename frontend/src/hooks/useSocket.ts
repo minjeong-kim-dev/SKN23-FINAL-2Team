@@ -243,6 +243,27 @@ export const useSocket = () => {
           break;
         }
 
+        case "FIX_RESULT": {
+          const p = data.payload as {
+            violation_id?: string;
+            success?: boolean;
+            applied_count?: number;
+            total_count?: number;
+            message?: string;
+          } | null;
+          const t = Date.now();
+          addMessage({
+            id: `fix-${t}`,
+            ts: t,
+            sender: "agent",
+            text: p?.message ?? (p?.success
+              ? "수정이 CAD에 반영되었습니다."
+              : "자동 수정 항목이 없습니다. RevCloud 마크만 제거했습니다."),
+            timestamp: new Date().toISOString(),
+          });
+          break;
+        }
+
         default:
           break;
       }

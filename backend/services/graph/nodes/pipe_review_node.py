@@ -209,10 +209,9 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
 
         session_id = str(state.get("session_id") or "")
 
-        # 이름 매핑(sync, DB 별도 엔진)과 위치 매핑(async LLM)을 병렬로 실행해 대기 시간 단축
-        def _do_name_mapping() -> dict:
-            mapper = MappingAgent.get_instance(org_id=org_id)
-            return mapper.execute(drawing_data)
+        # [최적화] execute_async: rule 매핑 → LLM 배치 병렬 폴백 (미분류 항목만)
+        # asyncio.to_thread 래핑 불필요 — execute_async는 네이티브 async
+        _mapper = MappingAgent.get_instance(org_id=org_id)
 
         # 위치 매핑 결과를 Redis에 캐싱 — 같은 session_id면 LLM 재호출 없이 즉시 반환
         _OBJ_CACHE_TTL = 7200  # 2시간
@@ -234,12 +233,12 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
 
         if _cache_hit or intent == "action":
             # action 의도: 선택 객체에 직접 작업 → TEXT↔BLOCK 위치 매핑 불필요 (50s 절약)
-            mapping_result = await _asyncio.to_thread(_do_name_mapping)
+            mapping_result = await _mapper.execute_async(drawing_data)
             if intent == "action" and not _cache_hit:
                 print(f"[PipingNode MAP]  action 의도 — 위치 매핑 스킵 (선택 객체 직접 처리)")
         else:
             mapping_result, obj_mappings = await _asyncio.gather(
-                _asyncio.to_thread(_do_name_mapping),
+                _mapper.execute_async(drawing_data),
                 run_object_mapping(
                     drawing_data,
                     domain_hint="배관",

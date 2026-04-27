@@ -228,12 +228,12 @@ async def _run_arch(state: AgentState, db: AsyncSession) -> AgentState:
     if has_drawing and intent != "answer":
         import asyncio as _asyncio
 
-        def _do_name_mapping() -> dict:
-            mapper = MappingAgent(org_id=org_id, db=db)
-            return mapper.execute(drawing_data)
+        # [최적화] execute_async: rule 매핑 → LLM 배치 병렬 폴백 (미분류 항목만)
+        # get_instance로 인스턴스 캐싱 + execute_async로 직접 await (thread wrapping 불필요)
+        _mapper = MappingAgent.get_instance(org_id=org_id)
 
         mapping_result, obj_mappings = await _asyncio.gather(
-            _asyncio.to_thread(_do_name_mapping),
+            _mapper.execute_async(drawing_data),
             run_object_mapping(
                 drawing_data,
                 domain_hint="건축",
