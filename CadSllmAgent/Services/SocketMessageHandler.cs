@@ -285,9 +285,16 @@ namespace CadSllmAgent.Services
         }
 
         /// <summary>
-        /// CAD_ACTION — 사용자의 채팅 명령으로 직접 신규 객체를 생성한다.
-        /// APPROVE_FIX와 달리 _pendingEntities 조회 없이 auto_fix payload만으로 동작.
-        /// 완료 후 CREATE_RESULT를 Python relay → React로 전송한다.
+        /// CAD_ACTION — 사용자의 채팅 명령으로 CAD를 직접 수정한다.
+        ///
+        /// [모드 A] 신규 생성 (handle 없음 또는 type이 CREATE로 시작)
+        ///   payload.auto_fix.type == "CREATE_ENTITY" → DrawingPatcher.CreateEntity()
+        ///   → CREATE_RESULT 피드백
+        ///
+        /// [모드 B] 속성 수정 (payload.handle 존재 + type이 LAYER/COLOR/LINEWEIGHT 등)
+        ///   payload.handle + payload.auto_fix → AnnotatedEntity 임시 생성
+        ///   → DrawingPatcher.ApplyFix() (핸들로 기존 객체 검색 후 수정)
+        ///   → FIX_RESULT 피드백
         /// </summary>
         private static void HandleCadAction(JsonElement root, Editor? ed)
         {
@@ -312,32 +319,88 @@ namespace CadSllmAgent.Services
                     return;
                 }
 
-                bool success = DrawingPatcher.CreateEntity(fix);
-                string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
+                // ── handle 유무로 모드 결정 ────────────────────────────────────
+                string handleStr = "";
+                if (payload.TryGetProperty("handle", out var hProp)
+                    && hProp.ValueKind == JsonValueKind.String)
+                    handleStr = hProp.GetString() ?? "";
 
-                if (success)
-                    ed?.WriteMessage(
-                        $"\n[CAD-Agent] 신규 객체 생성 완료 (type={fix.Type}, layer={resultLayer})\n");
-                else
-                    ed?.WriteMessage(
-                        "\n[CAD-Agent] 신규 객체 생성 실패 — 좌표 또는 블록명을 확인하세요.\n");
+                bool isCreateMode = string.IsNullOrWhiteSpace(handleStr)
+                                    || (fix.Type ?? "").StartsWith("CREATE", StringComparison.OrdinalIgnoreCase);
 
-                CadDebugLog.Info($"CAD_ACTION type={fix.Type} layer={resultLayer} success={success}");
-
-                // CREATE_RESULT → Python relay → React 채팅창 피드백 (fire-and-forget)
-                _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                if (isCreateMode)
                 {
-                    action = "CREATE_RESULT",
-                    payload = new
+                    // ── 모드 A: 신규 객체 생성 ────────────────────────────────
+                    bool success = DrawingPatcher.CreateEntity(fix);
+                    string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
+
+                    if (success)
+                        ed?.WriteMessage(
+                            $"\n[CAD-Agent] 신규 객체 생성 완료 (type={fix.Type}, layer={resultLayer})\n");
+                    else
+                        ed?.WriteMessage(
+                            "\n[CAD-Agent] 신규 객체 생성 실패 — 좌표 또는 블록명을 확인하세요.\n");
+
+                    CadDebugLog.Info($"CAD_ACTION[CREATE] type={fix.Type} layer={resultLayer} success={success}");
+
+                    _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
                     {
-                        success = success,
-                        type    = fix.Type ?? "CREATE_ENTITY",
-                        layer   = resultLayer,
-                        message = success
-                            ? $"새 객체가 CAD에 추가되었습니다 (레이어: {resultLayer})"
-                            : "객체 생성 실패: 좌표 또는 블록명을 확인하세요.",
-                    }
-                }));
+                        action = "CREATE_RESULT",
+                        payload = new
+                        {
+                            success = success,
+                            type    = fix.Type ?? "CREATE_ENTITY",
+                            layer   = resultLayer,
+                            message = success
+                                ? $"새 객체가 CAD에 추가되었습니다 (레이어: {resultLayer})"
+                                : "객체 생성 실패: 좌표 또는 블록명을 확인하세요.",
+                        }
+                    }));
+                }
+                else
+                {
+                    // ── 모드 B: 기존 객체 속성 수정 ──────────────────────────
+                    // AnnotatedEntity를 임시 생성하여 DrawingPatcher.ApplyFix()에 전달한다.
+                    // _pendingEntities에 등록하지 않으므로 승인 흐름 없이 즉시 반영된다.
+                    var entity = new AnnotatedEntity
+                    {
+                        Handle    = handleStr,
+                        Type      = "",   // ApplyFix는 Type이 아닌 AutoFix.Type을 사용
+                        Layer     = "",
+                        Violation = new ViolationInfo
+                        {
+                            Id      = $"chat-{handleStr}",
+                            AutoFix = fix,
+                        }
+                    };
+
+                    bool success = DrawingPatcher.ApplyFix(entity);
+
+                    if (success)
+                        ed?.WriteMessage(
+                            $"\n[CAD-Agent] 객체 수정 완료 (handle={handleStr}, type={fix.Type})\n");
+                    else
+                        ed?.WriteMessage(
+                            $"\n[CAD-Agent] 객체 수정 실패 — handle={handleStr} 미발견 또는 오류\n");
+
+                    CadDebugLog.Info($"CAD_ACTION[MODIFY] handle={handleStr} type={fix.Type} success={success}");
+
+                    // FIX_RESULT → Python relay → React 채팅창 피드백 (fire-and-forget)
+                    _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        action = "FIX_RESULT",
+                        payload = new
+                        {
+                            success        = success,
+                            violation_id   = $"chat-{handleStr}",
+                            applied_count  = success ? 1 : 0,
+                            total_count    = 1,
+                            message        = success
+                                ? $"수정 완료: {_FixTypeLabel(fix.Type)} (핸들: {handleStr})"
+                                : $"수정 실패: 핸들 {handleStr}을 찾을 수 없습니다.",
+                        }
+                    }));
+                }
             }
             catch (Exception ex)
             {
@@ -345,6 +408,23 @@ namespace CadSllmAgent.Services
                 ed?.WriteMessage($"\n[CAD-Agent] CAD_ACTION 오류: {ex.Message} (CADAGENTLOG)\n");
             }
         }
+
+        /// <summary>auto_fix type을 사용자 친화적 한국어로 변환 (FIX_RESULT 메시지용).</summary>
+        private static string _FixTypeLabel(string? type) => (type ?? "").ToUpperInvariant() switch
+        {
+            "LAYER"       => "레이어 변경",
+            "LINEWEIGHT"  => "선 굵기 변경",
+            "COLOR"       => "색상 변경",
+            "LINETYPE"    => "선 종류 변경",
+            "DELETE"      => "객체 삭제",
+            "MOVE"        => "위치 이동",
+            "ROTATE"      => "회전",
+            "SCALE"       => "크기 조정",
+            "TEXT_CONTENT"=> "텍스트 내용 변경",
+            "TEXT_HEIGHT" => "글자 크기 변경",
+            "ATTRIBUTE"   => "블록 속성 변경",
+            _             => type ?? "수정",
+        };
 
         private static void HandleZoomToEntity(JsonElement root, Editor? ed)
         {

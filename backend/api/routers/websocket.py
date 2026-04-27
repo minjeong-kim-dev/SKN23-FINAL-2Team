@@ -87,9 +87,12 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                     | {"message": ai_response}
                 )
 
-                # ── 신규 객체 생성 명령 감지 (MOVE가 아닌 CREATE) ──────────────────
-                # 사용자 텍스트에서 "추가·그려·생성" 등 키워드가 있으면 DrawCommandParser로
-                # auto_fix dict를 계산하고 CAD_ACTION으로 C# DrawingPatcher에 직접 전달한다.
+                # ── 직접 CAD 명령 감지 (생성 · 속성 수정) ──────────────────────
+                # DrawCommandParser.parse() 반환 타입별 처리:
+                #   None                     → 해당 없음 (LangGraph ActionAgent 경로로 처리됨)
+                #   {"no_selection": True}   → 수정 명령이나 선택 객체 없음 → 경고 메시지
+                #   list[dict]               → 속성 수정 — handle당 CAD_ACTION 1건씩 전송
+                #   dict (단일)              → 신규 생성 — CAD_ACTION 1건 전송
                 try:
                     drawing_data = {}
                     if cad_session_id:
@@ -104,18 +107,54 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                         for e in raw_entities
                         if isinstance(e, dict) and e.get("handle")
                     }
-                    auto_fix = await _draw_command_parser.parse(
+                    cad_cmd = await _draw_command_parser.parse(
                         user_text, active_object_ids, entity_by_handle
                     )
-                    if auto_fix:
+
+                    if cad_cmd is None:
+                        pass  # 해당 없음 — LangGraph ActionAgent가 처리
+
+                    elif isinstance(cad_cmd, dict) and cad_cmd.get("no_selection"):
+                        # 수정 명령이지만 선택된 객체 없음 → 사용자에게 안내
+                        warn_msg = cad_cmd.get(
+                            "message",
+                            "수정할 객체를 AutoCAD에서 먼저 선택한 후 다시 요청하세요.",
+                        )
+                        await websocket.send_json(
+                            make_ws_message("CHAT_RESPONSE", {"message": warn_msg})
+                            | {"message": warn_msg}
+                        )
+                        logging.info("[WebSocket] DrawCommandParser: 선택 객체 없음 — 안내 메시지 전송")
+
+                    elif isinstance(cad_cmd, list):
+                        # 속성 수정 명령 — handle마다 CAD_ACTION 전송
+                        sent = 0
+                        for fix_item in cad_cmd:
+                            handle = fix_item.pop("_handle", None)
+                            payload: dict = {"auto_fix": fix_item}
+                            if handle:
+                                payload["handle"] = handle
+                            await manager.send_to_group(
+                                {"action": "CAD_ACTION", "payload": payload}, "cad"
+                            )
+                            sent += 1
+                        logging.info(
+                            "[WebSocket] CAD_ACTION(수정) 전송: %d건 type=%s",
+                            sent,
+                            (cad_cmd[0] if cad_cmd else {}).get("type"),
+                        )
+
+                    elif isinstance(cad_cmd, dict):
+                        # 신규 생성 명령 — 단일 CAD_ACTION 전송
                         await manager.send_to_group(
-                            {"action": "CAD_ACTION", "payload": {"auto_fix": auto_fix}},
+                            {"action": "CAD_ACTION", "payload": {"auto_fix": cad_cmd}},
                             "cad",
                         )
                         logging.info(
-                            "[WebSocket] CAD_ACTION 전송: type=%s layer=%s",
-                            auto_fix.get("type"), auto_fix.get("new_layer"),
+                            "[WebSocket] CAD_ACTION(생성) 전송: type=%s layer=%s",
+                            cad_cmd.get("type"), cad_cmd.get("new_layer"),
                         )
+
                 except Exception as _draw_err:
                     logging.debug("[WebSocket] DrawCommandParser 오류(무시): %s", _draw_err)
 
