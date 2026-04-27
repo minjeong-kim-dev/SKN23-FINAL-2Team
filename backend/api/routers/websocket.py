@@ -91,7 +91,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
             elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
                 await manager.send_to_group(data, "cad")
 
-            elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT"):
+            elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT"):
                 await manager.send_to_group(data, "ui")
 
     except WebSocketDisconnect:

@@ -244,6 +244,22 @@ namespace CadSllmAgent.Services
                 {
                     ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: 자동 반영 {success}건, RevCloud 제거 완료.\n");
                 }
+
+                // FIX_RESULT: Python relay → React 채팅창 피드백 (fire-and-forget)
+                _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    action  = "FIX_RESULT",
+                    payload = new
+                    {
+                        violation_id  = violationId,
+                        success       = success > 0,
+                        applied_count = success,
+                        total_count   = targets.Count,
+                        message       = success > 0
+                            ? $"수정 승인 완료: {success}건 자동 반영"
+                            : "수정 승인: auto_fix 없음, RevCloud 제거 처리"
+                    }
+                }));
             }
             catch (Exception ex)
             {
