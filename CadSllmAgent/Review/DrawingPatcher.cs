@@ -5,34 +5,35 @@
  * Create  : 2026-04-06
  *
  * Description :
- *   사용자가 위반 항목을 승인(Approve)하면 auto_fix 정보를 바탕으로
- *   AutoCAD 도면 entity를 직접 수정한다.
+ * 사용자가 위반 항목을 승인(Approve)하면 auto_fix 정보를 바탕으로
+ * AutoCAD 도면 entity를 직접 수정하거나 새로 생성한다.
  *
- *   진입점: ApplyFix(AnnotatedEntity)
- *     1. entity.Handle → ObjectId 변환
- *     2. auto_fix.type에 따라 수정 메서드 분기
- *     3. 성공 시 RevCloudDrawer.RemoveCloud()로 구름 마크 제거
+ * 진입점: ApplyFix(AnnotatedEntity)
+ * 1. auto_fix.type 확인 (CREATE 계열이면 핸들 검사 우회)
+ * 2. entity.Handle → ObjectId 변환 (기존 객체 수정 시)
+ * 3. auto_fix.type에 따라 수정/생성 메서드 분기
+ * 4. 성공 시 RevCloudDrawer.RemoveCloud()로 구름 마크 제거
  *
- *   지원 fix type:
- *     ATTRIBUTE    — 블록 속성값 변경
- *     LAYER        — 레이어 변경
- *     TEXT_CONTENT — MText / DBText 내용 변경
- *     TEXT_HEIGHT  — 글자 크기 변경
- *     COLOR        — ACI 색상 변경
- *     LINETYPE     — 선종류 변경
- *     LINEWEIGHT   — 선두께 변경 (mm → AutoCAD LineWeight enum 근사)
- *     DELETE       — entity 삭제
- *     MOVE         — 상대 이동 (delta_x, delta_y)
- *     ROTATE       — 회전 (angle°, base_x, base_y)
- *     SCALE        — 배율 조정 (scale_x, scale_y, base_x, base_y)
- *     GEOMETRY     — 좌표 직접 수정
- *     BLOCK_REPLACE — 블록 정의만 교체(삽입점 유지) — 2단계
- *     DYNAMIC_BLOCK_PARAM — 동적 블록 DynamicBlockReferenceProperty에 param_name/param_value 반영 — 3단계
- *     modification_tier 4 — 위험: 원본은 유지, AI_PROPOSAL에 복제·제안(덧그리기)
- *       LINE    : new_start, new_end
- *       CIRCLE  : new_center, new_radius
- *       ARC     : new_center, new_radius, new_start_angle, new_end_angle
- *       POLYLINE: new_vertices[]
+ * 지원 fix type:
+ * [수정 계열]
+ * ATTRIBUTE    — 블록 속성값 변경
+ * LAYER        — 레이어 변경
+ * TEXT_CONTENT — MText / DBText 내용 변경
+ * TEXT_HEIGHT  — 글자 크기 변경
+ * COLOR        — ACI 색상 변경
+ * LINETYPE     — 선종류 변경
+ * LINEWEIGHT   — 선두께 변경 (mm → AutoCAD LineWeight enum 근사)
+ * DELETE       — entity 삭제
+ * MOVE         — 상대 이동 (delta_x, delta_y)
+ * ROTATE       — 회전 (angle°, base_x, base_y)
+ * SCALE        — 배율 조정 (scale_x, scale_y, base_x, base_y)
+ * GEOMETRY     — 좌표 직접 수정
+ * BLOCK_REPLACE — 블록 정의만 교체(삽입점 유지)
+ * DYNAMIC_BLOCK_PARAM — 동적 블록 파라미터 반영
+ *
+ * [생성 계열 - NEW!]
+ * CREATE_ENTITY (또는 CREATE_...)
+ * - 선, 원, 폴리선(다각형/직사각형), 블록 모형 신규 추가 지원
  */
 
 using System;
@@ -55,6 +56,32 @@ namespace CadSllmAgent.Review
         public const string ProposalLayerName = "AI_PROPOSAL";
 
         /// <summary>
+        /// 사용자 채팅 명령(CAD_ACTION)에 의한 신규 객체 직접 생성.
+        /// ApplyFix()와 달리 기존 AnnotatedEntity / 위반 ID가 없어도 동작한다.
+        /// 성공 시 true, 좌표·블록명 부족 또는 오류 시 false.
+        /// </summary>
+        public static bool CreateEntity(AutoFix fix)
+        {
+            if (fix == null) return false;
+
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            using var lockDoc = doc.LockDocument();
+            using var tr = doc.Database.TransactionManager.StartTransaction();
+            try
+            {
+                bool ok = ApplyCreateEntity(doc, tr, fix);
+                if (ok) tr.Commit(); else tr.Abort();
+                return ok;
+            }
+            catch (Exception ex)
+            {
+                doc.Editor?.WriteMessage($"\n[DrawingPatcher] CreateEntity 오류: {ex.Message}\n");
+                tr.Abort();
+                return false;
+            }
+        }
+
+        /// <summary>
         /// entity의 auto_fix를 도면에 적용한다.
         /// modification_tier 4 — 삭제/이동/기하/배율(위험)은 원본 유지, AI_PROPOSAL에 제안.
         /// 성공 시 true + RevCloud 제거. 핸들 미발견·fix 없으면 false.
@@ -65,25 +92,27 @@ namespace CadSllmAgent.Review
 
             var doc = AcApp.DocumentManager.MdiActiveDocument;
             using var lockDoc = doc.LockDocument();
-            using var tr      = doc.Database.TransactionManager.StartTransaction();
+            using var tr = doc.Database.TransactionManager.StartTransaction();
 
             try
             {
-                if (!TryGetObjectId(doc.Database, entity.Handle, out ObjectId objId))
-                {
-                    doc.Editor.WriteMessage($"\n[DrawingPatcher] handle {entity.Handle} 미발견\n");
-                    tr.Abort(); // 명시적 트랜잭션 정리 (using 블록 암묵적 처리에 의존하지 않음)
-                    return false;
-                }
-
                 var fix = entity.Violation.AutoFix;
                 int tier = ResolveModificationTier(entity);
                 string ftype = (fix.Type ?? "").Trim().ToUpperInvariant();
 
-                // 삭제된 로직: MOVE/ROTATE/SCALE 무조건 4단계로 고정하는 코드 제거
-                // 이제 사용자가 '승인' 버튼을 누르면 원본 객체가 진짜로 직접 이동/회전/배율조정 됩니다.
+                // ✨ [수정됨] "CREATE"로 시작하는 명령은 기존 핸들이 없어도(참조용이어도) 통과시킴
+                bool isCreateCommand = ftype.StartsWith("CREATE");
+                bool hasValidObj = TryGetObjectId(doc.Database, entity.Handle, out ObjectId objId);
 
-                if (tier >= 4)
+                if (!hasValidObj && !isCreateCommand)
+                {
+                    doc.Editor.WriteMessage($"\n[DrawingPatcher] handle {entity.Handle} 미발견\n");
+                    tr.Abort();
+                    return false;
+                }
+
+                // 4단계 위험도 처리 (생성 명령은 원본이 없으므로 제외)
+                if (tier >= 4 && !isCreateCommand)
                 {
                     bool ok4 = ApplyDangerZoneAsProposal(doc, tr, objId, entity, fix, tier);
                     if (ok4)
@@ -98,15 +127,22 @@ namespace CadSllmAgent.Review
 
                 if (string.Equals(fix.Type, "DELETE", StringComparison.OrdinalIgnoreCase))
                 {
-                    var target = tr.GetObject(objId, OpenMode.ForWrite) as Entity;
-                    target?.Erase();
+                    if (hasValidObj)
+                    {
+                        var target = tr.GetObject(objId, OpenMode.ForWrite) as Entity;
+                        target?.Erase();
+                    }
                     tr.Commit();
                     RevCloudDrawer.RemoveCloud(entity.Violation.Id);
                     return true;
                 }
 
-                var dbObj = tr.GetObject(objId, OpenMode.ForWrite);
-                bool ok   = ApplyByType(doc, tr, dbObj, fix);
+                // ✨ Nullable 참조 형식(?) 적용
+                DBObject? dbObj = hasValidObj ? tr.GetObject(objId, OpenMode.ForWrite) : null;
+
+                doc.Editor.WriteMessage($"\n[CAD-Agent Debug] 타입: {ftype}, 받은 레이어명: '{fix.NewLayer ?? "NULL"}'\n");
+
+                bool ok = ApplyByType(doc, tr, dbObj, fix);
 
                 if (ok)
                 {
@@ -122,7 +158,7 @@ namespace CadSllmAgent.Review
             }
             catch (Exception ex)
             {
-                doc.Editor.WriteMessage($"\n[DrawingPatcher] 수정 오류: {ex.Message}\n");
+                doc.Editor.WriteMessage($"\n[DrawingPatcher] 수정/생성 오류: {ex.Message}\n");
                 tr.Abort();
                 return false;
             }
@@ -149,16 +185,17 @@ namespace CadSllmAgent.Review
             if (clone == null) return false;
             try
             {
-                EnsureLayer(doc.Database, tr, ProposalLayerName);
+                EnsureLayerExists(doc.Database, tr, ProposalLayerName);
             }
             catch
             { /* best-effort */ }
-            var bt  = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
             btr.AppendEntity(clone);
             tr.AddNewlyCreatedDBObject(clone, true);
             clone.Layer = ProposalLayerName;
-            clone.Color   = AcColor.FromColorIndex(ColorMethod.ByAci, 1);
+            clone.Color = AcColor.FromColorIndex(ColorMethod.ByAci, 1);
+
             if (!ApplyByType(doc, tr, clone, fix))
             {
                 return false;
@@ -168,20 +205,10 @@ namespace CadSllmAgent.Review
             return true;
         }
 
-        private static void EnsureLayer(Database db, Transaction tr, string layerName)
-        {
-            var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-            if (lt.Has(layerName)) return;
-            lt.UpgradeOpen();
-            var r = new LayerTableRecord { Name = layerName, Color = AcColor.FromColorIndex(ColorMethod.ByAci, 1) };
-            lt.Add(r);
-            tr.AddNewlyCreatedDBObject(r, true);
-        }
-
         private static bool AddProposalDeleteNote(
             Document doc, Transaction tr, ObjectId sourceId, AnnotatedEntity entity, AutoFix fix)
         {
-            EnsureLayer(doc.Database, tr, ProposalLayerName);
+            EnsureLayerExists(doc.Database, tr, ProposalLayerName);
             if (!(tr.GetObject(sourceId, OpenMode.ForRead) is Entity ent)) return false;
             var p = new Point3d(0, 0, 0);
             try
@@ -195,14 +222,14 @@ namespace CadSllmAgent.Review
             { /* ignore */ }
             var m = new MText
             {
-                Location    = p,
-                Layer       = ProposalLayerName,
-                TextHeight  = 150.0,
-                Color       = AcColor.FromColorIndex(ColorMethod.ByAci, 1),
-                Contents    = $"[AI 삭제 제안]\\P원본(handle={entity.Handle})은 유지됨.\\P수동으로 삭제 여부를 결정하세요.\\P(violation {entity.Violation?.Id})",
-                Width       = 2000.0,
+                Location = p,
+                Layer = ProposalLayerName,
+                TextHeight = 150.0,
+                Color = AcColor.FromColorIndex(ColorMethod.ByAci, 1),
+                Contents = $"[AI 삭제 제안]\\P원본(handle={entity.Handle})은 유지됨.\\P수동으로 삭제 여부를 결정하세요.\\P(violation {entity.Violation?.Id})",
+                Width = 2000.0,
             };
-            var bt  = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+            var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
             btr.AppendEntity(m);
             tr.AddNewlyCreatedDBObject(m, true);
@@ -212,9 +239,19 @@ namespace CadSllmAgent.Review
 
         // ── fix type 분기 ─────────────────────────────────────────────────
 
-        private static bool ApplyByType(Document doc, Transaction tr, DBObject dbObj, AutoFix fix)
+        // ✨ Nullable 참조 형식(?) 적용
+        private static bool ApplyByType(Document doc, Transaction tr, DBObject? dbObj, AutoFix fix)
         {
             var ft = (fix.Type ?? "").Trim().ToUpperInvariant();
+
+            if (ft.StartsWith("CREATE"))
+            {
+                return ApplyCreateEntity(doc, tr, fix);
+            }
+
+            // 기존 객체가 null이면 아래 수정 작업들은 수행할 수 없음
+            if (dbObj == null) return false;
+
             switch (ft)
             {
                 case "ATTRIBUTE":
@@ -268,11 +305,79 @@ namespace CadSllmAgent.Review
             }
         }
 
-        /// <summary>
-        /// 2단계: 블록 정의를 다른 정의로 바꾼다. AutoCAD .NET에서 <see cref="BlockReference.BlockName"/> 은
-        /// 읽기 전용이므로, 동일 위치/회전/배율로 새 <see cref="BlockReference"/>를 넣고 기존 참조를 제거한다.
-        /// (속성(Attribute) 복사는 이후 확장. 단순 삽입 블록 위주)
-        /// </summary>
+        private static bool ApplyCreateEntity(Document doc, Transaction tr, AutoFix fix)
+        {
+            // ✨ Nullable 참조 형식(?) 적용
+            Entity? newEnt = null;
+            string targetLayer = fix.NewLayer ?? ProposalLayerName;
+
+            try
+            {
+                // 1. 폴리선(직사각형, 삼각형, 자유다각형) 생성
+                if (fix.NewVertices != null && fix.NewVertices.Count > 0)
+                {
+                    var pl = new Polyline(fix.NewVertices.Count);
+                    for (int i = 0; i < fix.NewVertices.Count; i++)
+                    {
+                        var v = fix.NewVertices[i];
+                        pl.AddVertexAt(i, new Point2d(v.X, v.Y), v.Bulge, 0, 0);
+                    }
+                    pl.Closed = true;
+                    newEnt = pl;
+                }
+                // 2. 원(Circle) 생성
+                else if (fix.NewCenter != null && fix.NewRadius != null)
+                {
+                    newEnt = new Circle(new Point3d(fix.NewCenter.X, fix.NewCenter.Y, 0), Vector3d.ZAxis, fix.NewRadius.Value);
+                }
+                // 3. 선(Line) 생성
+                else if (fix.NewStart != null && fix.NewEnd != null)
+                {
+                    newEnt = new Line(new Point3d(fix.NewStart.X, fix.NewStart.Y, 0), new Point3d(fix.NewEnd.X, fix.NewEnd.Y, 0));
+                }
+                // 4. 모형(Block) 추가
+                else if (!string.IsNullOrWhiteSpace(fix.NewBlockName))
+                {
+                    var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+                    if (bt.Has(fix.NewBlockName))
+                    {
+                        ObjectId btrId = bt[fix.NewBlockName];
+                        newEnt = new BlockReference(new Point3d(fix.BaseX ?? 0, fix.BaseY ?? 0, 0), btrId);
+                    }
+                    else
+                    {
+                        doc.Editor.WriteMessage($"\n[DrawingPatcher] 블록 '{fix.NewBlockName}'을(를) 도면에서 찾을 수 없습니다.\n");
+                        return false;
+                    }
+                }
+
+                if (newEnt != null)
+                {
+                    EnsureLayerExists(doc.Database, tr, targetLayer);
+                    newEnt.Layer = targetLayer;
+
+                    BlockTable bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+                    BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
+
+                    ms.AppendEntity(newEnt);
+                    tr.AddNewlyCreatedDBObject(newEnt, true);
+
+                    doc.Editor.WriteMessage($"\n[DrawingPatcher] 신규 객체 생성 성공 (타입: {newEnt.GetType().Name}, 레이어: {targetLayer})\n");
+                    return true;
+                }
+
+                doc.Editor.WriteMessage("\n[DrawingPatcher] 신규 객체 생성을 위한 좌표나 데이터가 충분하지 않습니다.\n");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                doc.Editor.WriteMessage($"\n[DrawingPatcher] 신규 객체 생성 중 오류: {ex.Message}\n");
+                return false;
+            }
+        }
+
+        // ── 기존 각 fix type 구현 ───────────────────────────────────────────────
+
         private static bool ApplyBlockReplace(Transaction tr, DBObject obj, AutoFix fix)
         {
             if (obj is not BlockReference br || string.IsNullOrWhiteSpace(fix.NewBlockName)) return false;
@@ -288,9 +393,9 @@ namespace CadSllmAgent.Review
 
                 ObjectId ownerBtrId = br.OwnerId;
                 string layer = br.Layer;
-                var pos  = br.Position;
-                var rot  = br.Rotation;
-                var sc   = br.ScaleFactors;
+                var pos = br.Position;
+                var rot = br.Rotation;
+                var sc = br.ScaleFactors;
                 var normal = br.Normal;
 
                 br.UpgradeOpen();
@@ -298,10 +403,10 @@ namespace CadSllmAgent.Review
 
                 var newBr = new BlockReference(pos, newBtrId)
                 {
-                    Layer        = layer,
-                    Rotation     = rot,
+                    Layer = layer,
+                    Rotation = rot,
                     ScaleFactors = sc,
-                    Normal       = normal,
+                    Normal = normal,
                 };
                 var space = (BlockTableRecord)tr.GetObject(ownerBtrId, OpenMode.ForWrite);
                 space.AppendEntity(newBr);
@@ -314,10 +419,6 @@ namespace CadSllmAgent.Review
             }
         }
 
-        /// <summary>
-        /// 3단계: 동적 블록의 <see cref="DynamicBlockReferenceProperty"/>에 값을 설정한다.
-        /// non-dynamic 블록·해당 파라미터 없음·읽기 전용이면 false.
-        /// </summary>
         private static bool ApplyDynamicBlockParam(DBObject obj, AutoFix fix, Document doc)
         {
             if (obj is not BlockReference br) return false;
@@ -432,7 +533,6 @@ namespace CadSllmAgent.Review
             return parts.Count == 0 ? "(없음)" : string.Join(", ", parts);
         }
 
-        /// <summary>문자열(JSON)을 AutoCAD 동적 파라미터에 맞는 타입으로 변환한다.</summary>
         private static object CoerceDynamicParamValue(DynamicBlockReferenceProperty prop, string raw)
         {
             object? cur = null;
@@ -528,9 +628,6 @@ namespace CadSllmAgent.Review
             return false;
         }
 
-        // ── 각 fix type 구현 ───────────────────────────────────────────────
-
-        /// <summary>ATTRIBUTE: BlockReference 속성값 변경.</summary>
         private static bool ApplyAttribute(Transaction tr, DBObject obj, AutoFix fix)
         {
             if (obj is not BlockReference bref || fix.AttributeTag == null) return false;
@@ -546,25 +643,22 @@ namespace CadSllmAgent.Review
             return false;
         }
 
-        /// <summary>TEXT_CONTENT: MText 내용 또는 DBText TextString 변경.</summary>
         private static bool ApplyTextContent(DBObject obj, AutoFix fix)
         {
             if (fix.NewText == null) return false;
-            if      (obj is MText  mt) { mt.Contents   = fix.NewText; return true; }
-            else if (obj is DBText dt) { dt.TextString  = fix.NewText; return true; }
+            if (obj is MText mt) { mt.Contents = fix.NewText; return true; }
+            else if (obj is DBText dt) { dt.TextString = fix.NewText; return true; }
             return false;
         }
 
-        /// <summary>TEXT_HEIGHT: 글자 높이 변경.</summary>
         private static bool ApplyTextHeight(DBObject obj, AutoFix fix)
         {
             if (fix.NewHeight == null) return false;
-            if      (obj is MText  mt) { mt.TextHeight = fix.NewHeight.Value; return true; }
-            else if (obj is DBText dt) { dt.Height     = fix.NewHeight.Value; return true; }
+            if (obj is MText mt) { mt.TextHeight = fix.NewHeight.Value; return true; }
+            else if (obj is DBText dt) { dt.Height = fix.NewHeight.Value; return true; }
             return false;
         }
 
-        /// <summary>COLOR: ACI 색상 인덱스로 변경.</summary>
         private static bool ApplyColor(DBObject obj, AutoFix fix)
         {
             if (obj is not Entity ent || fix.NewColor == null) return false;
@@ -575,7 +669,6 @@ namespace CadSllmAgent.Review
             return true;
         }
 
-        /// <summary>LINETYPE: 선종류 변경. 도면에 로드되지 않은 선종류면 실패.</summary>
         private static bool ApplyLinetype(DBObject obj, AutoFix fix)
         {
             if (obj is not Entity ent || fix.NewLinetype == null) return false;
@@ -583,27 +676,19 @@ namespace CadSllmAgent.Review
             catch { return false; }
         }
 
-        /// <summary>
-        /// LINEWEIGHT: mm 값을 AutoCAD LineWeight enum 근사값으로 변환 후 적용.
-        /// 유효값: 0.00, 0.05, 0.09, 0.13, 0.15, 0.18, 0.20, 0.25,
-        ///         0.30, 0.35, 0.40, 0.50, 0.53, 0.60, 0.70, 0.80,
-        ///         0.90, 1.00, 1.06, 1.20, 1.40, 1.58, 2.00, 2.11 mm
-        /// </summary>
         private static bool ApplyLineweight(DBObject obj, AutoFix fix)
         {
             if (obj is not Entity ent || fix.NewLineweight == null) return false;
 
-            // AutoCAD LineWeight enum 값 = mm × 100 (정수)
             int[] validLW = { 0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40,
                               50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211 };
-            int target  = (int)Math.Round(fix.NewLineweight.Value * 100);
+            int target = (int)Math.Round(fix.NewLineweight.Value * 100);
             int nearest = validLW.OrderBy(v => Math.Abs(v - target)).First();
 
             ent.LineWeight = (LineWeight)nearest;
             return true;
         }
 
-        /// <summary>MOVE: delta_x / delta_y 만큼 상대 이동. 모든 entity에 적용 가능.</summary>
         private static bool ApplyMove(DBObject obj, AutoFix fix)
         {
             if (obj is not Entity ent) return false;
@@ -613,21 +698,15 @@ namespace CadSllmAgent.Review
             return true;
         }
 
-        /// <summary>ROTATE: 기준점(base_x, base_y) 중심으로 angle° 회전.</summary>
         private static bool ApplyRotate(DBObject obj, AutoFix fix)
         {
             if (obj is not Entity ent || fix.Angle == null) return false;
-            double rad  = fix.Angle.Value * Math.PI / 180.0;
-            var    base_= new Point3d(fix.BaseX ?? 0, fix.BaseY ?? 0, 0);
+            double rad = fix.Angle.Value * Math.PI / 180.0;
+            var base_ = new Point3d(fix.BaseX ?? 0, fix.BaseY ?? 0, 0);
             ent.TransformBy(Matrix3d.Rotation(rad, Vector3d.ZAxis, base_));
             return true;
         }
 
-        /// <summary>
-        /// SCALE: 기준점 중심으로 배율 적용.
-        /// - BlockReference: ScaleFactors로 비균등 배율 지원.
-        /// - 그 외 entity: Matrix3d.Scaling으로 균등 배율(scale_x 사용).
-        /// </summary>
         private static bool ApplyScale(DBObject obj, AutoFix fix)
         {
             if (fix.ScaleX == null) return false;
@@ -650,13 +729,6 @@ namespace CadSllmAgent.Review
             return false;
         }
 
-        /// <summary>
-        /// GEOMETRY: entity 좌표를 직접 수정.
-        ///   LINE    — StartPoint / EndPoint
-        ///   CIRCLE  — Center / Radius
-        ///   ARC     — Center / Radius / StartAngle / EndAngle
-        ///   POLYLINE— 꼭짓점 좌표 + bulge (같은 수의 꼭짓점만 지원)
-        /// </summary>
         private static bool ApplyGeometry(DBObject obj, AutoFix fix)
         {
             switch (obj)
@@ -665,7 +737,7 @@ namespace CadSllmAgent.Review
                     if (fix.NewStart != null)
                         line.StartPoint = new Point3d(fix.NewStart.X, fix.NewStart.Y, 0);
                     if (fix.NewEnd != null)
-                        line.EndPoint   = new Point3d(fix.NewEnd.X,   fix.NewEnd.Y,   0);
+                        line.EndPoint = new Point3d(fix.NewEnd.X, fix.NewEnd.Y, 0);
                     return fix.NewStart != null || fix.NewEnd != null;
 
                 case Circle circle:
@@ -683,7 +755,7 @@ namespace CadSllmAgent.Review
                     if (fix.NewStartAngle != null)
                         arc.StartAngle = fix.NewStartAngle.Value * Math.PI / 180.0;
                     if (fix.NewEndAngle != null)
-                        arc.EndAngle   = fix.NewEndAngle.Value   * Math.PI / 180.0;
+                        arc.EndAngle = fix.NewEndAngle.Value * Math.PI / 180.0;
                     return true;
 
                 case Polyline pl:
@@ -702,9 +774,6 @@ namespace CadSllmAgent.Review
             }
         }
 
-        // ── 공통 헬퍼 ─────────────────────────────────────────────────────
-
-        /// <summary>handle 문자열(16진, 추출기와 동일) → ObjectId. 실패 시 10진 값 폴백.</summary>
         private static bool TryGetObjectId(Database db, string handleStr, out ObjectId objId)
         {
             objId = ObjectId.Null;
@@ -715,7 +784,7 @@ namespace CadSllmAgent.Review
             try
             {
                 long h16 = Convert.ToInt64(s, 16);
-                var  h   = new Handle(h16);
+                var h = new Handle(h16);
                 if (db.TryGetObjectId(h, out objId) && !objId.IsNull)
                     return true;
             }
@@ -732,7 +801,7 @@ namespace CadSllmAgent.Review
             return false;
         }
 
-        /// <summary>도면에 레이어가 없으면 자동 생성. LAYER fix 적용 전 반드시 호출.</summary>
+        /// <summary>도면에 레이어가 없으면 자동 생성. LAYER fix 및 신규 생성 적용 전 반드시 호출.</summary>
         private static void EnsureLayerExists(Database db, Transaction tr, string layerName)
         {
             if (string.IsNullOrWhiteSpace(layerName)) return;

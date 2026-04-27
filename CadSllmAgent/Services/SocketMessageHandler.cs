@@ -92,6 +92,10 @@ namespace CadSllmAgent.Services
                         HandleZoomToEntity(root, ed);
                         break;
 
+                    case "CAD_ACTION": // 사용자 채팅 명령 → 신규 객체 직접 생성 (위반/승인 불필요)
+                        HandleCadAction(root, ed);
+                        break;
+
                     case "PIPELINE_PROGRESS":
                         // WebSocket ui 전용(React 대화창). 명령줄 출력 없음.
                         break;
@@ -278,6 +282,68 @@ namespace CadSllmAgent.Services
                 JsonValueKind.Number => vid.GetRawText().Trim(),
                 _ => vid.ToString()
             };
+        }
+
+        /// <summary>
+        /// CAD_ACTION — 사용자의 채팅 명령으로 직접 신규 객체를 생성한다.
+        /// APPROVE_FIX와 달리 _pendingEntities 조회 없이 auto_fix payload만으로 동작.
+        /// 완료 후 CREATE_RESULT를 Python relay → React로 전송한다.
+        /// </summary>
+        private static void HandleCadAction(JsonElement root, Editor? ed)
+        {
+            try
+            {
+                if (!root.TryGetProperty("payload", out var payload))
+                {
+                    ed?.WriteMessage("\n[CAD-Agent] CAD_ACTION: payload 없음\n");
+                    return;
+                }
+                if (!payload.TryGetProperty("auto_fix", out var fixEl))
+                {
+                    ed?.WriteMessage("\n[CAD-Agent] CAD_ACTION: auto_fix 없음\n");
+                    return;
+                }
+
+                var fix = JsonSerializer.Deserialize<AutoFix>(
+                    fixEl.GetRawText(), _reviewResultJson);
+                if (fix == null)
+                {
+                    ed?.WriteMessage("\n[CAD-Agent] CAD_ACTION: auto_fix 역직렬화 실패\n");
+                    return;
+                }
+
+                bool success = DrawingPatcher.CreateEntity(fix);
+                string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
+
+                if (success)
+                    ed?.WriteMessage(
+                        $"\n[CAD-Agent] 신규 객체 생성 완료 (type={fix.Type}, layer={resultLayer})\n");
+                else
+                    ed?.WriteMessage(
+                        "\n[CAD-Agent] 신규 객체 생성 실패 — 좌표 또는 블록명을 확인하세요.\n");
+
+                CadDebugLog.Info($"CAD_ACTION type={fix.Type} layer={resultLayer} success={success}");
+
+                // CREATE_RESULT → Python relay → React 채팅창 피드백 (fire-and-forget)
+                _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    action = "CREATE_RESULT",
+                    payload = new
+                    {
+                        success = success,
+                        type    = fix.Type ?? "CREATE_ENTITY",
+                        layer   = resultLayer,
+                        message = success
+                            ? $"새 객체가 CAD에 추가되었습니다 (레이어: {resultLayer})"
+                            : "객체 생성 실패: 좌표 또는 블록명을 확인하세요.",
+                    }
+                }));
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HandleCadAction", ex);
+                ed?.WriteMessage($"\n[CAD-Agent] CAD_ACTION 오류: {ex.Message} (CADAGENTLOG)\n");
+            }
         }
 
         private static void HandleZoomToEntity(JsonElement root, Editor? ed)

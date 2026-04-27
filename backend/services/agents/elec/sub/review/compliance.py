@@ -117,15 +117,30 @@ current_value / required_value 는 빈 문자열 대신 실제 수치·단위를
       "required_value": "규정 요구 수치 (예: 4.0SQ, 380V)",
       "reason":         "논리적 위반 사유 요약 (한국어)",
       "proposed_action": {{
-        "type": "LAYER",
-        "new_layer": "올바른 레이어명 (도면 데이터 또는 시방서에서 직접 확인 가능한 경우만)"
+        "type": "LAYER | CREATE_ENTITY | BLOCK_REPLACE (아래 규칙에 따라 하나 선택)",
+        "new_layer":      "LAYER 타입 시: 올바른 레이어명 (예: E-POWER, E-LIGHT)",
+        "new_block_name": "CREATE_ENTITY/BLOCK_REPLACE 타입 시: 삽입할 블록 정의명 (도면에 존재하는 블록만)",
+        "base_x":         "CREATE_ENTITY 타입 시: 삽입 X 좌표 (도면 데이터에서 추출 가능한 경우만)",
+        "base_y":         "CREATE_ENTITY 타입 시: 삽입 Y 좌표 (도면 데이터에서 추출 가능한 경우만)",
+        "new_start":      {{"x": 0, "y": 0}},
+        "new_end":        {{"x": 100, "y": 100}},
+        "new_center":     {{"x": 0, "y": 0}},
+        "new_radius":     0.0,
+        "new_vertices":   [{{"x": 0, "y": 0, "bulge": 0}}]
       }}
     }}
   ]
 }}
 
-중요: proposed_action은 레이어 위반처럼 올바른 값을 시방서·도면에서 명확히 알 수 있는 경우에만 포함하십시오.
-불확실한 경우 proposed_action 필드 자체를 생략하십시오."""
+[proposed_action 사용 규칙]
+- type = "LAYER"       : 설비가 잘못된 레이어에 있어 레이어명을 변경해야 할 때 사용.
+                         new_layer에 올바른 레이어명(시방서·도면에서 확인 가능)을 기재하십시오.
+- type = "CREATE_ENTITY": 규정상 필요한 설비가 도면에 누락되어 새로 추가해야 할 때 사용.
+                          new_block_name(도면 내 기존 블록명) 또는 기하 좌표를 함께 제공하십시오.
+                          좌표를 알 수 없으면 이 타입을 사용하지 마십시오.
+- type = "BLOCK_REPLACE": 삽입된 블록 심볼이 잘못되어 다른 블록으로 교체해야 할 때 사용.
+                          new_block_name에 올바른 블록명을 기재하십시오.
+- 불확실한 경우: proposed_action 필드 자체를 생략하십시오."""
 
 def _dedupe_violations(violations: list) -> list:
     seen: set[tuple] = set()

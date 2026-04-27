@@ -264,6 +264,27 @@ export const useSocket = () => {
           break;
         }
 
+        case "CREATE_RESULT": {
+          // DrawCommandParser → CAD_ACTION → C# HandleCadAction → CREATE_RESULT 피드백
+          const p = data.payload as {
+            success?: boolean;
+            type?: string;
+            layer?: string;
+            message?: string;
+          } | null;
+          const t = Date.now();
+          addMessage({
+            id: `cr-${t}`,
+            ts: t,
+            sender: "agent",
+            text: p?.message ?? (p?.success
+              ? `새 객체가 CAD에 추가되었습니다 (레이어: ${p?.layer ?? "AI_PROPOSAL"}).`
+              : "객체 생성 실패: 좌표 또는 블록명을 확인하세요."),
+            timestamp: new Date().toISOString(),
+          });
+          break;
+        }
+
         default:
           break;
       }
