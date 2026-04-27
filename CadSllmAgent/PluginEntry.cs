@@ -48,6 +48,7 @@ namespace CadSllmAgent
 
                 // 2. 새 Document에 ImpliedSelectionChanged 재등록 (문서 전환 시 이벤트 복원)
                 //    기존 Document의 핸들러는 HookSelectionEvents 내부에서 자동 해제됨
+                // 이거 지우면 가만 안둠 !!!!!!!! (중요중요중요)
                 CadDataExtractor.HookSelectionEvents(forceRehook: true);
 
                 var dir = TempSpecLinkService.GetActiveDwgDirectory();

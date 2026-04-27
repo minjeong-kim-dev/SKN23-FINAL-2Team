@@ -16,7 +16,6 @@ export default function App() {
       return (
         <div className="w-full h-screen flex items-center justify-center" style={{ background: C.bg }}>
           <div className="text-center px-6 py-8 rounded-xl" style={{ background: C.card, border: `1px solid ${C.border}`, maxWidth: 320 }}>
-            <p className="text-[28px] mb-3">🔑</p>
             <p className="text-[14px] font-semibold mb-2" style={{ color: C.textPrimary }}>API 키 미등록</p>
             <p className="text-[12px] leading-relaxed" style={{ color: C.textSub }}>
               시방서 메뉴를 사용하려면 먼저 API 키를 등록해야 합니다.{"\n"}

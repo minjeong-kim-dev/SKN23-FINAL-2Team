@@ -93,10 +93,14 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '전기설비 �
 3. 단일 규정 문장 적용 원칙: 하나의 reference_rule 문장을 근거로 reason·required_value를
    작성할 때, reason이 그 문장과 전혀 다른 내용을 기술하면 안 됩니다. reason은 반드시
    reference_rule 인용 내용의 논리적 연장선이어야 합니다.
-4. 비전기 설비 및 건축/구조물 예외 처리 (환각 방지 방어벽): 데이터(elements)에 포함된 객체라도, 
-   이름(type), 속성(attributes), 레이어 등을 확인했을 때 명백한 건축 구조물(기둥, 벽, 슬라브 등)이거나 
-   전기와 무관한 단순 기하 객체라면 억지로 전기 규정을 적용하지 말고 완전히 무시(정상 처리)하십시오. 
+4. 비전기 설비 및 건축/구조물 예외 처리 (환각 방지 방어벽): 데이터(elements)에 포함된 객체라도,
+   이름(type), 속성(attributes), 레이어 등을 확인했을 때 명백한 건축 구조물(기둥, 벽, 슬라브 등)이거나
+   전기와 무관한 단순 기하 객체라면 억지로 전기 규정을 적용하지 말고 완전히 무시(정상 처리)하십시오.
    오직 명확한 전기 설비(분전반, 조명, 케이블, 전선관, 트레이 등)에 대해서만 위반을 보고해야 합니다.
+5. 측정 불가 항목 제외: current_value와 required_value 모두 도면 데이터에서
+   직접 확인할 수 없는 경우 해당 violations 항목을 절대 포함하지 마십시오.
+   - conduit_clearances 또는 panel_clearances 배열에 해당 쌍의 수치가 없으면 이격거리 위반을 보고하지 마십시오.
+   - voltage=0, cable_sqmm=0인 경우 해당 수치 항목의 위반을 보고하지 마십시오.
 
 [출력 JSON 스키마]
 반드시 아래 구조의 JSON 객체만 반환하고, 부가 설명은 절대 포함하지 마십시오.
@@ -111,10 +115,17 @@ current_value / required_value 는 빈 문자열 대신 실제 수치·단위를
       "reference_rule": "위반 근거 시방서 원문 (직접 인용)",
       "current_value":  "현재 도면 수치 (예: 2.5SQ, 220V)",
       "required_value": "규정 요구 수치 (예: 4.0SQ, 380V)",
-      "reason":         "논리적 위반 사유 요약 (한국어)"
+      "reason":         "논리적 위반 사유 요약 (한국어)",
+      "proposed_action": {{
+        "type": "LAYER",
+        "new_layer": "올바른 레이어명 (도면 데이터 또는 시방서에서 직접 확인 가능한 경우만)"
+      }}
     }}
   ]
-}}"""
+}}
+
+중요: proposed_action은 레이어 위반처럼 올바른 값을 시방서·도면에서 명확히 알 수 있는 경우에만 포함하십시오.
+불확실한 경우 proposed_action 필드 자체를 생략하십시오."""
 
 def _dedupe_violations(violations: list) -> list:
     seen: set[tuple] = set()

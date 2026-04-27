@@ -836,6 +836,16 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         af = _resolve_autofix_for_cad(fix.get("action", ""), proposed)
         if af:
             af = merge_autofix_with_tier(af, proposed, fix.get("action"))
+
+        # proposed_action fallback: ComplianceAgent가 직접 제안한 수정이 있으면 auto_fix 로 사용
+        if af is None:
+            pa = v.get("proposed_action")
+            if isinstance(pa, dict) and pa.get("type"):
+                af = _resolve_autofix_for_cad(str(pa.get("type", "")), pa)
+                logging.info(
+                    "[AgentCAD] proposed_action 폴백 사용: obj_id=%s type=%s new_layer=%s",
+                    obj_id, pa.get("type"), pa.get("new_layer"),
+                )
         tier = infer_modification_tier(
             {
                 **(proposed or {}),
@@ -849,20 +859,38 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             fix.get("action"),
         )
 
+
+        # annotated_entities.append({
+        #     "handle": ent.get("handle") or fix.get("handle") or obj_id,
+        #     "type":   ent.get("type", ""),
+        #     "layer":  ent.get("layer", ""),
+        #     "bbox":   ent.get("bbox"),
+        #     "violation": {
+        #         "id":          fix.get("fix_id") or obj_id,
+        #         "severity":    _severity(v.get("violation_type", "")),
+        #         "rule":        v.get("legal_reference", ""),
+        #         "description": v.get("reason", ""),
+        #         "suggestion":  v.get("suggestion", ""),
+        #         "modification_tier": tier,
+        #         "auto_fix":    af,
+        #     },
+        _violation_dict: dict = {
+            "id":          fix.get("fix_id") or obj_id,
+            "severity":    _severity(v.get("violation_type", "")),
+            "rule":        v.get("legal_reference", ""),
+            "description": v.get("reason", ""),
+            "suggestion":  v.get("suggestion", ""),
+            "modification_tier": tier,
+            "auto_fix":    af,
+        }
+        if v.get("proposed_action"):
+            _violation_dict["proposed_action"] = v["proposed_action"]
         annotated_entities.append({
             "handle": ent.get("handle") or fix.get("handle") or obj_id,
             "type":   ent.get("type", ""),
             "layer":  ent.get("layer", ""),
             "bbox":   ent.get("bbox"),
-            "violation": {
-                "id":          fix.get("fix_id") or obj_id,
-                "severity":    _severity(v.get("violation_type", "")),
-                "rule":        v.get("legal_reference", ""),
-                "description": v.get("reason", ""),
-                "suggestion":  v.get("suggestion", ""),
-                "modification_tier": tier,
-                "auto_fix":    af,
-            },
+            "violation": _violation_dict,
         })
 
     payload = {
