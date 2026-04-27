@@ -87,17 +87,24 @@ class FireWorkflowHandler:
                         "drawing_data에 'entities' 키가 있는지 확인하세요."
                     )
 
-                # 2. target_id 결정
+                # 2. target 범위 결정
+                active_ids = [str(x) for x in (context.get("active_object_ids") or []) if x]
                 effective_target = target_id
                 if target_id == "ALL":
-                    effective_target = (
-                        elements[0]["id"] if elements
-                        else context.get("current_drawing_id", "UNKNOWN")
-                    )
+                    if len(active_ids) == 1:
+                        effective_target = active_ids[0]
+                    else:
+                        effective_target = "ALL"
 
                 # 3. 소방 법규 RAG 검색
+                review_scope = "선택 영역" if active_ids else "전체 도면"
+                query_text = (
+                    f"{review_scope} 소방 설비 도면 법규 검토 기준"
+                    if effective_target == "ALL"
+                    else f"{effective_target} 소방 설비 기준"
+                )
                 rag_results = await self.query_agent.execute(
-                    f"{effective_target} 소방 설비 기준",
+                    query_text,
                     spec_guid=context.get("spec_guid"),
                     org_id=context.get("org_id"),
                     domain="fire",
