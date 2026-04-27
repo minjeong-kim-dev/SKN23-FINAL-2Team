@@ -27,7 +27,8 @@ class ActionAgent:
         """
         active_ids = set(context.get("active_object_ids") or [])
         raw_layout = context.get("raw_layout_data") or "{}"
-        mapping_table = context.get("mapping_table")
+        # mapping_table이 None/{} 인 경우(action Fast Path) → parser가 raw entities 그대로 사용
+        mapping_table = context.get("mapping_table") or None
 
         # 1. 도면 데이터 정규화 (ComplianceAgent와 일관성 확보)
         parsed_result = self.parser.parse(raw_layout, mapping_table=mapping_table)

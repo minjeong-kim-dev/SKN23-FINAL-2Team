@@ -75,7 +75,8 @@ class ActionAgent:
     async def analyze_and_fix(self, context: dict, domain: str = "elec") -> dict:
         active_ids = set(context.get("active_object_ids") or [])
         raw_layout = context.get("raw_layout_data") or "{}"
-        mapping_table = context.get("mapping_table")
+        # mapping_table이 None/{} 인 경우(action Fast Path) → parser가 raw entities 그대로 사용
+        mapping_table = context.get("mapping_table") or None
 
         parsed_result = self.parser.parse(raw_layout, mapping_table=mapping_table)
         all_elements = parsed_result.get("elements") or []

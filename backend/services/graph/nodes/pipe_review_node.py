@@ -94,13 +94,48 @@ async def pipe_review_node(state: AgentState) -> AgentState:
 # ── 내부 로직 ────────────────────────────────────────────────────────────────
 
 async def _classify_intent(user_message: str) -> str:
-    """사용자 메시지를 분석하여 3대 갈래(answer, review, action)로 분류합니다."""
-    system_prompt = """당신은 배관 설비 AI 라우터입니다. 사용자의 요청을 다음 3가지 중 하나로 분류하세요:
+    """사용자 메시지를 분석하여 4대 갈래(answer, review, fix_suggestion, action)로 분류합니다.
+    1단계: 명확한 키워드 → 즉시 반환 (LLM 호출 없음)
+    2단계: 모호한 경우만 LLM 분류
+    """
+    msg = user_message.strip().lower()
+
+    # ── 1단계: 키워드 기반 사전 분류 (LLM 불필요) ─────────────────────────
+    # action 키워드 (그리기·생성·삭제·이동 등 직접 실행 명령)
+    _ACTION_KEYWORDS = (
+        "삭제", "지워", "이동", "옮겨", "수정해", "바꿔", "교체", "변경해줘",
+        "그려", "그려줘", "추가해", "추가해줘", "만들어", "만들어줘", "생성해줘",
+        "추가하", "넣어줘", "삽입해",
+        "delete", "move", "modify", "fix it", "apply", "draw", "create",
+    )
+    if any(k in msg for k in _ACTION_KEYWORDS):
+        return "action"
+
+    # review 키워드
+    _REVIEW_KEYWORDS = (
+        "전수 검토", "전수검토", "도면 검토", "위반 검토", "규정 검토",
+        "전체 검토", "위반 사항", "위반사항", "검토해줘", "분석해줘",
+        "review", "compliance check",
+    )
+    if any(k in msg for k in _REVIEW_KEYWORDS):
+        return "review"
+
+    # answer 키워드 (인사·간단 질문 — LLM 완전 패스)
+    _ANSWER_KEYWORDS = (
+        "안녕", "고마워", "감사", "잘 부탁", "응", "네", "알겠", "좋아",
+        "뭐야", "어떻게", "알려줘", "뭔지", "설명해", "hello", "hi", "thanks",
+    )
+    if any(k in msg for k in _ANSWER_KEYWORDS):
+        return "answer"
+
+    # ── 2단계: 모호한 경우만 LLM 호출 ────────────────────────────────────
+    system_prompt = """당신은 배관 설비 AI 라우터입니다. 사용자의 요청을 다음 4가지 중 하나로 분류하세요:
 - answer: 일반적인 질문, 인사, 시방서 조회, 법규 검색 등 (도면 객체 수정/검토가 아닌 경우)
 - review: 도면 전체에 대한 규정 위반 검토, 전수 조사 요청
-- action: 특정 객체에 대한 수정, 변경, 이동, 삭제 등 직접적인 액션 지시
+- fix_suggestion: 특정 위반 항목에 대한 수정 방법 제안 요청 (승인 전 검토)
+- action: 특정 객체에 대한 수정, 변경, 이동, 삭제, 그리기, 추가 등 즉각적인 실행 지시
 
-응답은 반드시 JSON 형식으로만 하세요: {"intent": "answer" | "review" | "action"}"""
+응답은 반드시 JSON 형식으로만 하세요: {"intent": "answer" | "review" | "fix_suggestion" | "action"}"""
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -110,7 +145,11 @@ async def _classify_intent(user_message: str) -> str:
         # GPT-4o-mini 등 빠른 모델 사용 (response_format 지원)
         res = await llm_service.generate_answer(messages=messages, response_format={"type": "json_object"})
         if isinstance(res, dict):
-            return res.get("intent", "answer")
+            intent = res.get("intent", "answer")
+            # 유효하지 않은 값 방어
+            if intent not in ("answer", "review", "fix_suggestion", "action"):
+                intent = "answer"
+            return intent
         return "answer"
     except Exception:
         return "answer"
@@ -166,7 +205,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         ):
             intent = "review"
             print(f"[PipingNode ROUTE] 키워드 보정 → review (LLM was answer)")
-    print(f"[PipingNode ROUTE] 의도 분류 결과: {intent}")
+    print(f"[PipingNode ROUTE] 의도 분류 결과: {intent} (매핑={'스킵(Fast Path)' if intent == 'action' else '실행'})")
     lap_t = _lap("1. 의도 분석", t0)
 
     # ── 2. 갈래별 컨텍스트 준비 ───────────────────────────────────────
@@ -203,8 +242,8 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
     context["raw_layout_data"] = raw_layout
     context["drawing_data"] = drawing_data
 
-    # ── 3+4b. 매핑 로직 (Answer면 생략) — 이름 매핑과 위치 매핑 병렬 실행 ────────
-    if has_drawing and intent != "answer":
+    # ── 3+4b. 매핑 로직 — review/fix_suggestion만 전체 매핑, action은 Fast Path 스킵 ────
+    if has_drawing and intent in ("review", "fix_suggestion"):
         import asyncio as _asyncio
 
         session_id = str(state.get("session_id") or "")
@@ -231,11 +270,9 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
             except Exception as _e:
                 logging.warning("[PipingNode] 위치 매핑 캐시 조회 실패: %s", _e)
 
-        if _cache_hit or intent == "action":
-            # action 의도: 선택 객체에 직접 작업 → TEXT↔BLOCK 위치 매핑 불필요 (50s 절약)
+        if _cache_hit:
+            # 캐시 히트: MappingAgent 이름 매핑만 실행 (위치 매핑 스킵)
             mapping_result = await _mapper.execute_async(drawing_data)
-            if intent == "action" and not _cache_hit:
-                print(f"[PipingNode MAP]  action 의도 — 위치 매핑 스킵 (선택 객체 직접 처리)")
         else:
             mapping_result, obj_mappings = await _asyncio.gather(
                 _mapper.execute_async(drawing_data),
@@ -269,6 +306,17 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         print(f"[PipingNode MAP]  객체 매핑 결과: 총={len(obj_mappings)}쌍 (자동={auto_cnt}, LLM={llm_cnt})")
         for pair in obj_mappings[:3]:
             print(f"[PipingNode MAP]    {pair.get('label','?')}: text={pair.get('text_handle')} → block={pair.get('block_handle')} ({pair.get('method')}, score={pair.get('score',0):.1f})")
+
+    elif has_drawing and intent == "action":
+        # ── Fast Path: action 명령은 매핑 전체 스킵 (MappingAgent LLM 호출 없음) ──
+        # ActionAgent는 raw entities + handle만으로 동작 가능 (mapping_table 불필요)
+        context["mapping_table"]   = {}
+        context["style_map"]       = {}
+        context["entity_type_map"] = {}
+        context["is_mapped"]       = False
+        context["object_mapping"]  = []
+        print("[PipingNode MAP]  action 의도 → 전체 매핑 스킵 (Fast Path, ~0s)")
+        lap_t = _lap("3. 매핑 스킵(action Fast Path)", t0)
 
     # 5. LLM tool 선택 (메모리 포함 시스템 프롬프트)
     system_prompt = _build_system_prompt(context, memory_text)
