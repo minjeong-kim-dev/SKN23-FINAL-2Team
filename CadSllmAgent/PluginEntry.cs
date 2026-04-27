@@ -25,10 +25,12 @@ namespace CadSllmAgent
 
         public void Initialize()
         {
-            MachineId = ReadMachineGuid();
-            CadDebugLog.Info($"PluginEntry.Initialize MachineId={MachineId}");
-            AcApp.DocumentManager.DocumentActivated += OnDocumentActivated;
-            AcApp.Idle += Application_Idle;
+            try
+            {
+                MachineId = ReadMachineGuid();
+                AcApp.Idle += Application_Idle;
+            }
+            catch { }
         }
 
         public void Terminate()
@@ -79,17 +81,29 @@ namespace CadSllmAgent
 
         private void Application_Idle(object? sender, EventArgs e)
         {
-            AcApp.Idle -= Application_Idle;
-            CreateTopMenuBar();
+            try
+            {
+                AcApp.Idle -= Application_Idle;
+                // CreateTopMenuBar();
+                CadDataExtractor.HookSelectionEvents();
 
-            // AutoCAD 선택 이벤트 캐싱 (WebView2 포커스 이동 시 선택 보존)
-            CadDataExtractor.HookSelectionEvents();
+                try
+                {
+                    AgentPalette.Show();
+                }
+                catch (System.Exception ex)
+                {
+                    CadDebugLog.Exception("AgentPalette.Show", ex);
+                    Log($"[CAD-Agent] 팔레트 로드 오류: {ex.Message}");
+                }
 
-            // 플러그인 로드 시 자동 에이전트 창 열기
-            AgentPalette.Show();
-
-            // 파이썬 서버와 WebSocket 연결 시작 (비동기)
-            _ = SocketClient.ConnectAsync();
+                _ = SocketClient.ConnectAsync();
+            }
+            catch (System.Exception ex)
+            {
+                CadDebugLog.Exception("Application_Idle", ex);
+                Log($"[CAD-Agent] 초기화 오류: {ex.Message}\n{ex.StackTrace}");
+            }
         }
 
         private void CreateTopMenuBar()
@@ -100,9 +114,26 @@ namespace CadSllmAgent
                 AcApp.SetSystemVariable("MENUBAR", 1);
 
                 // CS0104 해결: 명시적 캐스팅 및 var 키워드 사용으로 모호성 제거
-                var acadApp = (Autodesk.AutoCAD.Interop.AcadApplication)AcApp.AcadApplication;
+                var acadApp = AcApp.AcadApplication as Autodesk.AutoCAD.Interop.AcadApplication;
+                if (acadApp == null)
+                {
+                    Log("[CAD-Agent] AcadApplication이 null입니다");
+                    return;
+                }
+
                 var menuGroup = acadApp.MenuGroups.Item(0);
+                if (menuGroup == null)
+                {
+                    Log("[CAD-Agent] MenuGroup이 null입니다");
+                    return;
+                }
+
                 var popMenus = menuGroup.Menus;
+                if (popMenus == null)
+                {
+                    Log("[CAD-Agent] Menus가 null입니다");
+                    return;
+                }
 
                 // 중복 생성 방지를 위한 기존 메뉴 삭제
                 try
