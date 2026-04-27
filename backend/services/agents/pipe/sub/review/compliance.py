@@ -147,6 +147,12 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
    d) 설비 존재 규정: "특정 장치를 반드시 설치해야 한다"는 규정은 elements 목록에 해당 장치가
       있는지 확인하여 누락 여부를 보고하십시오.
 3. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
+4. 측정 불가 항목 제외: current_value와 required_value 모두 도면 데이터에서
+   직접 확인할 수 없는 경우 해당 violations 항목을 절대 포함하지 마십시오.
+   특히 2D 평면도에서 이격거리(clearance)를 추정하는 경우:
+   - mep_clearances 또는 wall_clearances 배열에 해당 쌍의 수치가 없으면 이격거리 위반을 보고하지 마십시오.
+   - separation_drawing 값이 없거나 빈 배열이면 이격거리 판단을 포기하십시오.
+   - diameter_mm=0, slope_pct=0, pressure_mpa=0인 경우 해당 수치 항목의 위반을 보고하지 마십시오.
 
 [레이어별 규정 도메인 강제 매핑 — 절대 규칙]
 element의 layer 값을 먼저 확인하고, 해당 레이어가 속하는 설비 도메인에 맞는 규정만 적용하십시오.
@@ -190,10 +196,17 @@ element의 layer 값을 먼저 확인하고, 해당 레이어가 속하는 설�
       "reference_rule": "위반 근거 시방서 원문 (직접 인용)",
       "current_value":  "현재 도면 수치 (예: 0.6MPa, 3000mm)",
       "required_value": "규정 요구 수치 (예: 0.5MPa 이하, 2000mm 이하)",
-      "reason":         "논리적 위반 사유 요약 (한국어)"
+      "reason":         "논리적 위반 사유 요약 (한국어)",
+      "proposed_action": {{
+        "type": "LAYER",
+        "new_layer": "올바른 레이어명 (도면 데이터 또는 시방서에서 직접 확인 가능한 경우만)"
+      }}
     }}
   ]
-}}"""
+}}
+
+중요: proposed_action은 레이어 위반처럼 올바른 값을 시방서·도면에서 명확히 알 수 있는 경우에만 포함하십시오.
+불확실한 경우 proposed_action 필드 자체를 생략하십시오."""
 
 
 def _dedupe_violations(violations: list) -> list:

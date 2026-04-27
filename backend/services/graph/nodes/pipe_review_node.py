@@ -772,7 +772,7 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
     out: list[ViolationItem] = []
     for item in items:
         req = item.get("required_value")
-        out.append({
+        row: dict = {
             "object_id":       str(item.get("equipment_id") or ""),
             "violation_type":  str(item.get("violation_type") or ""),
             "reason":          str(item.get("reason") or ""),
@@ -782,7 +782,11 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
             ),
             "current_value":  str(item.get("current_value") or ""),
             "required_value": str(item.get("required_value") or ""),
-        })
+        }
+        pa = item.get("proposed_action")
+        if isinstance(pa, dict) and pa:
+            row["proposed_action"] = pa  # TypedDict 외 extra key — 런타임 정상
+        out.append(row)  # type: ignore[arg-type]
     return out
 
 

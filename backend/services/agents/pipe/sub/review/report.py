@@ -37,7 +37,7 @@ class ReportAgent:
 
     @staticmethod
     def _format_item(violation: dict, seq: int) -> dict:
-        return {
+        item = {
             "seq": seq,
             "equipment_id": violation.get("equipment_id"),
             "violation_type": violation.get("violation_type"),
@@ -46,3 +46,7 @@ class ReportAgent:
             "required_value": violation.get("required_value"),
             "reason": violation.get("reason"),
         }
+        pa = violation.get("proposed_action")
+        if isinstance(pa, dict) and pa:
+            item["proposed_action"] = pa
+        return item

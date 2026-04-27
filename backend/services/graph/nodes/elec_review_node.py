@@ -736,7 +736,7 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
         req = item.get("required_value")
         # equipment_id가 태그명일 수 있으므로, handle 정보를 우선적으로 object_id에 할당
         obj_id = str(item.get("handle") or item.get("equipment_id") or "")
-        out.append({
+        row: dict = {
             "object_id":       obj_id,
             "violation_type":  str(item.get("violation_type") or ""),
             "reason":          str(item.get("reason") or ""),
@@ -746,7 +746,11 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
             ),
             "current_value":  str(item.get("current_value") or ""),
             "required_value": str(item.get("required_value") or ""),
-        })
+        }
+        pa = item.get("proposed_action")
+        if isinstance(pa, dict) and pa:
+            row["proposed_action"] = pa  # TypedDict 외 extra key — 런타임 정상
+        out.append(row)  # type: ignore[arg-type]
     return out
 
 
