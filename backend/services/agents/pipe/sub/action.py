@@ -8,6 +8,7 @@ Modification History :
     - 2026-04-09 (송주엽) : 제어용 JSON 명령 직렬화(Action) 로직 초안 작성
     - 2026-04-14 (송주엽) : RevisionAction enum 값과 매핑 일치, 누락 액션 처리 추가
     - 2026-04-20 (김지우) : LLM 기반 선택 객체 분석 및 handle 포함 수정 명령 생성으로 재구현
+    - 2026-04-27 (김지우) : DrawCommandParser 추가 — 채팅 명령으로 직접 수정/생성 (CAD_ACTION Fast Path)
 """
 
 import json
@@ -16,6 +17,24 @@ from backend.services.llm_service import generate_answer
 
 
 from backend.services.agents.pipe.sub.review.parser import ParserAgent
+
+# ── DrawCommandParser / 관련 상수·유틸은 elec 패키지에서 재활용 ──────────────
+# elec와 pipe 모두 동일한 DrawCommandParser 로직을 사용한다.
+# 코드 중복을 피하기 위해 elec 모듈에서 직접 import 한다.
+from backend.services.agents.elec.sub.action import (
+    DrawCommandParser,
+    _DRAW_KEYWORDS,
+    _MODIFY_KEYWORDS,
+    _COMMAND_PARSE_SYSTEM,
+    _DIRECTION_VECTOR,
+    _build_modify_auto_fix,
+    _safe_float,
+)
+
+__all__ = [
+    "ActionAgent",
+    "DrawCommandParser",
+]
 
 class ActionAgent:
     def __init__(self):

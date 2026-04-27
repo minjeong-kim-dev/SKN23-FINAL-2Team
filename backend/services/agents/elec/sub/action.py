@@ -212,40 +212,91 @@ def _safe_float(value) -> float:
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DrawCommandParser
-# 사용자의 자연어 채팅 명령에서 CREATE_ENTITY auto_fix payload를 생성한다.
-# 예) "선택한 객체 오른쪽 1000mm 지점에 반지름 200mm 원 그려줘"
-#    → {type:"CREATE_ENTITY", new_center:{x:...,y:...}, new_radius:200, new_layer:"AI_PROPOSAL"}
+# 사용자의 자연어 채팅 명령에서 CAD 직접 실행 payload를 생성한다.
+#
+# [경로 A] 신규 도형 생성 (CREATE)
+#   "선택한 객체 오른쪽 1000mm 지점에 반지름 200mm 원 그려줘"
+#   → {type:"CREATE_ENTITY", new_center:{x:...,y:...}, new_radius:200, new_layer:"AI_PROPOSAL"}
+#   → CAD_ACTION 1건 전송
+#
+# [경로 B] 기존 객체 속성 수정 (MODIFY)
+#   "선택한 선의 레이어를 GAS로 바꿔줘" / "선 굵기 0.5mm로 변경해줘"
+#   → [{_handle:"2A4F", type:"LAYER", new_layer:"GAS"}, ...]  (선택된 핸들별로)
+#   → CAD_ACTION N건 전송 (handle 포함)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# ── 신규 생성 키워드 ──────────────────────────────────────────────────────────
 _DRAW_KEYWORDS = (
     "추가", "그려", "만들어", "생성", "그려줘", "만들어줘", "추가해줘",
     "추가해", "그려라", "만들어라",
     "add", "draw", "create", "insert",
 )
 
-_DRAW_PARSE_SYSTEM = """\
-사용자 명령에서 AutoCAD 신규 도형 생성 의도를 분석하십시오.
+# ── 속성 수정 키워드 ──────────────────────────────────────────────────────────
+_MODIFY_KEYWORDS = (
+    "레이어", "layer",
+    "굵기", "두께", "선굵기", "lineweight",
+    "색상", "색깔", "컬러", "color",
+    "선종류", "선 종류", "linetype",
+    "삭제해", "지워줘", "제거해줘",
+    "이동해", "옮겨줘", "이동시켜",
+    "회전해", "돌려줘", "회전시켜",
+    "텍스트 변경", "내용 바꿔", "글자 바꿔",
+    "글자 크기", "텍스트 크기", "높이 변경",
+    "속성 변경", "attribute",
+)
+
+# ── LLM 시스템 프롬프트 — 생성·수정 통합 ────────────────────────────────────
+_COMMAND_PARSE_SYSTEM = """\
+사용자 명령에서 AutoCAD 작업 의도를 분석하십시오.
 반드시 아래 JSON 스키마만 반환하십시오. 부가 설명 금지.
 
+════════ 응답 JSON 스키마 ════════
 {
-  "is_draw_command": true | false,
-  "shape": "circle | line | rectangle | polyline | block | none",
-  "direction": "right | left | up | down | upper_right | upper_left | lower_right | lower_left | none",
-  "distance_mm": <기준 객체 중심에서 새 도형 중심까지 오프셋(mm). 모르면 500>,
-  "size_mm": <원=반지름, 선=길이, 사각형=한 변, 단위 mm. 모르면 200>,
-  "block_name": "<블록 삽입 시 블록 정의명. 해당 없으면 null>",
-  "layer": "<지정된 레이어명. 없으면 AI_PROPOSAL>"
+  "command_type": "draw | modify | none",
+
+  // ── [command_type == "draw"] 신규 도형 생성 ──────────────────────────
+  "shape":       "circle | line | rectangle | polyline | block | none",
+  "direction":   "right | left | up | down | upper_right | upper_left | lower_right | lower_left | none",
+  "distance_mm": <기준 객체 중심에서 새 도형까지 오프셋(mm). 모르면 500>,
+  "size_mm":     <원=반지름, 선=길이, 사각형=한 변(mm). 모르면 200>,
+  "block_name":  "<블록 삽입 시 블록 정의명. 해당 없으면 null>",
+  "draw_layer":  "<신규 도형의 레이어명. 없으면 AI_PROPOSAL>",
+
+  // ── [command_type == "modify"] 기존 객체 속성 수정 ───────────────────
+  "action_type": "LAYER | LINEWEIGHT | COLOR | LINETYPE | DELETE | MOVE | ROTATE | SCALE | TEXT_CONTENT | TEXT_HEIGHT | ATTRIBUTE",
+  "new_layer":   "<LAYER 타입 시 변경할 레이어명. 예: GAS, P-PIPE, Cable_2.5SQ>",
+  "new_lineweight": <LINEWEIGHT 타입 시 mm 단위 소수점. 예: 0.25 | 0.35 | 0.50 | 0.70>,
+  "new_color":   <COLOR 타입 시 AutoCAD ACI 정수. 1=빨강 2=노랑 3=초록 4=청록 5=파랑 6=보라 7=흰색>,
+  "new_linetype": "<LINETYPE 타입 시 선종류. CONTINUOUS | DASHED | CENTER | HIDDEN | DOT>",
+  "delta_x":     <MOVE 타입 시 X 방향 이동량(mm). 오른쪽=양수>,
+  "delta_y":     <MOVE 타입 시 Y 방향 이동량(mm). 위=양수>,
+  "angle":       <ROTATE 타입 시 회전 각도(도). 반시계=양수>,
+  "scale_factor":<SCALE 타입 시 배율. 2.0 = 2배 확대>,
+  "new_text":    "<TEXT_CONTENT 타입 시 변경할 텍스트 내용>",
+  "new_height":  <TEXT_HEIGHT 타입 시 새 글자 크기(mm)>,
+  "attribute_tag":"<ATTRIBUTE 타입 시 블록 속성 태그명>",
+  "attribute_value":"<ATTRIBUTE 타입 시 새 속성값>"
 }
 
-방향 키워드 매핑:
-  오른쪽·우·east → right
-  왼쪽·좌·west  → left
-  위·북·north    → up
-  아래·남·south  → down
-  우상·northeast → upper_right
-  우하·southeast → lower_right
-  좌상·northwest → upper_left
-  좌하·southwest → lower_left"""
+════════ 판단 규칙 ════════
+1. "그려줘 / 추가해줘 / 만들어줘 / 삽입해줘" → command_type = "draw"
+2. 레이어·색상·굵기·두께·선종류·이동·회전·삭제·크기 변경 → command_type = "modify"
+3. 그 외 (질문·검토 요청 등) → command_type = "none"
+
+════════ LINEWEIGHT 변환 가이드 ════════
+  "얇게" / "가늘게"  → 0.18
+  "기본"            → 0.25
+  "보통 굵기"        → 0.35
+  "굵게"            → 0.50
+  "매우 굵게"        → 0.70
+  숫자 직접 언급 시 그 숫자를 mm 단위로 변환 (예: "0.5mm" → 0.50)
+
+════════ 방향 키워드 (draw용) ════════
+  오른쪽·우·east → right    왼쪽·좌·west  → left
+  위·북·north    → up       아래·남·south  → down
+  우상·northeast → upper_right   우하·southeast → lower_right
+  좌상·northwest → upper_left    좌하·southwest → lower_left"""
 
 _DIRECTION_VECTOR: dict[str, tuple[float, float]] = {
     "right":       ( 1.0,  0.0),
@@ -260,16 +311,97 @@ _DIRECTION_VECTOR: dict[str, tuple[float, float]] = {
 }
 
 
+def _build_modify_auto_fix(parsed: dict) -> dict | None:
+    """
+    LLM 파싱 결과(modify 타입)를 DrawingPatcher가 이해하는 auto_fix dict로 변환한다.
+    """
+    action_type = str(parsed.get("action_type") or "").upper()
+    if not action_type:
+        return None
+
+    if action_type == "LAYER":
+        new_layer = (parsed.get("new_layer") or "").strip()
+        if not new_layer:
+            return None
+        return {"type": "LAYER", "new_layer": new_layer}
+
+    if action_type == "LINEWEIGHT":
+        val = parsed.get("new_lineweight")
+        if val is None:
+            return None
+        return {"type": "LINEWEIGHT", "new_lineweight": _safe_float(val)}
+
+    if action_type == "COLOR":
+        val = parsed.get("new_color")
+        if val is None:
+            return None
+        try:
+            return {"type": "COLOR", "new_color": int(float(str(val)))}
+        except (TypeError, ValueError):
+            return None
+
+    if action_type == "LINETYPE":
+        lt = (parsed.get("new_linetype") or "").strip().upper() or "CONTINUOUS"
+        return {"type": "LINETYPE", "new_linetype": lt}
+
+    if action_type == "DELETE":
+        return {"type": "DELETE"}
+
+    if action_type == "MOVE":
+        return {
+            "type":    "MOVE",
+            "delta_x": _safe_float(parsed.get("delta_x", 0)),
+            "delta_y": _safe_float(parsed.get("delta_y", 0)),
+        }
+
+    if action_type == "ROTATE":
+        return {
+            "type":   "ROTATE",
+            "angle":  _safe_float(parsed.get("angle", 0)),
+            "base_x": 0.0,
+            "base_y": 0.0,
+        }
+
+    if action_type == "SCALE":
+        sf = _safe_float(parsed.get("scale_factor", 1.0))
+        return {"type": "SCALE", "scale_x": sf, "base_x": 0.0, "base_y": 0.0}
+
+    if action_type == "TEXT_CONTENT":
+        new_text = parsed.get("new_text") or ""
+        if not new_text:
+            return None
+        return {"type": "TEXT_CONTENT", "new_text": new_text}
+
+    if action_type == "TEXT_HEIGHT":
+        val = parsed.get("new_height")
+        if val is None:
+            return None
+        return {"type": "TEXT_HEIGHT", "new_height": _safe_float(val)}
+
+    if action_type == "ATTRIBUTE":
+        tag = (parsed.get("attribute_tag") or "").strip()
+        value = (parsed.get("attribute_value") or "").strip()
+        if not tag:
+            return None
+        return {"type": "ATTRIBUTE", "attribute_tag": tag, "new_value": value}
+
+    return None
+
+
 class DrawCommandParser:
     """
-    사용자의 채팅 텍스트에서 '새 객체 생성' 의도를 파악하고
-    C# DrawingPatcher.CreateEntity()가 처리할 수 있는 auto_fix dict를 반환한다.
+    사용자의 채팅 텍스트에서 CAD 직접 실행 payload를 생성한다.
+
+    반환값 유형:
+      None                         → 해당 없음 (LangGraph ActionAgent 경로로 처리)
+      {"no_selection": True, ...}  → 수정 명령이지만 선택된 객체 없음 → 경고 메시지
+      dict  (단일)                 → CREATE_ENTITY (신규 생성) → CAD_ACTION 1건
+      list  (복수)                 → 속성 수정 → CAD_ACTION N건 (handle 포함)
 
     사용 흐름:
         parser = DrawCommandParser()
-        fix = await parser.parse(user_text, active_handles, entity_by_handle)
-        if fix:
-            await manager.send_to_group({"action": "CAD_ACTION", "payload": {"auto_fix": fix}}, "cad")
+        result = await parser.parse(user_text, active_handles, entity_by_handle)
+        # websocket.py에서 타입별 분기 처리
     """
 
     @staticmethod
@@ -284,7 +416,6 @@ class DrawCommandParser:
         pos = entity.get("position") or {}
         if pos:
             return float(pos.get("x", 0)), float(pos.get("y", 0))
-        # start/end 중간점 (LINE 등)
         start = entity.get("start") or {}
         end   = entity.get("end")   or {}
         if start and end:
@@ -299,23 +430,25 @@ class DrawCommandParser:
         user_text: str,
         active_handles: list[str],
         entity_by_handle: dict[str, dict],
-    ) -> dict | None:
+    ) -> "dict | list | None":
         """
-        user_text   : 사용자 입력 문자열
-        active_handles    : 현재 선택된 AutoCAD 핸들 목록
-        entity_by_handle  : {handle: entity_dict} 인덱스 (drawing_data["entities"])
+        user_text        : 사용자 입력 문자열
+        active_handles   : 현재 선택된 AutoCAD 핸들 목록
+        entity_by_handle : {handle: entity_dict} 인덱스 (drawing_data["entities"])
 
-        반환: auto_fix dict 또는 None (비-생성 명령이면 None)
+        반환: dict(CREATE) | list(MODIFY per handle) | {"no_selection":True} | None
         """
-        # 1. 빠른 키워드 체크 — 생성 의도가 없으면 즉시 None 반환
-        if not any(kw in user_text for kw in _DRAW_KEYWORDS):
+        # ── 1단계: 키워드 빠른 체크 ──────────────────────────────────────────
+        has_draw_kw   = any(kw in user_text for kw in _DRAW_KEYWORDS)
+        has_modify_kw = any(kw in user_text for kw in _MODIFY_KEYWORDS)
+        if not has_draw_kw and not has_modify_kw:
             return None
 
-        # 2. LLM으로 의도 파싱 (temperature=0, json_object 강제)
+        # ── 2단계: LLM으로 의도 파싱 ─────────────────────────────────────────
         try:
             parsed = await generate_answer(
                 messages=[
-                    {"role": "system", "content": _DRAW_PARSE_SYSTEM},
+                    {"role": "system", "content": _COMMAND_PARSE_SYSTEM},
                     {"role": "user",   "content": user_text},
                 ],
                 response_format={"type": "json_object"},
@@ -327,80 +460,100 @@ class DrawCommandParser:
             logging.debug("[DrawCommandParser] LLM 파싱 실패: %s", exc)
             return None
 
-        if not isinstance(parsed, dict) or not parsed.get("is_draw_command"):
+        if not isinstance(parsed, dict):
             return None
 
-        # 3. 선택된 객체의 중심 좌표 계산 (없으면 원점 기준)
-        base_x, base_y = 0.0, 0.0
-        for handle in (active_handles or []):
-            ent = entity_by_handle.get(str(handle))
-            if ent:
-                base_x, base_y = self._entity_center(ent)
-                break
+        command_type = str(parsed.get("command_type") or "none").lower()
 
-        # 4. 절대 좌표 계산
-        shape     = str(parsed.get("shape", "circle")).lower()
-        direction = str(parsed.get("direction", "right")).lower()
-        distance  = _safe_float(parsed.get("distance_mm", 500))
-        size      = _safe_float(parsed.get("size_mm", 200))
-        layer     = str(parsed.get("layer") or "AI_PROPOSAL")
-        block_name = parsed.get("block_name")
+        # ── 경로 B: 속성 수정 명령 ───────────────────────────────────────────
+        if command_type == "modify":
+            auto_fix = _build_modify_auto_fix(parsed)
+            if auto_fix is None:
+                logging.debug("[DrawCommandParser] modify 파싱됐으나 auto_fix 생성 불가: %s", parsed)
+                return None
 
-        dx, dy = _DIRECTION_VECTOR.get(direction, (1.0, 0.0))
-        # 새 객체의 중심(또는 시작점) 절대 좌표
-        cx = base_x + dx * distance
-        cy = base_y + dy * distance
+            # 선택된 객체가 없으면 경고 신호 반환
+            if not active_handles:
+                return {
+                    "no_selection": True,
+                    "message": (
+                        "수정할 객체를 AutoCAD에서 먼저 선택하세요. "
+                        f"(요청: {parsed.get('action_type','?')} 변경)"
+                    ),
+                }
 
-        logging.info(
-            "[DrawCommandParser] shape=%s dir=%s dist=%.0f size=%.0f base=(%.0f,%.0f) → center=(%.0f,%.0f) layer=%s",
-            shape, direction, distance, size, base_x, base_y, cx, cy, layer,
-        )
+            # 각 선택 핸들마다 payload 생성 (_handle 필드로 핸들 전달)
+            result_list: list[dict] = []
+            for handle in active_handles:
+                fix_payload = dict(auto_fix)
+                fix_payload["_handle"] = str(handle)
+                result_list.append(fix_payload)
 
-        # 5. auto_fix 생성
-        if shape == "circle":
-            return {
-                "type":       "CREATE_ENTITY",
-                "new_center": {"x": cx, "y": cy},
-                "new_radius": size,
-                "new_layer":  layer,
-            }
+            logging.info(
+                "[DrawCommandParser] modify: action=%s handles=%d new_value=%s",
+                auto_fix.get("type"),
+                len(result_list),
+                auto_fix.get("new_layer") or auto_fix.get("new_lineweight")
+                or auto_fix.get("new_color") or auto_fix.get("new_linetype")
+                or auto_fix.get("new_text") or "(no value)",
+            )
+            return result_list
 
-        if shape == "line":
-            # 선: cx,cy → cx+dx*size, cy+dy*size 방향으로 size 길이
-            return {
-                "type":      "CREATE_ENTITY",
-                "new_start": {"x": cx,              "y": cy},
-                "new_end":   {"x": cx + dx * size,  "y": cy + dy * size},
-                "new_layer": layer,
-            }
+        # ── 경로 A: 신규 도형 생성 ───────────────────────────────────────────
+        if command_type == "draw":
+            # 선택된 객체의 중심 좌표 계산 (없으면 원점 기준)
+            base_x, base_y = 0.0, 0.0
+            for handle in (active_handles or []):
+                ent = entity_by_handle.get(str(handle))
+                if ent:
+                    base_x, base_y = self._entity_center(ent)
+                    break
 
-        if shape in ("rectangle", "polyline"):
-            half = size / 2.0
-            return {
-                "type": "CREATE_ENTITY",
-                "new_vertices": [
-                    {"x": cx - half, "y": cy - half, "bulge": 0},
-                    {"x": cx + half, "y": cy - half, "bulge": 0},
-                    {"x": cx + half, "y": cy + half, "bulge": 0},
-                    {"x": cx - half, "y": cy + half, "bulge": 0},
-                ],
-                "new_layer": layer,
-            }
+            shape      = str(parsed.get("shape", "circle")).lower()
+            direction  = str(parsed.get("direction", "right")).lower()
+            distance   = _safe_float(parsed.get("distance_mm", 500))
+            size       = _safe_float(parsed.get("size_mm", 200))
+            layer      = str(parsed.get("draw_layer") or "AI_PROPOSAL")
+            block_name = parsed.get("block_name")
 
-        if shape == "block" and block_name:
-            return {
-                "type":          "CREATE_ENTITY",
-                "new_block_name": block_name,
-                "base_x":        cx,
-                "base_y":        cy,
-                "new_layer":     layer,
-            }
+            dx, dy = _DIRECTION_VECTOR.get(direction, (1.0, 0.0))
+            cx = base_x + dx * distance
+            cy = base_y + dy * distance
 
-        # 알 수 없는 shape → 기본값: 원
-        logging.warning("[DrawCommandParser] 알 수 없는 shape=%s → circle 기본 생성", shape)
-        return {
-            "type":       "CREATE_ENTITY",
-            "new_center": {"x": cx, "y": cy},
-            "new_radius": size,
-            "new_layer":  layer,
-        }
+            logging.info(
+                "[DrawCommandParser] draw: shape=%s dir=%s dist=%.0f size=%.0f "
+                "base=(%.0f,%.0f) → center=(%.0f,%.0f) layer=%s",
+                shape, direction, distance, size, base_x, base_y, cx, cy, layer,
+            )
+
+            if shape == "circle":
+                return {"type": "CREATE_ENTITY", "new_center": {"x": cx, "y": cy},
+                        "new_radius": size, "new_layer": layer}
+
+            if shape == "line":
+                return {"type": "CREATE_ENTITY",
+                        "new_start": {"x": cx, "y": cy},
+                        "new_end":   {"x": cx + dx * size, "y": cy + dy * size},
+                        "new_layer": layer}
+
+            if shape in ("rectangle", "polyline"):
+                half = size / 2.0
+                return {"type": "CREATE_ENTITY",
+                        "new_vertices": [
+                            {"x": cx - half, "y": cy - half, "bulge": 0},
+                            {"x": cx + half, "y": cy - half, "bulge": 0},
+                            {"x": cx + half, "y": cy + half, "bulge": 0},
+                            {"x": cx - half, "y": cy + half, "bulge": 0},
+                        ],
+                        "new_layer": layer}
+
+            if shape == "block" and block_name:
+                return {"type": "CREATE_ENTITY", "new_block_name": block_name,
+                        "base_x": cx, "base_y": cy, "new_layer": layer}
+
+            # fallback: 원
+            logging.warning("[DrawCommandParser] 알 수 없는 shape=%s → circle 기본 생성", shape)
+            return {"type": "CREATE_ENTITY", "new_center": {"x": cx, "y": cy},
+                    "new_radius": size, "new_layer": layer}
+
+        return None
