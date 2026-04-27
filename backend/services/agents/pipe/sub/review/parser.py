@@ -35,6 +35,28 @@ from backend.services.agents.common.object_mapping_utils import (
 
 _PIPING_LAYER_BONUS = PIPE_LAYER_BONUS
 
+# ── 배관 규정 검증과 무관한 엔티티 타입 / 레이어 / 블록명 제외 ────────────────────
+# ① CAD 엔티티 타입 기준: DIMENSION, HATCH 등은 도면 주석이므로 배관 설비 아님
+_SKIP_RAW_TYPES: frozenset[str] = frozenset({
+    "DIMENSION", "HATCH", "VIEWPORT", "OLE2FRAME",
+})
+
+# ② 레이어 이름 기준: 치수·주석 전용 레이어 (레이어 이름이 "치수", "DIM" 등일 때)
+#    ※ 같은 레이어에 치수/설비가 혼재하는 도면에서는 효과 없음 → ③④ 보완
+_DIM_LAYER_RE = re.compile(
+    r"치수|^DIM|DIMS?$|^ANNO|ANNOTATION|^TXT[-_]|^TEXT[-_]",
+    re.IGNORECASE,
+)
+
+# ③ 블록 이름 기준: 치수 기호 블록, 화살표, 중심마크 등 비설비 블록
+#    AutoCAD 표준 치수 심볼·사용자 치수 마크 블록 이름 패턴
+_DIM_BLOCK_NAME_RE = re.compile(
+    r"치수|DIMTICK|DIM[-_]|^TICK|^CROSS|^ARROW|^CENTER[-_]MARK|"
+    r"^_OPEN|^_CLOSED|^_OBLIQUE|^_DOTSMALL|^_DOT|^_INTEGRAL|"
+    r"^_ARCH|^_SMALL|ACAD_DIMSTYLE",
+    re.IGNORECASE,
+)
+
 
 class ParserAgent:
     """
@@ -71,9 +93,48 @@ class ParserAgent:
         handle = str(item["handle"])
         raw_type = str(item["type"])
         layer = str(item.get("layer", ""))
+
+        # ① 엔티티 타입 기준 제외: DIMENSION, HATCH 등
+        if raw_type.upper() in _SKIP_RAW_TYPES:
+            return None
+        # ② 치수/주석 전용 레이어 제외 (레이어명이 명확할 때만 — 빈 레이어는 통과)
+        if layer and _DIM_LAYER_RE.search(layer):
+            return None
+
         attrs = item.get("attributes") or {}
         equipment_id = str(attrs.get("TAG_NAME") or handle)
         block_name = str(item.get("block_name") or "")
+
+        # ③ 블록 이름 기준 제외: 치수 기호·화살표·중심마크 등 비설비 블록
+        if block_name and _DIM_BLOCK_NAME_RE.search(block_name):
+            return None
+
+        # ④ 데이터 내용 기준 제외: 같은 레이어에 설비·치수가 혼재하는 도면 대응
+        #    BLOCK/INSERT 인데 배관 속성이 전혀 없고, MappingAgent term_map에도 없으면
+        #    도면 심볼(치수기준점, 방위표, 범례기호 등)으로 판단하여 제외한다.
+        #
+        #    ※ 이 판정은 term_map이 로드된 이후에만 신뢰할 수 있다.
+        #      term_map이 비어 있으면 block_name 자체가 없는 경우만 제외(보수적).
+        if raw_type.upper() in {"BLOCK", "INSERT", "POINT"}:
+            has_pipe_attr = bool(
+                attrs.get("TAG_NAME")
+                or attrs.get("SIZE")
+                or attrs.get("DIAMETER")
+                or attrs.get("MATERIAL")
+                or attrs.get("PRESSURE")
+                or attrs.get("SLOPE")
+                or item.get("diameter")
+                or item.get("pressure")
+            )
+            if not has_pipe_attr:
+                # term_map이 채워진 경우: 블록 이름이 매핑 테이블에 있어야 설비로 인정
+                if term_map:
+                    if not term_map.get(block_name):
+                        return None   # 알 수 없는 블록 + 배관 속성 없음 → 심볼
+                else:
+                    # term_map 없음(매핑 미완): 블록 이름 자체가 없을 때만 제외(보수적)
+                    if not block_name:
+                        return None
         resolved_type = (
             term_map.get(block_name)
             or term_map.get(layer)
@@ -196,14 +257,29 @@ class ParserAgent:
 
         parsed: list[dict] = []
         skipped_no_required = 0
+        skipped_dim_or_hatch = 0
         for item in raw_entities:
+            # 치수/해칭 여부 미리 확인 (로그용)
+            _raw_t  = str(item.get("type", "")).upper()       if isinstance(item, dict) else ""
+            _lyr    = str(item.get("layer", ""))              if isinstance(item, dict) else ""
+            _blk    = str(item.get("block_name") or "")       if isinstance(item, dict) else ""
+            _is_dim = (
+                _raw_t in _SKIP_RAW_TYPES
+                or bool(_lyr and _DIM_LAYER_RE.search(_lyr))
+                or bool(_blk and _DIM_BLOCK_NAME_RE.search(_blk))
+            )
+
             el = self._item_to_parsed_element(item, term_map, entity_type_map)
             if el is None:
-                skipped_no_required += 1
+                if _is_dim:
+                    skipped_dim_or_hatch += 1
+                else:
+                    skipped_no_required += 1
                 if (
                     settings.CAD_JSON_DEBUG
                     and isinstance(item, dict)
                     and not self._REQUIRED.issubset(item.keys())
+                    and not _is_dim
                 ):
                     _log.info(
                         "[ParserAgent] skip entity (need handle+type) keys=%s",
@@ -218,13 +294,14 @@ class ParserAgent:
             if el is not None:
                 arch_parsed.append(el)
 
+        _log.info(
+            "[ParserAgent] parsed=%s arch_parsed=%s skipped_missing=%s skipped_dim/hatch=%s",
+            len(parsed),
+            len(arch_parsed),
+            skipped_no_required,
+            skipped_dim_or_hatch,
+        )
         if settings.CAD_JSON_DEBUG:
-            _log.info(
-                "[ParserAgent] parsed=%s arch_parsed=%s skipped_missing=%s",
-                len(parsed),
-                len(arch_parsed),
-                skipped_no_required,
-            )
             for i, el in enumerate(parsed[:3]):
                 ak = list((el.get("attributes") or {}).keys())[:16]
                 _log.info(
