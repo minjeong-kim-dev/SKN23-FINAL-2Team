@@ -84,7 +84,7 @@ namespace CadSllmAgent
             try
             {
                 AcApp.Idle -= Application_Idle;
-                // CreateTopMenuBar();
+                CreateTopMenuBar();
                 CadDataExtractor.HookSelectionEvents();
 
                 try
@@ -110,32 +110,21 @@ namespace CadSllmAgent
         {
             try
             {
-                // 오토캐드 상단 메뉴바 강제 활성화
-                AcApp.SetSystemVariable("MENUBAR", 1);
-
-                // CS0104 해결: 명시적 캐스팅 및 var 키워드 사용으로 모호성 제거
-                var acadApp = AcApp.AcadApplication as Autodesk.AutoCAD.Interop.AcadApplication;
-                if (acadApp == null)
+                try
                 {
-                    Log("[CAD-Agent] AcadApplication이 null입니다");
-                    return;
+                    AcApp.SetSystemVariable("MENUBAR", 1);
                 }
+                catch { }
+
+                var acadApp = AcApp.AcadApplication as Autodesk.AutoCAD.Interop.AcadApplication;
+                if (acadApp == null) return;
 
                 var menuGroup = acadApp.MenuGroups.Item(0);
-                if (menuGroup == null)
-                {
-                    Log("[CAD-Agent] MenuGroup이 null입니다");
-                    return;
-                }
+                if (menuGroup == null) return;
 
                 var popMenus = menuGroup.Menus;
-                if (popMenus == null)
-                {
-                    Log("[CAD-Agent] Menus가 null입니다");
-                    return;
-                }
+                if (popMenus == null) return;
 
-                // 중복 생성 방지를 위한 기존 메뉴 삭제
                 try
                 {
                     var existingMenu = popMenus.Item("Agent");
@@ -143,35 +132,23 @@ namespace CadSllmAgent
                 }
                 catch { }
 
-                // 상단 '도움말' 옆에 들어갈 'Agent' 메뉴 탭 생성
-                var agentMenu = popMenus.Add("Agent");
-
-                // 드롭다운 하위 항목 추가
-                agentMenu.AddMenuItem(agentMenu.Count, "전기 에이전트", "AELEC ");
-                agentMenu.AddMenuItem(agentMenu.Count, "배관 에이전트", "APIPE ");
-                agentMenu.AddMenuItem(agentMenu.Count, "건축 에이전트", "AARCH ");
-                agentMenu.AddMenuItem(agentMenu.Count, "소방 에이전트", "AFIRE ");
-                
-
-                // 구분선 삽입
-                agentMenu.AddSeparator(agentMenu.Count);
-
-                // 시방서 모달 항목 추가
-                agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
-                agentMenu.AddMenuItem(agentMenu.Count, "API키 관리...", "AGENT_KEY_MANAGE ");
-                agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (명령창)…", "CADAGENTLOG ");
-                agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (메모장)", "CADAGENTLOGOPEN ");
-
-                // 상단 메뉴바 맨 끝에 삽입
-                agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);
-
-                Log("[CAD-Agent] 상단 메뉴바 로드 완료");
+                try
+                {
+                    var agentMenu = popMenus.Add("Agent");
+                    agentMenu.AddMenuItem(agentMenu.Count, "전기 에이전트", "AELEC ");
+                    agentMenu.AddMenuItem(agentMenu.Count, "배관 에이전트", "APIPE ");
+                    agentMenu.AddMenuItem(agentMenu.Count, "건축 에이전트", "AARCH ");
+                    agentMenu.AddMenuItem(agentMenu.Count, "소방 에이전트", "AFIRE ");
+                    agentMenu.AddSeparator(agentMenu.Count);
+                    agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
+                    agentMenu.AddMenuItem(agentMenu.Count, "API키 관리...", "AGENT_KEY_MANAGE ");
+                    agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (명령창)…", "CADAGENTLOG ");
+                    agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (메모장)", "CADAGENTLOGOPEN ");
+                    agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);
+                }
+                catch { }
             }
-            catch (System.Exception ex)
-            {
-                CadDebugLog.Exception("CreateTopMenuBar", ex);
-                Log($"[CAD-Agent] 메뉴 로드 오류: {ex.Message}");
-            }
+            catch { }
         }
 
         private static void Log(string msg) =>
