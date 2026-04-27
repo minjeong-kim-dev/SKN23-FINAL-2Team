@@ -12,11 +12,15 @@ Modification History :
 """
 
 import json
+import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from backend.core.socket_manager import manager
 from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 from backend.services.agents.common.ws_message import make_ws_message
+from backend.services.agents.elec.sub.action import DrawCommandParser
+
+_draw_command_parser = DrawCommandParser()
 
 # --- [1] 도메인별 명령어 변환기 임포트 ---
 from backend.services.agents.elec.sub.action import ActionAgent as ElecActionAgent
@@ -83,15 +87,51 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                     | {"message": ai_response}
                 )
 
+                # ── 신규 객체 생성 명령 감지 (MOVE가 아닌 CREATE) ──────────────────
+                # 사용자 텍스트에서 "추가·그려·생성" 등 키워드가 있으면 DrawCommandParser로
+                # auto_fix dict를 계산하고 CAD_ACTION으로 C# DrawingPatcher에 직접 전달한다.
+                try:
+                    drawing_data = {}
+                    if cad_session_id:
+                        drawing_data = await cad_service.get_drawing_data(cad_session_id) or {}
+                    raw_entities = (
+                        drawing_data.get("entities")
+                        or drawing_data.get("elements")
+                        or []
+                    )
+                    entity_by_handle: dict = {
+                        str(e.get("handle")): e
+                        for e in raw_entities
+                        if isinstance(e, dict) and e.get("handle")
+                    }
+                    auto_fix = await _draw_command_parser.parse(
+                        user_text, active_object_ids, entity_by_handle
+                    )
+                    if auto_fix:
+                        await manager.send_to_group(
+                            {"action": "CAD_ACTION", "payload": {"auto_fix": auto_fix}},
+                            "cad",
+                        )
+                        logging.info(
+                            "[WebSocket] CAD_ACTION 전송: type=%s layer=%s",
+                            auto_fix.get("type"), auto_fix.get("new_layer"),
+                        )
+                except Exception as _draw_err:
+                    logging.debug("[WebSocket] DrawCommandParser 오류(무시): %s", _draw_err)
+
             # 3. Ping/Pong keepalive
             elif action == "PING":
                 await websocket.send_json(make_ws_message("PONG"))
 
             # 4. UI ↔ CAD 릴레이 (기존 로직)
-            elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
+            elif client_type == "ui" and action in (
+                "APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY", "CAD_ACTION"
+            ):
                 await manager.send_to_group(data, "cad")
 
-            elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT"):
+            elif client_type == "cad" and action in (
+                "CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT", "CREATE_RESULT"
+            ):
                 await manager.send_to_group(data, "ui")
 
     except WebSocketDisconnect:
