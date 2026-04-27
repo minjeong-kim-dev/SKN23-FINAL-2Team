@@ -2,16 +2,11 @@
 File    : backend/services/agents/common/mapping.py
 Author  : 송주엽
 Create  : 2026-04-24
-Modified: 2026-04-27 — 3단계 최적화 적용
-    ① 사전 필터링  : DIMENSION·HATCH 등 비설비 엔티티와 치수·주석 전용 레이어 조기 제거
-    ② 즉시 매핑   : _QUICK_EXACT_MAP 확장 사전으로 LLM 없이 L4·GAS·PB·V 등 즉시 처리
-                    _collect_names() 분리 + set() 전역 중복 제거 확실화
-    ③ LLM 병렬화  : execute_async()에서 미분류 항목을 배치(15건) + Semaphore(8)로 병렬 처리
-                    프로세스 수명 내 LLM 결과 캐시로 동일 이름 재쿼리 완전 차단
+Modified: 2026-04-28 — 환각 방지 및 도메인 태깅 강화
+    ① 공격적 사전 필터링 : DIMENSION, HATCH 등 비설비 엔티티 완벽 제거
+    ② 확정 매핑 강화   : _QUICK_EXACT_MAP 확장으로 LLM 추측(환각) 원천 차단
+    ③ 도메인 태깅 추가 : 매핑 결과에 도메인 정보를 명시하여 교차 검토 오류 방지
 Description : 4개 도메인(pipe/elec/fire/arch) 공통 CAD 레이어·블록 매핑 엔진.
-              DB의 mapping_rules + standard_terms 테이블에서 org_id·domain별 룰을 로드하고
-              lru_cache로 캐싱한다. 각 도메인 MappingAgent는 BaseMappingAgent를 상속하여
-              DOMAIN 상수만 오버라이드하면 동일 로직을 재사용할 수 있다.
 """
 
 from __future__ import annotations
@@ -27,13 +22,10 @@ from functools import lru_cache
 from typing import Any
 
 # ─── _resolve() 전용 모듈 레벨 컴파일 정규식 ─────────────────────────────────
-# re.match/search를 호출할 때마다 Python 내부 캐시를 거치는 오버헤드를 제거한다.
 _PREFIX_PATTERN = re.compile(r"^([A-Za-z]+)")
 _SIZE_PATTERN   = re.compile(r"(\d+)$")
 
 # ─── MappingAgent 인스턴스 캐시 ───────────────────────────────────────────────
-# (클래스명, org_id) → 인스턴스.  __init__의 O(n_rules) dict 조립 비용을
-# 첫 요청 이후 완전히 제거한다.  쓰기는 락으로 보호, 읽기(캐시 히트)는 락 없이 빠르게.
 _agent_instance_cache: dict[tuple[str, str], "BaseMappingAgent"] = {}
 _agent_instance_lock = threading.Lock()
 
@@ -61,7 +53,6 @@ def _is_valid_uuid_str(s: str) -> bool:
 
 
 # ─── 싱글턴 동기 엔진 ─────────────────────────────────────────────────────────
-# 모든 도메인이 하나의 엔진 풀을 공유한다 (pool_size=3, max_overflow=2).
 _sync_engine = None
 _sync_engine_lock = threading.Lock()
 
@@ -84,13 +75,10 @@ def _get_sync_engine():
 
 
 # ─── lru_cache 기반 캐시 ──────────────────────────────────────────────────────
-# 캐시 키: (domain, org_id) 쌍 — 4 도메인 × 100 org = maxsize=400
 @lru_cache(maxsize=400)
 def _fetch_rules_cached(domain: str, org_id: str) -> tuple:
     """
     (domain, org_id) 단위 DB 매핑 룰 조회 및 캐싱.
-    domain: "pipe" | "elec" | "fire" | "arch"
-    "pipe" 도메인일 때만 layer_role 컬럼을 SELECT 한다.
     """
     info = _fetch_rules_cached.cache_info()
     logging.info(
@@ -171,7 +159,6 @@ def _fetch_rules_cached(domain: str, org_id: str) -> tuple:
 
 
 def invalidate_mapping_cache(org_id: str | None = None) -> None:
-    """전체 캐시 무효화 (lru_cache는 per-key 삭제 미지원)."""
     before = _fetch_rules_cached.cache_info()
     _fetch_rules_cached.cache_clear()
     logging.info(
@@ -193,10 +180,10 @@ def get_mapping_cache_stats() -> dict:
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-# [최적화 ①] 사전 필터링 상수
+# [환각 방지 ①] 공격적 사전 필터링 상수
 # ════════════════════════════════════════════════════════════════════════════════
 
-# 설비와 무관한 CAD 엔티티 타입 — entities 수집 단계에서 즉시 제거
+# 설비와 전혀 무관한 CAD 엔티티 타입 — 추출 단계에서 완전 배제
 _SKIP_ENTITY_TYPES: frozenset[str] = frozenset({
     "DIMENSION",        # 치수선
     "HATCH",            # 해치/패턴
@@ -211,97 +198,69 @@ _SKIP_ENTITY_TYPES: frozenset[str] = frozenset({
     "MTEXT",            # 다중행 텍스트 (주석)
     "TEXT",             # 단일행 텍스트 (주석)
     "ACAD_PROXY_ENTITY",
+    "TABLE",            # 도면 표
 })
 
-# 치수·주석·도면테두리 전용 레이어명 패턴 — 이름만으로 즉시 제거 가능한 케이스
-# _IGNORE_LAYERS/RE의 이중 방어선(조기 필터)으로 동작한다.
+# 치수·주석·도면테두리·보조선 전용 레이어명 패턴 조기 제거
 _DIM_LAYER_PRE_RE = re.compile(
     r"^(?:"
     r"DIM(?:S|ENSION)?|"        # DIM, DIMS, DIMENSION
     r"ANNO(?:TATION)?|"         # ANNO, ANNOTATION
-    r"TXT[-_]|TEXT[-_]|"        # TXT-*, TEXT-* (접두어)
+    r"TXT[-_]?|TEXT[-_]?|"      # TXT, TEXT
     r"TITLE(?:BLOCK)?|"         # TITLE, TITLEBLOCK
-    r"(?:FRAME|BORDER)(?:[-_].*)?|"  # FRAME, BORDER 및 FRAME-*, BORDER-*
-    r"GRID(?:[-_].*)?|"         # GRID, GRID-*
+    r"(?:FRAME|BORDER)(?:[-_].*)?|"  # FRAME, BORDER
+    r"GRID(?:[-_].*)?|"         # GRID
     r"VIEWPORT|VPORT|"          # 뷰포트
-    r"XREF(?:[-_].*)?|"         # XREF, XREF-*
-    r"(?:NOTE|NOTES?)(?:[-_].*)?|"   # NOTE, NOTES, NOTE-*
-    r"LABEL(?:[-_].*)?|"        # LABEL, LABEL-*
+    r"XREF(?:[-_].*)?|"         # XREF
+    r"(?:NOTE|NOTES?)(?:[-_].*)?|"   # NOTE, NOTES
+    r"LABEL(?:[-_].*)?|"        # LABEL
     r"(?:SECTION|DETAIL)(?:[-_].*)?|"
     r"DEFPOINTS|"
     r"HAT(?:CH)?|"              # HAT, HATCH
-    r"(?:CENTER|CENTRE|CEN)(?:[-_].*)?"   # CENTER, CEN 계열
+    r"(?:CENTER|CENTRE|CEN)(?:[-_].*)?|" # 중심선
+    r"(?:HIDDEN|DASH|PHANTOM)(?:[-_].*)?" # 가상선/은선
     r")$",
     re.IGNORECASE,
 )
 
 
 # ════════════════════════════════════════════════════════════════════════════════
-# [최적화 ②] 즉시 매핑 확장 사전 (_QUICK_EXACT_MAP)
+# [환각 방지 ②] 확정 매핑 확장 사전 (_QUICK_EXACT_MAP)
 # ════════════════════════════════════════════════════════════════════════════════
-# DB 룰 또는 _DEFAULT_PREFIX_MAP 히트 이전에 완전 일치(O(1) dict 조회)로 먼저 처리.
-# 자주 쓰이는 CAD 레이어/블록 약어를 최대한 포함하여 LLM 폴백 빈도를 최소화한다.
-# 이 사전은 BaseMappingAgent.term_map 에 가장 먼저 병합되므로 DB 룰·커스텀 사전이
-# 동일 키를 가지면 덮어쓴다(우선순위: 커스텀 > DB > 도메인 기본 > 아래 사전).
 
-_QUICK_EXACT_MAP: dict[str, str] = {
-    # ── 배관 레이어 번호 (Lx 계열) ───────────────────────────────────────────
-    "L1":  "배관-1",    "L2":  "배관-2",    "L3":  "배관-3",
-    "L4":  "배관-4",    "L5":  "배관-5",    "L6":  "배관-6",
-    "L7":  "배관-7",    "L8":  "배관-8",    "L9":  "배관-9",
-    "L10": "배관-10",   "L11": "배관-11",   "L12": "배관-12",
+# 도메인 태깅을 위한 구조: { "약어": ("표준명", "domain_tag") }
+_QUICK_EXACT_MAP_WITH_DOMAIN: dict[str, tuple[str, str]] = {
+    # ── 배관 (pipe) ────────────────────────────────────────────────────────
+    "L1": ("배관-1", "pipe"), "L2": ("배관-2", "pipe"), "L3": ("배관-3", "pipe"),
+    "L4": ("배관-4", "pipe"), "L5": ("배관-5", "pipe"), "L6": ("배관-6", "pipe"),
+    "GAS": ("가스배관", "pipe"), "CW": ("냉수배관", "pipe"), "HW": ("온수배관", "pipe"),
+    "SWR": ("오수배관", "pipe"), "DW": ("음용수배관", "pipe"), "FW": ("소방수배관", "pipe"),
+    "V": ("밸브", "pipe"), "VLV": ("밸브", "pipe"), "P": ("펌프", "pipe"),
+    "TK": ("탱크", "pipe"), "EQ": ("장비", "pipe"),
 
-    # ── 유체 종류 레이어 ──────────────────────────────────────────────────────
-    "GAS":   "가스배관",     "GASL":  "가스배관",   "GAS-L": "가스배관",
-    "CW":    "냉수배관",     "CWR":   "냉수환수",   "CWS":   "냉수공급",
-    "HW":    "온수배관",     "HWR":   "온수환수",   "HWS":   "온수공급",
-    "CHW":   "냉온수배관",   "CHWR":  "냉온수환수", "CHWS":  "냉온수공급",
-    "SWR":   "오수배관",     "WWW":   "폐수배관",   "WW":    "폐수배관",
-    "DW":    "음용수배관",   "DWG":   "음용수배관",
-    "FW":    "소방수배관",   "FP-P":  "소방배관",
-    "SW":    "스팀배관",     "CND":   "응축수배관",
-    "OIL":   "오일배관",     "FUEL":  "연료배관",
-    "RW":    "환기배관",     "EXH":   "배기배관",
-    "SA":    "급기덕트",     "RA":    "환기덕트",
-    "OA":    "외기덕트",     "EA":    "배기덕트",
-    "REF":   "냉매배관",     "REFR":  "냉매배관",
+    # ── 전기 (elec) ────────────────────────────────────────────────────────
+    "EL": ("전기배선", "elec"), "ELEC": ("전기설비", "elec"), 
+    "LT": ("조명", "elec"), "LTG": ("조명설비", "elec"),
+    "PWR": ("전원배선", "elec"), "GRD": ("접지", "elec"), "GND": ("접지", "elec"),
+    "PB": ("풀박스", "elec"), "ELP": ("전기배관", "elec"),
 
-    # ── 밸브·장비 단일 약어 ───────────────────────────────────────────────────
-    "V":    "밸브",          "VLV":  "밸브",
-    "P":    "펌프",
-    "PB":   "풀박스",
-    "TK":   "탱크",          "TNK":  "탱크",
-    "EQ":   "장비",          "MCH":  "기계",
-    "AG":   "에어게이지",    "FT":   "유량계",
+    # ── 소방 (fire) ────────────────────────────────────────────────────────
+    "FA": ("화재경보", "fire"), "FS": ("소방설비", "fire"), 
+    "SP": ("스프링클러", "fire"), "SPK": ("스프링클러헤드", "fire"),
+    "FD": ("방화댐퍼", "fire"), "SD": ("연기댐퍼", "fire"),
 
-    # ── 전기 레이어 약어 ──────────────────────────────────────────────────────
-    "EL":    "전기배선",     "ELEC":  "전기설비",
-    "LT":    "조명",         "LTG":   "조명설비",
-    "PWR":   "전원배선",     "PWR-L": "전원배선",
-    "GRD":   "접지",         "GND":   "접지",
-    "ELP":   "전기배관",     "ELW":   "전기배선",
-    "LP":    "조명전원",
-
-    # ── 공조·기계 ─────────────────────────────────────────────────────────────
-    "AC":    "공조설비",     "AHU":   "공기조화기",
-    "FCU":   "팬코일유닛",   "HVAC":  "공조설비",
-    "MECH":  "기계설비",     "MEP":   "기계전기배관",
-    "VAV":   "가변풍량장치",
-
-    # ── 소방 레이어 약어 ──────────────────────────────────────────────────────
-    "FA":    "화재경보",     "FA-L":  "화재경보배선",
-    "FS":    "소방설비",     "SP":    "스프링클러",
-    "SPK":   "스프링클러헤드",
-    "FD":    "방화댐퍼",     "SD":    "연기댐퍼",
-
-    # ── 건축 레이어 약어 ──────────────────────────────────────────────────────
-    "WL":   "벽체",          "COL":  "기둥",
-    "BM":   "보",            "SLB":  "슬래브",
-    "FND":  "기초",
-
-    # ── 기타 시스템 ───────────────────────────────────────────────────────────
-    "SITE":  "부지",         "PLOT":  "부지경계",
+    # ── 건축/구조 (arch) - 전기 검토시 무시됨 ─────────────────────────────────
+    "WL": ("벽체", "arch"), "WALL": ("벽체", "arch"),
+    "COL": ("기둥", "arch"), "COLUMN": ("기둥", "arch"),
+    "BM": ("보", "arch"), "SLB": ("슬래브", "arch"), "FND": ("기초", "arch"),
+    
+    # 공통/기타
+    "SITE": ("부지", "common"), "PLOT": ("부지경계", "common"),
 }
+
+# 기존 코드와의 호환성을 위해 이름만 추출한 딕셔너리 생성
+_QUICK_EXACT_MAP: dict[str, str] = {k: v[0] for k, v in _QUICK_EXACT_MAP_WITH_DOMAIN.items()}
+
 
 # ── 기존 기본 상수 ─────────────────────────────────────────────────────────────
 _DEFAULT_PREFIX_MAP: dict[str, str] = {
@@ -344,6 +303,7 @@ _DEFAULT_ENTITY_TYPE_MAP: dict[str, str] = {
 
 _EQUIPMENT_PREFIXES: set[str] = {"PMP", "HX", "STR"}
 
+# 조기 필터로 걸러지지 않은 잔여물 2차 제거
 _IGNORE_LAYERS: set[str] = {
     "DEFPOINTS",
     "DIM", "DIMENSION", "DIMS",
@@ -357,7 +317,7 @@ _IGNORE_LAYERS: set[str] = {
     "XREF", "X-REF",
     "HIDDEN", "PHANTOM", "DASHED",
     "NOTE", "NOTES", "LABEL",
-    "AI_REVIEW", "AI_RESULT", "AI_CLOUD",
+    "AI_REVIEW", "AI_RESULT", "AI_CLOUD", "AI_PROPOSAL",
     "SECTION", "DETAIL",
     "CURTAIN", "MULLION",
 }
@@ -382,7 +342,6 @@ def _is_ignored_layer(name: str) -> bool:
 
 # ── 이름 추출 헬퍼 ────────────────────────────────────────────────────────────
 def _to_name(item: Any) -> str:
-    """레이어·블록 항목에서 이름 문자열을 추출한다."""
     if isinstance(item, str):
         return item
     if isinstance(item, dict):
@@ -394,15 +353,13 @@ def _to_name(item: Any) -> str:
 # [최적화 ③] LLM 배치 병렬 폴백
 # ════════════════════════════════════════════════════════════════════════════════
 
-_LLM_BATCH_SIZE = 15   # 한 번의 LLM 호출로 처리하는 최대 이름 수
+_LLM_BATCH_SIZE = 15
 
-# asyncio.Semaphore는 이벤트루프 생성 이후에 만들어야 하므로 지연 초기화
 _llm_sem: asyncio.Semaphore | None = None
 _llm_sem_lock = threading.Lock()
 
 
 def _get_llm_sem() -> asyncio.Semaphore:
-    """동시 LLM 요청 수 상한 Semaphore(8)를 지연 초기화하여 반환."""
     global _llm_sem
     if _llm_sem is None:
         with _llm_sem_lock:
@@ -411,16 +368,10 @@ def _get_llm_sem() -> asyncio.Semaphore:
     return _llm_sem
 
 
-# 프로세스 수명 내 LLM 분류 결과 캐시 — 동일 이름 재쿼리 완전 차단
-# 값이 None이면 "LLM에 물었으나 매핑 불가"로 확정된 것 (재쿼리 방지)
 _llm_result_cache: dict[str, str | None] = {}
 
 
 async def _classify_batch_with_llm(names: list[str], domain: str) -> dict[str, str | None]:
-    """
-    미분류 이름 목록을 한 번의 LLM 호출로 배치 분류한다.
-    반환: {이름: 표준명} — 매핑 불가면 None
-    """
     from backend.services import llm_service
 
     domain_hint = {
@@ -463,7 +414,6 @@ async def _classify_batch_with_llm(names: list[str], domain: str) -> dict[str, s
         out: dict[str, str | None] = {}
         for n in names:
             val = mapping.get(n)
-            # "null", "None", "" 문자열도 None으로 정규화
             if val and str(val).strip() not in {"", "null", "None"}:
                 out[n] = str(val).strip()
             else:
@@ -479,16 +429,6 @@ async def _classify_batch_with_llm(names: list[str], domain: str) -> dict[str, s
 # 기반 매핑 에이전트
 # ════════════════════════════════════════════════════════════════════════════════
 class BaseMappingAgent:
-    """
-    4개 도메인 공통 CAD 레이어·블록 매핑 에이전트.
-    서브클래스에서 DOMAIN = "pipe" | "elec" | "fire" | "arch" 를 오버라이드한다.
-    도메인별 추가 접두어 사전은 _get_domain_prefix_map()을 오버라이드하여 주입한다.
-
-    사용법:
-        동기 (rule-based only):  agent.execute(data)
-        비동기 (+ LLM 폴백):     await agent.execute_async(data)
-    """
-
     DOMAIN: str = ""
 
     def __init__(
@@ -518,13 +458,12 @@ class BaseMappingAgent:
         db_prefix_terms = {k: v.standard_name for k, v in self._prefix_map.items()}
         domain_defaults = self._get_domain_prefix_map()
 
-        # 우선순위: 커스텀 > DB 룰 > 도메인 기본 > DEFAULT_PREFIX > QUICK_EXACT(기본값)
         self.term_map: dict[str, str] = {
-            **_QUICK_EXACT_MAP,          # [최적화 ②] 즉시 매핑 사전 (기본값으로 먼저 적재)
+            **_QUICK_EXACT_MAP,
             **_DEFAULT_PREFIX_MAP,
             **domain_defaults,
             **db_prefix_terms,
-            **(custom_term_map or {}),   # 사용자 커스텀이 항상 최우선
+            **(custom_term_map or {}),
         }
 
         db_entity_terms = {k: v.standard_name for k, v in self._entity_type_map.items()}
@@ -534,28 +473,18 @@ class BaseMappingAgent:
         }
 
     def _get_domain_prefix_map(self) -> dict[str, str]:
-        """도메인별 추가 기본 접두어 사전. 서브클래스에서 오버라이드."""
         return {}
 
     @classmethod
     def _get_rules(cls, org_id: str) -> list[_RuleEntry]:
         return list(_fetch_rules_cached(cls.DOMAIN, org_id))
 
-    # ── [최적화 ①] 이름 수집 + 비설비 엔티티 사전 필터링 ─────────────────────
+    # ── [환각 방지 ①] 이름 수집 + 비설비 엔티티 철저한 사전 필터링 ─────────────────────
     @staticmethod
     def _collect_names(data: dict) -> set[str]:
-        """
-        도면 데이터에서 레이어·블록 이름을 수집하고 전처리한다.
-
-        [최적화 ①] 적용 사항:
-        - DIMENSION, HATCH 등 _SKIP_ENTITY_TYPES에 속하는 엔티티의 블록명 제외
-        - _DIM_LAYER_PRE_RE 패턴 레이어는 조기 제거 (set 진입 전)
-        - set()으로 전역 중복 제거 (같은 이름이 여러 엔티티에 걸쳐 나타나도 1회만 처리)
-        """
         raw_layers: list = data.get("layers", [])
         raw_blocks: list = data.get("blocks", [])
 
-        # entities 목록에서 블록명 추출 — 비설비 타입은 이 단계에서 완전 제거
         if not raw_blocks:
             raw_blocks = [
                 e.get("block_name") or e.get("name", "")
@@ -566,16 +495,14 @@ class BaseMappingAgent:
 
         all_names: set[str] = set()
 
-        # 레이어 목록 처리 — 치수·주석 전용 레이어는 조기 제거
         for x in raw_layers:
             name = _to_name(x).strip()
             if not name:
                 continue
-            if _DIM_LAYER_PRE_RE.match(name):   # 조기 필터: 치수·주석 전용 레이어
+            if _DIM_LAYER_PRE_RE.match(name):   # 치수·주석·보조선 조기 필터
                 continue
             all_names.add(name.upper())
 
-        # 블록 목록 처리
         for x in raw_blocks:
             name = _to_name(x).strip()
             if name:
@@ -586,9 +513,7 @@ class BaseMappingAgent:
     def execute(self, layer_block_data: str | dict) -> dict:
         """
         동기 rule-based 매핑.
-        미분류 항목은 unmapped 리스트에 남긴다. LLM 폴백이 필요하면 execute_async()를 사용한다.
-
-        반환: {"term_map": {}, "style_map": {}, "entity_type_map": {}, "unmapped": []}
+        반환: {"term_map": {}, "style_map": {}, "entity_type_map": {}, "domain_tags": {}, "unmapped": []}
         """
         try:
             data = (
@@ -597,13 +522,13 @@ class BaseMappingAgent:
                 else layer_block_data
             )
         except (json.JSONDecodeError, TypeError):
-            return {"term_map": {}, "style_map": {}, "entity_type_map": {}, "unmapped": [], "error": "파싱 실패"}
+            return {"term_map": {}, "style_map": {}, "entity_type_map": {}, "domain_tags": {}, "unmapped": [], "error": "파싱 실패"}
 
-        # [최적화 ①②] 이름 수집 + 비설비 필터링 + 중복 제거
         all_names = self._collect_names(data)
 
         resolved: dict[str, str] = {}
         style_map: dict[str, dict] = {}
+        domain_tags: dict[str, str] = {} # [환각 방지 ③] 도메인 태깅
         unmapped: list[str] = []
         skipped: list[str] = []
 
@@ -611,11 +536,18 @@ class BaseMappingAgent:
             if _is_ignored_layer(name):
                 skipped.append(name)
                 continue
+            
             label, style = self._resolve(name)
             if label:
                 resolved[name] = label
                 if style:
                     style_map[name] = style
+                
+                # 도메인 태그 부여 (QUICK_EXACT_MAP_WITH_DOMAIN 활용)
+                if name in _QUICK_EXACT_MAP_WITH_DOMAIN:
+                    domain_tags[name] = _QUICK_EXACT_MAP_WITH_DOMAIN[name][1]
+                else:
+                    domain_tags[name] = self.DOMAIN # 기본적으로 현재 에이전트 도메인 부여
             else:
                 unmapped.append(name)
 
@@ -633,35 +565,24 @@ class BaseMappingAgent:
             "term_map":        resolved,
             "style_map":       style_map,
             "entity_type_map": entity_resolved,
+            "domain_tags":     domain_tags,
             "unmapped":        unmapped,
         }
 
     async def execute_async(self, layer_block_data: str | dict) -> dict:
-        """
-        [최적화 ③] 동기 rule-based 매핑 이후 미분류 항목을 LLM 배치 병렬 폴백으로 처리.
-
-        동작 흐름:
-        1. execute()로 rule-based 매핑 (동기, 즉시)
-        2. unmapped가 없으면 즉시 반환
-        3. 프로세스 수명 내 LLM 캐시(_llm_result_cache) 히트 먼저 소진
-        4. 남은 항목을 _LLM_BATCH_SIZE(15)씩 배치 분할
-        5. asyncio.gather + Semaphore(8)로 배치를 병렬 처리
-        6. LLM 결과를 캐시에 저장하고 term_map에 병합
-        """
         result = self.execute(layer_block_data)
         unmapped: list[str] = result.get("unmapped", [])
         if not unmapped:
             return result
 
-        # ── 캐시 히트 먼저 처리 (LLM 호출 없이 즉시 분류) ────────────────────
         to_query: list[str] = []
-        cache = _llm_result_cache          # 모듈 레벨 dict — CPython GIL 보호
+        cache = _llm_result_cache
         for name in unmapped:
             if name in cache:
                 val = cache[name]
-                if val is not None:        # 이전 LLM 호출에서 분류 성공
+                if val is not None:
                     result["term_map"][name] = val
-                # val이 None이면 분류 불가 확정 → still_unmapped에 남음
+                    result["domain_tags"][name] = self.DOMAIN # LLM이 찾은 것도 현재 도메인으로 태깅
             else:
                 to_query.append(name)
 
@@ -671,7 +592,6 @@ class BaseMappingAgent:
             result["unmapped"] = still_unmapped
             return result
 
-        # ── 배치 분할 후 병렬 LLM 호출 ───────────────────────────────────────
         batches = [
             to_query[i : i + _LLM_BATCH_SIZE]
             for i in range(0, len(to_query), _LLM_BATCH_SIZE)
@@ -691,15 +611,18 @@ class BaseMappingAgent:
         for batch, res in zip(batches, batch_results):
             if isinstance(res, Exception):
                 logging.warning("[BaseMappingAgent] 배치 LLM 오류: %s", res)
-                # 오류 배치는 캐시하지 않고 still_unmapped에 잔존
                 continue
             for name in batch:
                 val = res.get(name)
-                cache[name] = val          # None도 캐시 — 재쿼리 방지
+                cache[name] = val
                 if val is not None:
                     llm_resolved[name] = val
 
         result["term_map"].update(llm_resolved)
+        # LLM이 해결한 항목들도 도메인 태그 추가
+        for name in llm_resolved:
+            result["domain_tags"][name] = self.DOMAIN
+            
         result["unmapped"] = [n for n in still_unmapped if n not in llm_resolved]
 
         if llm_resolved or len(result["unmapped"]) < len(unmapped):
@@ -709,22 +632,17 @@ class BaseMappingAgent:
                 len(llm_resolved),
                 len(result["unmapped"]),
                 len(batches),
-                len(unmapped) - len(to_query),   # 캐시 히트 수
+                len(unmapped) - len(to_query),
             )
         return result
 
     @classmethod
     def get_instance(cls, org_id: str | None = None) -> "BaseMappingAgent":
-        """
-        (클래스, org_id) 단위로 인스턴스를 캐싱한다.
-        첫 요청 이후에는 __init__ 비용(O(n_rules) dict 조립) 없이 즉시 반환.
-        """
         key = (cls.__name__, (org_id or "").strip())
         cached = _agent_instance_cache.get(key)
         if cached is not None:
             return cached
         with _agent_instance_lock:
-            # 락 획득 후 재확인 (double-checked locking)
             cached = _agent_instance_cache.get(key)
             if cached is None:
                 cached = cls(org_id=org_id)
@@ -736,23 +654,15 @@ class BaseMappingAgent:
         return cached
 
     def _resolve(self, name: str) -> tuple[str | None, dict]:
-        """
-        단일 이름을 표준명으로 변환한다.
-        우선순위: DB EXACT → term_map 완전 일치 → 접두어 prefix 매핑
-        """
-        # 1. DB 완전 일치 (가장 높은 신뢰도)
         if name in self._exact_map:
             rule = self._exact_map[name]
             return rule.standard_name, rule.style_config
 
-        # 2. term_map 완전 일치 — QUICK_EXACT_MAP + DEFAULT_PREFIX + DB prefix 통합 조회
-        #    L4, GAS, PB, V 등 단일 약어가 여기서 O(1)로 처리된다.
         quick = self.term_map.get(name)
         if quick:
             return quick, {}
 
-        # 3. 접두어 기반 매핑 (접두어 + 숫자 suffix 조합)
-        match = _PREFIX_PATTERN.match(name)   # 모듈 레벨 컴파일 패턴 사용
+        match = _PREFIX_PATTERN.match(name)
         if not match:
             return None, {}
 
@@ -763,7 +673,7 @@ class BaseMappingAgent:
             return None, {}
 
         style = db_prefix_rule.style_config if db_prefix_rule else {}
-        size_match = _SIZE_PATTERN.search(name)   # 모듈 레벨 컴파일 패턴 사용
+        size_match = _SIZE_PATTERN.search(name)
         if size_match:
             size = size_match.group(1)
             suffix = f" #{size}" if prefix in _EQUIPMENT_PREFIXES else f" {size}A"

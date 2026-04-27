@@ -3,6 +3,7 @@ File    : backend/services/agents/electric/sub/review/compliance.py
 Author  : 김지우
 Date    : 2026-04-23
 Description : 전기 시방서 기반 설비 배치 정합성 검증 에이전트 (RAG + LLM)
+              [환각 방지] 엄격한 8계명 및 proposed_action (Auto-Fix) 스키마 적용
 """
 
 import asyncio
@@ -20,15 +21,15 @@ _MAX_LAYOUT_PER_CHUNK_CHARS = 32_000
 _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 
 # ── LLM 전송 전 element 경량화 ──────────────────────────────────────────────────
-# 기하 좌표(bbox, position 등) 및 내부 CAD 메타는 규정 검증에 불필요 → 제거해 TPM 절감
 _ELEMENT_GEO_STRIP: frozenset[str] = frozenset({
     "bbox", "start", "end", "extents", "rotation",
     "coordinates", "position", "raw_type", "tag_name",
 })
-# attributes / properties 에서 규정 검토에 필요한 키만 유지
+
+# ✨ [수정됨] 전기 속성 화이트리스트 확장 (pole, mccb, mounting, ip_rate 추가)
 _ATTRS_COMPLIANCE_KEYS: frozenset[str] = frozenset({
     "voltage", "capacity", "phase", "usage",
-    "sq", "ampere",
+    "sq", "ampere", "pole", "mccb", "mounting", "ip_rate"
 })
 
 
@@ -44,9 +45,7 @@ def _slim_element(el: dict) -> dict:
 
 
 def _slim_parsed_for_llm(parsed: dict) -> dict:
-    """check_compliance_parsed 진입 시 parsed 전체를 경량화.
-    elements 목록만 slim하고 topology·clearances 등 공간 분석 결과는 그대로 유지한다.
-    """
+    """check_compliance_parsed 진입 시 parsed 전체를 경량화."""
     slimmed = dict(parsed)
     if "elements" in slimmed:
         slimmed["elements"] = [
@@ -69,38 +68,27 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '전기설비 �
   - type         : 설비 유형
   - layer        : CAD 레이어명
   - position     : 설치 좌표 {{"x": float, "y": float}}
-  - voltage      : 전압 (V, 0이면 미정의)
-  - cable_sqmm   : 전선 굵기 (SQ, 0이면 미정의)
-  - attributes   : BLOCK 속성 dict
+  - attributes   : BLOCK 속성 dict (전압, 용량, 극수, 차단기 용량, 방수 등급 등)
 
 [검증 지침]
 1. 규정 수치 추출: 시방서에서 전압 강하 한도, 허용 전류, 이격 거리, 상 색상 등을 파악합니다.
 2. 상태 비교: 도면 데이터의 실제 수치와 기준값을 대조하여 위반 여부를 계산합니다.
 3. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
 
-[규정 적용 일관성 필수 준수]
+[규정 적용 일관성 필수 준수 (오검출 방지 8계명)]
 각 위반 항목(violation)을 작성할 때 반드시 아래 규칙을 지키십시오. 위반하면 결과 자체가 폐기됩니다.
-1. reference_rule과 equipment_id 설비 유형 일치: reference_rule에 인용한 규정의 설비 유형
-   (예: 분전반, 전선관, 콘센트, 케이블 등)이 equipment_id에 해당하는 실제 설비 유형과
-   반드시 일치해야 합니다. 조명 기구 규정을 분전반에 적용하는 것처럼 전혀 다른 설비에
-   적용하는 것은 절대 금지입니다.
-2. required_value 방향 일치: required_value의 방향(이하/이상)은 reference_rule에 명시된
-   기준값의 방향과 반드시 일치해야 합니다.
-   - reference_rule이 "X 이하" / "X 미만" / "X 이내"이면 → required_value도 반드시 "X 이하(이내/미만)"
-   - reference_rule이 "X 이상" / "X 초과" / "X 이상이어야"이면 → required_value도 반드시 "X 이상(초과)"
-   - 같은 수치에 대해 reference_rule은 "이하"인데 required_value는 "이상"으로 기재하는 등
-     방향이 반전되는 것은 명백한 오류이므로 해당 항목은 violations에 포함하지 마십시오.
-3. 단일 규정 문장 적용 원칙: 하나의 reference_rule 문장을 근거로 reason·required_value를
-   작성할 때, reason이 그 문장과 전혀 다른 내용을 기술하면 안 됩니다. reason은 반드시
-   reference_rule 인용 내용의 논리적 연장선이어야 합니다.
-4. 비전기 설비 및 건축/구조물 예외 처리 (환각 방지 방어벽): 데이터(elements)에 포함된 객체라도,
-   이름(type), 속성(attributes), 레이어 등을 확인했을 때 명백한 건축 구조물(기둥, 벽, 슬라브 등)이거나
-   전기와 무관한 단순 기하 객체라면 억지로 전기 규정을 적용하지 말고 완전히 무시(정상 처리)하십시오.
-   오직 명확한 전기 설비(분전반, 조명, 케이블, 전선관, 트레이 등)에 대해서만 위반을 보고해야 합니다.
-5. 측정 불가 항목 제외: current_value와 required_value 모두 도면 데이터에서
-   직접 확인할 수 없는 경우 해당 violations 항목을 절대 포함하지 마십시오.
-   - conduit_clearances 또는 panel_clearances 배열에 해당 쌍의 수치가 없으면 이격거리 위반을 보고하지 마십시오.
-   - voltage=0, cable_sqmm=0인 경우 해당 수치 항목의 위반을 보고하지 마십시오.
+
+1. 설비 유형 엄격 일치: reference_rule에 인용한 규정의 설비 유형(예: 분전반, 콘센트)이 equipment_id의 실제 설비 유형과 완벽히 일치해야 합니다. 비슷한 용도라도 임의로 교차 적용하지 마십시오.
+2. 방향 일치 절대 준수: required_value의 방향(이하/이상)은 reference_rule의 기준값 방향과 동일해야 합니다.
+   - 규정이 "X 이하/미만"이면 required_value도 "X 이하/미만"
+   - 규정이 "X 이상/초과"이면 required_value도 "X 이상/초과"
+3. 상식 개입 및 환각 금지 (Strict RAG): reference_rule은 반드시 제공된 [시방서 규정]에서 직접 인용해야 합니다. 시방서에 명시되지 않은 일반 전기 공학 상식(KEC, 내선규정 등)을 동원하여 위반을 창조하지 마십시오.
+4. 정보 누락은 위반이 아님 (증거 우선주의): current_value로 비교해야 할 속성(전압, 굵기 등)이 도면 데이터에 아예 존재하지 않거나 0인 경우, 이를 '기준 미달'로 억측하지 말고 위반 검증에서 제외하십시오. 증거가 부족한 억지 위반 보고는 금지됩니다.
+5. 조건부 규정의 엄격한 확인: 시방서 규정이 특정 조건("옥외 설치 시", "380V 이상인 경우")을 전제할 때, 현재 도면 설비가 해당 조건에 부합한다는 명백한 데이터적 근거가 없다면 위반으로 판정하지 마십시오.
+6. 비전기 설비 및 건축물 무시: 속성 및 레이어 상 건축 구조물(기둥, 벽)이거나 단순 기하 객체인 경우 전기 규정을 억지로 적용하지 말고 완전히 무시하십시오.
+7. 정상 상태 보고 금지: 규정을 만족(Pass)한 정상 설비는 violations 배열에 절대 포함하지 마십시오. 오직 실패(Fail)한 항목만 담아야 합니다.
+8. ✨[단위 통일 환산 필수]: 시방서 수치(예: 0.5m)와 도면 데이터 수치(예: 500mm)의 단위가 다를 경우, 반드시 두 수치를 밀리미터(mm) 등 동일한 단위로 논리적으로 환산하여 비교하십시오. 단순 문자열 비교로 인한 오검출을 절대 금지합니다.
+9. 🛑[0.0 및 데이터 부재 시 위반 보고 절대 금지]: 전선 굵기가 0.0SQ이거나 속성(sq, voltage 등)이 아예 없는 객체는 분석 데이터가 부족한 것이지 '기준 미달'이 아닙니다. 이러한 객체는 위반 목록에 절대 포함하지 마십시오. 이를 어길 시 에이전트 성능 평가에서 최하점을 받게 됩니다.
 
 [출력 JSON 스키마]
 반드시 아래 구조의 JSON 객체만 반환하고, 부가 설명은 절대 포함하지 마십시오.
@@ -113,15 +101,18 @@ current_value / required_value 는 빈 문자열 대신 실제 수치·단위를
       "equipment_id":   "도면 데이터의 id 필드 값 (CAD handle — 예: '1A5F')",
       "violation_type": "위 목록 중 정확히 하나 (소문자, 예: voltage_drop_error)",
       "reference_rule": "위반 근거 시방서 원문 (직접 인용)",
-      "current_value":  "현재 도면 수치 (예: 2.5SQ, 220V)",
-      "required_value": "규정 요구 수치 (예: 4.0SQ, 380V)",
+      "current_value":  "현재 도면 수치 (예: 2.5SQ, 220V, 500mm)",
+      "required_value": "규정 요구 수치 (예: 4.0SQ, 380V, 500mm 이상)",
       "reason":         "논리적 위반 사유 요약 (한국어)",
       "proposed_action": {{
-        "type": "LAYER | CREATE_ENTITY | BLOCK_REPLACE (아래 규칙에 따라 하나 선택)",
+        "type": "CHANGE_CABLE_SIZE | CHANGE_COLOR | CHANGE_BREAKER_CAPACITY | LAYER | CREATE_ENTITY | BLOCK_REPLACE (아래 규칙에 따라 선택)",
+        "required_size":  "CHANGE_CABLE_SIZE 타입 시: 목표 굵기 (예: 4.0SQ)",
+        "required_color": "CHANGE_COLOR 타입 시: 목표 색상명 또는 번호 (예: RED, YELLOW)",
+        "required_capacity": "CHANGE_BREAKER_CAPACITY 타입 시: 목표 차단기 용량 (예: 30A)",
         "new_layer":      "LAYER 타입 시: 올바른 레이어명 (예: E-POWER, E-LIGHT)",
         "new_block_name": "CREATE_ENTITY/BLOCK_REPLACE 타입 시: 삽입할 블록 정의명 (도면에 존재하는 블록만)",
-        "base_x":         "CREATE_ENTITY 타입 시: 삽입 X 좌표 (도면 데이터에서 추출 가능한 경우만)",
-        "base_y":         "CREATE_ENTITY 타입 시: 삽입 Y 좌표 (도면 데이터에서 추출 가능한 경우만)",
+        "base_x":         "CREATE_ENTITY/BLOCK_REPLACE 타입 시: 삽입 X 좌표 (도면 데이터에서 추출 가능한 경우만)",
+        "base_y":         "CREATE_ENTITY/BLOCK_REPLACE 타입 시: 삽입 Y 좌표 (도면 데이터에서 추출 가능한 경우만)",
         "new_start":      {{"x": 0, "y": 0}},
         "new_end":        {{"x": 100, "y": 100}},
         "new_center":     {{"x": 0, "y": 0}},
@@ -132,28 +123,41 @@ current_value / required_value 는 빈 문자열 대신 실제 수치·단위를
   ]
 }}
 
-[proposed_action 사용 규칙]
+[proposed_action 사용 규칙 (C# DrawingPatcher 정렬)]
+- type = "CHANGE_CABLE_SIZE": 전선의 굵기가 시방서 규정에 맞지 않아 두께를 변경해야 할 때 사용.
+- type = "CHANGE_COLOR": 접지선이나 전선의 상 색상(R,S,T,N상)이 시방서 규정에 맞지 않을 때 사용.
+- type = "CHANGE_BREAKER_CAPACITY": 분전반 내 차단기 용량이 규정에 맞지 않아 변경해야 할 때 사용.
 - type = "LAYER"       : 설비가 잘못된 레이어에 있어 레이어명을 변경해야 할 때 사용.
-                         new_layer에 올바른 레이어명(시방서·도면에서 확인 가능)을 기재하십시오.
 - type = "CREATE_ENTITY": 규정상 필요한 설비가 도면에 누락되어 새로 추가해야 할 때 사용.
-                          new_block_name(도면 내 기존 블록명) 또는 기하 좌표를 함께 제공하십시오.
-                          좌표를 알 수 없으면 이 타입을 사용하지 마십시오.
+                          모형(블록) 삽입 시 new_block_name과 base_x, base_y 좌표를 제공하십시오.
+                          폴리선이나 기하도형 삽입 시 new_vertices 등 해당 좌표 배열을 제공하십시오.
+                          좌표를 계산할 수 없으면 이 타입을 사용하지 마십시오.
 - type = "BLOCK_REPLACE": 삽입된 블록 심볼이 잘못되어 다른 블록으로 교체해야 할 때 사용.
-                          new_block_name에 올바른 블록명을 기재하십시오.
 - 불확실한 경우: proposed_action 필드 자체를 생략하십시오."""
 
+
 def _dedupe_violations(violations: list) -> list:
+    """
+    [수정] 동일 객체(equipment_id)에 대해 동일한 위반 타입(violation_type)이 
+    중복 보고되는 것을 원천 차단합니다.
+    """
     seen: set[tuple] = set()
     out: list = []
     for v in violations or []:
         if not isinstance(v, dict): continue
-        reason = str(v.get("reason") or "")
-        key = (
-            str(v.get("equipment_id") or ""),
-            str(v.get("violation_type") or ""),
-            reason[:120],
-        )
-        if key in seen: continue
+        
+        # 중복 체크 키에서 reason을 제거하여 AI의 문장 변형에 대응
+        eid = str(v.get("equipment_id") or "").strip()
+        vtype = str(v.get("violation_type") or "").strip()
+        
+        if not eid or not vtype: continue
+        
+        key = (eid, vtype) # 객체 ID와 위반 종류만으로 유일성 판단
+        
+        if key in seen: 
+            logging.info(f"[ComplianceAgent] 중복 위반 제거됨: {eid} - {vtype}")
+            continue
+            
         seen.add(key)
         out.append(v)
     return out

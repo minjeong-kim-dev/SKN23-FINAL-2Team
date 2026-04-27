@@ -1,7 +1,8 @@
 """
 File    : backend/api/routers/agent_api.py
 Author  : 양창일, 김지우
-Description : 도메인별 agent 실행 요청을 받고 LangGraph review workflow 를 호출하는 API 라우터
+Description : 도메인별 agent 실행 요청을 받고 LangGraph review workflow 를 호출하는 API 라우터.
+              AI의 proposed_action을 CAD 플러그인용 auto_fix 명령으로 변환하는 로직 포함.
 """
 
 import time
@@ -147,7 +148,6 @@ async def start_agent_review(
             )
         state["active_object_ids"] = body.active_object_ids
 
-        # /agent/start: 빈 user_prompt + 기본문. 선택 객체가 있으면 "부분 검토" 문구(전수와 구분)
         n_sel = len(body.active_object_ids or [])
         if n_sel > 0:
             _default_review = (
@@ -198,8 +198,6 @@ async def start_agent_review(
 
         spec_guid = body.temp_spec_ids[0] if body.temp_spec_ids else None
 
-        # ✨ [핵심 수정] LangGraph가 인식할 수 있도록 session_id, device_id 등 필수 정보 명시적 포장
-        # intent_hint: 도면검토 버튼 전용 — 배관 노드에서 LLM answer로 빠지지 않고 call_review 쪽으로
         payload = {
             "session_id": body.session_id,
             "device_id": body.machine_id or "unknown",
@@ -221,7 +219,6 @@ async def start_agent_review(
         job_id = f"job_{body.session_id}_{int(time.time())}"
         cad_cache_id = body.cad_cache_id or body.session_id
 
-        # UI에 분석 시작 알림 (isAnalyzing → true)
         await manager.send_to_group(
             {"action": "ANALYSIS_STARTED", "session_id": body.session_id},
             "ui",
@@ -249,7 +246,6 @@ async def start_agent_review(
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-# 도메인 코드 → 한글 매핑 (DOMAIN_MISMATCH 메시지용)
 _DOMAIN_KR = {"arch": "건축", "elec": "전기", "fire": "소방", "pipe": "배관"}
 
 
@@ -271,7 +267,6 @@ async def run_agent_background_task(
 ):
     async with SessionLocal() as db:
         try:
-            # 분석 시작 알림
             await manager.send_to_group(
                 {"action": "ANALYSIS_STARTED", "session_id": session_id, "message": "분석 준비 중..."},
                 "ui",
@@ -314,18 +309,10 @@ async def run_agent_background_task(
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
             cache_key = cad_cache_id or session_id
-            logging.info(
-                "[Agent DEBUG] drawing 조회 시작 — cache_key=%r "
-                "(cad_cache_id=%r, session_id=%r)", cache_key, cad_cache_id, session_id
-            )
+            
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
-                entity_cnt = len(runtime_drawing_data.get("entities") or runtime_drawing_data.get("elements") or [])
-                logging.info(
-                    "[Agent DEBUG] Redis/S3 조회 결과 — cache_key=%r "
-                    "data_keys=%s entities=%d", cache_key,
-                    list(runtime_drawing_data.keys())[:6], entity_cnt
-                )
+                
             if not (runtime_drawing_data.get("focus_extraction") or {}):
                 red_focus = await cad_service.get_focus_drawing(str(cache_key))
                 if red_focus:
@@ -333,6 +320,7 @@ async def run_agent_background_task(
                     runtime_drawing_data["focus_extraction"] = red_focus
                     if not runtime_drawing_data.get("context_mode"):
                         runtime_drawing_data["context_mode"] = CONTEXT_MODE_FULL_WITH_FOCUS
+            
             runtime_retrieved_laws = normalized_payload.get("retrieved_laws") or []
             state["drawing_data"] = runtime_drawing_data
             state["retrieved_laws"] = runtime_retrieved_laws
@@ -355,12 +343,9 @@ async def run_agent_background_task(
                     },
                     "ui",
                 )
-                return  # 도면 없이 에이전트 실행 불가 — 여기서 종료
-            print(f"[Agent DEBUG] cache_key={cache_key}, entities={len(entities)}, "
-                  f"active_ids={len(active_object_ids)}, specs={len(state['retrieved_specs'])}, "
-                  f"laws={len(runtime_retrieved_laws)}")
+                return  # 도면 없이 에이전트 실행 불가
 
-            # ── 도메인 분류기: 사용자 선택 도메인 vs 분류기 예측 비교 ──
+            # ── 도메인 분류기 로직 ──
             if not skip_classification and runtime_drawing_data and entities:
                 try:
                     from backend.services.agents.common.domain_classifier.classifier import DomainClassifier
@@ -370,13 +355,6 @@ async def run_agent_background_task(
                         predicted_domain = max(probabilities, key=probabilities.get)
                         predicted_prob = probabilities.get(predicted_domain, 0.0)
                         user_prob = probabilities.get(domain, 0.0)
-
-                        logging.info(
-                            f"[DomainClassifier] session={session_id} "
-                            f"user_domain={domain}({user_prob:.2%}), "
-                            f"predicted={predicted_domain}({predicted_prob:.2%}), "
-                            f"all={probabilities}"
-                        )
 
                         if predicted_domain != domain and predicted_prob > user_prob:
                             predicted_kr = _DOMAIN_KR.get(predicted_domain, predicted_domain)
@@ -396,18 +374,8 @@ async def run_agent_background_task(
                                 },
                                 "ui",
                             )
-                            logging.info(
-                                f"[DomainClassifier] DOMAIN_MISMATCH 전송 — "
-                                f"{user_kr}({domain}) → {predicted_kr}({predicted_domain})"
-                                f" / 경고만 전송, 사용자 선택 도메인({domain})으로 계속 진행"
-                            )
-                            # ✅ [버그 수정] 도메인 불일치 경고를 보내되 검토는 계속 진행.
-                            # 이전 코드의 return은 전체 도메인에서 검토가 아예 안 되는 주요 원인이었음.
                 except Exception as clf_err:
                     logging.warning(f"[DomainClassifier] 분류 실패 (무시하고 계속): {clf_err}")
-            if entities:
-                sample = entities[0]
-                print(f"[Agent DEBUG] entity sample: type={sample.get('type')}, layer={sample.get('layer')}, keys={list(sample.keys())[:8]}")
 
             if user_request and _persist:
                 message_id = await append_chat_message(
@@ -494,14 +462,6 @@ async def run_agent_background_task(
             )
             if _persist:
                 await save_agent_state(db, session_id, state)
-
-            review_result = state.get("review_result") or {}
-            n_v = len(review_result.get("violations") or [])
-            n_p = len(state.get("pending_fixes") or [])
-            violations_count = n_v if n_v else n_p
-            final_msg = (review_result.get("final_message") or "")[:200]
-            print(f"[Agent OK] session={session_id}, violations={violations_count}")
-            print(f"[Agent OK] final_message: {final_msg}")
 
             await _send_review_websocket(session_id, state, assistant_message)
             await cad_service.delete_focus_drawing(str(session_id))
@@ -645,7 +605,6 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         )
         state = apply_agent_execution_result(state, result)
 
-        # Bug 1: review_result가 None일 수 있으므로 .get() 방어 처리
         review_result_safe = state.get("review_result") or {}
         assistant_message = str(
             normalized_payload.get("assistant_message")
@@ -653,7 +612,6 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
             or f"{body.domain} agent graph execution completed."
         )
 
-        # Bug 2: active_object_ids, retrieved_laws 방어 처리
         active_object_ids_safe = state.get("active_object_ids") or []
         retrieved_laws_safe = state.get("retrieved_laws") or []
 
@@ -716,10 +674,6 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
 
 
 def _entity_by_object_id(object_id: str, entities: list, entity_by: dict) -> dict:
-    """
-    object_id(위반의 object_id / equipment_id)로 추출 엔터티 1개를 찾는다.
-    handle·id·block_name·TAG_NAME 인덱스 누락(타입 불일치 등) 시에도 풀스캔으로 보강.
-    """
     if object_id is None:
         return {}
     oid = str(object_id).strip()
@@ -751,10 +705,6 @@ def _resolve_entity_for_violation(
 
 
 def _violations_from_pending_for_cad(pending_fixes: list) -> list[dict]:
-    """
-    review_result.violations 가 비어 있고 pending_fixes 만 DB·HITL에 있을 때
-    CAD/UI RevCloud(annotated_entities) 용 dict 목록을 합성합니다.
-    """
     out: list[dict] = []
     for f in pending_fixes or []:
         if not isinstance(f, dict):
@@ -804,7 +754,6 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
     if domain_type == "pipe" and org_for_role:
         try:
             from backend.services.agents.pipe.sub.mapping import get_layer_role_map
-
             db_layer_roles = get_layer_role_map(str(org_for_role)) or None
         except Exception as exc:
             logging.debug("[AgentCAD] get_layer_role_map: %s", exc)
@@ -817,35 +766,30 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         obj_id = str(v.get("object_id", "") or "").strip()
         fix = fix_by_equip.get(obj_id) or {}
         ent = _resolve_entity_for_violation(v, fix, entities, entity_by)
-        # 배관 전수/검토: 위반이 벽·슬라브 등 건축(arch) handle에만 묶이면 RevCloud가 "건축 위"에 뜨는 것처럼 보임.
-        # UI/CAD 시각화는 MEP(및 unknown 등 검토 풀) 쪽만 대상으로 한다.
+
         if (
             domain_type == "pipe"
             and isinstance(ent, dict)
             and ent
             and entity_layer_role(ent, db_layer_roles, ncs_mep_prefix=ncs_mep) == "arch"
         ):
-            logging.info(
-                "[AgentCAD] pipe: RevCloud 제외(건축 엔티티) handle=%s layer=%s object_id=%s",
-                ent.get("handle"),
-                ent.get("layer"),
-                obj_id,
-            )
             continue
+        
         proposed = fix.get("proposed_fix") or {}
         af = _resolve_autofix_for_cad(fix.get("action", ""), proposed)
         if af:
             af = merge_autofix_with_tier(af, proposed, fix.get("action"))
 
-        # proposed_action fallback: ComplianceAgent가 직접 제안한 수정이 있으면 auto_fix 로 사용
+        # ✨ [핵심 수정] proposed_action fallback 로직 적용
         if af is None:
             pa = v.get("proposed_action")
             if isinstance(pa, dict) and pa.get("type"):
                 af = _resolve_autofix_for_cad(str(pa.get("type", "")), pa)
                 logging.info(
-                    "[AgentCAD] proposed_action 폴백 사용: obj_id=%s type=%s new_layer=%s",
-                    obj_id, pa.get("type"), pa.get("new_layer"),
+                    "[AgentCAD] proposed_action 변환 완료 및 사용: obj_id=%s type=%s",
+                    obj_id, pa.get("type")
                 )
+                
         tier = infer_modification_tier(
             {
                 **(proposed or {}),
@@ -859,21 +803,6 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             fix.get("action"),
         )
 
-
-        # annotated_entities.append({
-        #     "handle": ent.get("handle") or fix.get("handle") or obj_id,
-        #     "type":   ent.get("type", ""),
-        #     "layer":  ent.get("layer", ""),
-        #     "bbox":   ent.get("bbox"),
-        #     "violation": {
-        #         "id":          fix.get("fix_id") or obj_id,
-        #         "severity":    _severity(v.get("violation_type", "")),
-        #         "rule":        v.get("legal_reference", ""),
-        #         "description": v.get("reason", ""),
-        #         "suggestion":  v.get("suggestion", ""),
-        #         "modification_tier": tier,
-        #         "auto_fix":    af,
-        #     },
         _violation_dict: dict = {
             "id":          fix.get("fix_id") or obj_id,
             "severity":    _severity(v.get("violation_type", "")),
@@ -885,6 +814,7 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         }
         if v.get("proposed_action"):
             _violation_dict["proposed_action"] = v["proposed_action"]
+            
         annotated_entities.append({
             "handle": ent.get("handle") or fix.get("handle") or obj_id,
             "type":   ent.get("type", ""),
@@ -901,14 +831,6 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         "review_domain":     domain_type,
     }
 
-    logging.info(
-        "[AgentCAD] REVIEW_RESULT → cad+ui: session=%s violations=%s pending_fixes=%s annotated=%s",
-        session_id,
-        len(violations),
-        len(pending_fixes),
-        len(annotated_entities),
-    )
-    # 실제 entity 수정은 UI→APPROVE_FIX→CAD WebSocket→DrawingPatcher (Python call_action JSON은 pending_fix/RevCloud용)
     await manager.send_to_group({"action": "REVIEW_RESULT",    "payload": payload}, "cad")
     await manager.send_to_group({"action": "REVIEW_RESULT_UI", "payload": payload}, "ui")
 
@@ -923,22 +845,14 @@ def _severity(violation_type: str) -> str:
     return "Minor"
 
 
-# ActionAgent / LLM이 proposed_fix에 이미 C# DrawingPatcher 스키마를 실은 경우 그대로 전달(색·선종류 등)
-# CREATE_ENTITY / CREATE_LINE / CREATE_CIRCLE / CREATE_POLYLINE 등 CREATE_* 접두사도 포함
 _CAD_AUTOFIX_TYPES = frozenset(
     "ATTRIBUTE LAYER TEXT_CONTENT TEXT_HEIGHT COLOR LINETYPE LINEWEIGHT "
     "DELETE MOVE ROTATE SCALE GEOMETRY BLOCK_REPLACE DYNAMIC_BLOCK_PARAM "
     "CREATE_ENTITY CREATE_LINE CREATE_CIRCLE CREATE_POLYLINE CREATE_BLOCK".split()
 )
 
-
+# ✨ [핵심 수정] proposed_action 을 받아 C#이 이해하는 auto_fix 구조로 정규화
 def _resolve_autofix_for_cad(action: str, proposed: dict) -> dict | None:
-    """
-    - 규정검토(revision) 경로: action + proposed(재질·구경 등) → _to_autofix
-    - 액션(call_action_agent) 경로: proposed 가 이미 { type, new_color, ... } 인 경우 그대로 CAD로
-    - C# System.Text.Json 은 new_color 를 JSON **숫자**로만 int?에 역직렬화 — LLM이 "1" 문자열을 주면
-      null 이 되어 색이 안 바뀜. 여기서 type / new_color 를 정규화한다.
-    """
     if isinstance(proposed, dict):
         t = str(proposed.get("type", "") or "").upper()
         if t in _CAD_AUTOFIX_TYPES:
@@ -955,10 +869,54 @@ def _resolve_autofix_for_cad(action: str, proposed: dict) -> dict | None:
 def _to_autofix(action: str, proposed: dict) -> dict | None:
     a = action.upper()
 
+    # [핵심 로직] 전선 굵기 변경 (CHANGE_CABLE_SIZE -> LAYER)
+    if a == "CHANGE_CABLE_SIZE":
+        req = str(proposed.get("required_size", "")).strip()
+        if req:
+            import re as _re
+            m = _re.search(r"(\d+(?:\.\d+)?)", req)
+            sq = m.group(1) if m else req
+            return {"type": "LAYER", "new_layer": f"Cable_{sq}SQ"}
+        return {"type": "ATTRIBUTE", "attribute_tag": "SQ", "new_value": req}
+
+    # [핵심 로직] 색상 변경 (CHANGE_COLOR -> COLOR ACI 매핑)
+    if a == "CHANGE_COLOR":
+        color_map = {"RED": 1, "빨강": 1, "YELLOW": 2, "노랑": 2, "GREEN": 3, "초록": 3,
+                     "CYAN": 4, "청록": 4, "BLUE": 5, "파랑": 5, "WHITE": 7, "흰색": 7,
+                     "BLACK": 0, "검정": 0, "BROWN": 30, "갈색": 30}
+        req_color = str(proposed.get("required_color", "")).strip().upper()
+        aci = color_map.get(req_color)
+        if aci is not None:
+            return {"type": "COLOR", "new_color": aci}
+        try:
+            return {"type": "COLOR", "new_color": int(req_color)}
+        except (ValueError, TypeError):
+            pass
+        return {"type": "ATTRIBUTE", "attribute_tag": "COLOR", "new_value": req_color}
+
+    # [핵심 로직] 차단기 용량 변경
+    if a == "CHANGE_BREAKER_CAPACITY":
+        req = str(proposed.get("required_capacity", "")).strip()
+        return {"type": "ATTRIBUTE", "attribute_tag": "CAPACITY", "new_value": req}
+
+    # [핵심 로직] 신규 도형/블록 생성
+    if a == "CREATE_ENTITY":
+        return {
+            "type": "CREATE_ENTITY",
+            "new_block_name": str(proposed.get("new_block_name", "")),
+            "base_x": proposed.get("base_x"),
+            "base_y": proposed.get("base_y"),
+            "new_start": proposed.get("new_start"),
+            "new_end": proposed.get("new_end"),
+            "new_center": proposed.get("new_center"),
+            "new_radius": proposed.get("new_radius"),
+            "new_vertices": proposed.get("new_vertices"),
+            "new_layer": str(proposed.get("new_layer", "AI_PROPOSAL"))
+        }
+
+    # ── 기타 기존 로직들 ──
     if a in ("MOVE", "MOVE_ENTITY"):
         return {"type": "MOVE", "delta_x": proposed.get("delta_x", 0.0), "delta_y": proposed.get("delta_y", 0.0)}
-    if a == "CHANGE_SIZE":
-        return {"type": "ATTRIBUTE", "attribute_tag": "SIZE", "new_value": str(proposed.get("required_size", ""))}
     if a == "REPLACE_MATERIAL":
         return {"type": "ATTRIBUTE", "attribute_tag": "MATERIAL", "new_value": str(proposed.get("required_material", ""))}
     if a == "DELETE":
@@ -968,12 +926,7 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
     if a in ("SCALE", "RESIZE"):
         sf = proposed.get("scale_factor", 1.0)
         return {"type": "SCALE", "scale_x": proposed.get("scale_x", sf), "scale_y": proposed.get("scale_y", sf)}
-    if a == "COLOR" and proposed.get("new_color") is not None:
-        try:
-            return {"type": "COLOR", "new_color": int(proposed.get("new_color"))}
-        except (TypeError, ValueError):
-            return None
-    # 1단계(속성) — LLM이 auto_fix.type 을 누락하고 action+필드만 줄 때 대비
+    
     if a in ("TEXT_CONTENT", "CHANGE_TEXT", "SET_TEXT", "MTEXT"):
         nt = proposed.get("new_text") or proposed.get("text") or proposed.get("value")
         if nt is None:
@@ -991,9 +944,10 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
             return {"type": "LINEWEIGHT", "new_lineweight": float(proposed.get("new_lineweight"))}
         except (TypeError, ValueError):
             return None
-    # auto_fix.type 미기입 + new_text 만 있는 JSON
+            
     if proposed.get("new_text") is not None:
         return {"type": "TEXT_CONTENT", "new_text": str(proposed["new_text"])}
+        
     if a in ("BLOCK_REPLACE",) and proposed.get("new_block_name"):
         return {
             "type": "BLOCK_REPLACE",
@@ -1006,50 +960,11 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
             "param_value": str(proposed.get("param_value", proposed.get("value", ""))),
         }
 
-    # ── 전기 도메인 revision 액션 ─────────────────────────────────────
-    # CHANGE_CABLE_SIZE: 전선 굵기 변경 → 레이어명으로 표현 (Cable_XSQ 규칙)
-    if a == "CHANGE_CABLE_SIZE":
-        req = str(proposed.get("required_size", "")).strip()
-        if req:
-            # "4.0SQ", "4.0 SQ", "4.0sqmm" → "Cable_4.0SQ"
-            import re as _re
-            m = _re.search(r"(\d+(?:\.\d+)?)", req)
-            sq = m.group(1) if m else req
-            return {"type": "LAYER", "new_layer": f"Cable_{sq}SQ"}
-        return {"type": "ATTRIBUTE", "attribute_tag": "SQ", "new_value": req}
-
-    # CHANGE_COLOR: 전선 상색(R/S/T/N/PE) 등 색상 변경 → ACI 인덱스
-    if a == "CHANGE_COLOR":
-        color_map = {"RED": 1, "빨강": 1, "YELLOW": 2, "노랑": 2, "GREEN": 3, "초록": 3,
-                     "CYAN": 4, "청록": 4, "BLUE": 5, "파랑": 5, "WHITE": 7, "흰색": 7,
-                     "BLACK": 0, "검정": 0, "BROWN": 30, "갈색": 30}
-        req_color = str(proposed.get("required_color", "")).strip().upper()
-        aci = color_map.get(req_color)
-        if aci is not None:
-            return {"type": "COLOR", "new_color": aci}
-        try:
-            return {"type": "COLOR", "new_color": int(req_color)}
-        except (ValueError, TypeError):
-            pass
-        return {"type": "ATTRIBUTE", "attribute_tag": "COLOR", "new_value": req_color}
-
-    # CHANGE_BREAKER_CAPACITY: 차단기 용량 → 블록 속성값 변경
-    if a == "CHANGE_BREAKER_CAPACITY":
-        req = str(proposed.get("required_capacity", "")).strip()
-        return {"type": "ATTRIBUTE", "attribute_tag": "CAPACITY", "new_value": req}
-
-    # CHANGE_CONDUIT_SIZE: 전선관 크기 → 블록 속성값 변경
-    if a == "CHANGE_CONDUIT_SIZE":
-        req = str(proposed.get("required_size", "")).strip()
-        return {"type": "ATTRIBUTE", "attribute_tag": "SIZE", "new_value": req}
-
-    # UPDATE_ATTRIBUTE: 속성값 직접 변경
     if a == "UPDATE_ATTRIBUTE":
         tag = str(proposed.get("attribute_tag", "VALUE")).strip()
         val = str(proposed.get("new_value", proposed.get("required_value", ""))).strip()
         return {"type": "ATTRIBUTE", "attribute_tag": tag, "new_value": val}
 
-    # MANUAL_REVIEW: 자동 수정 불가 — None 반환
     if a == "MANUAL_REVIEW":
         return None
 
