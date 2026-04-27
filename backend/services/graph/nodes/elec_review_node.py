@@ -1,6 +1,6 @@
 """
 File    : backend/services/graph/nodes/elec_review_node.py
-Author  : 송주엽
+Author  : 송주엽, 김지우
 Create  : 2026-04-15
 Description : 전기 도메인 LangGraph 노드.
               AgentState를 입력받아 매핑 → tool 선택 → 서브 에이전트 실행 후
@@ -13,6 +13,7 @@ Modification History :
                             QueryAgent 결과 → LawReference 변환 추가
     - 2026-04-19 (김지우) : cad_info 툴 실행 결과 데이터 포맷팅 보강
     - 2026-04-23 : pending_fixes 는 있는데 violations 가 비는 경우(경로 불일치) → 합성 ViolationItem 으로 정합
+    - 2026-04-28 : [환각 방지] 도메인 필터링 및 유령 텍스트 제거 (GIGO 원천 차단), 디버그 로깅 강화
 """
 
 from __future__ import annotations
@@ -226,8 +227,6 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
 
     raw_layout = "{}"
     if has_drawing and intent != "answer":
-        # Review 또는 Action인 경우에만 도면 데이터 준비
-        # (Bug 5 fix 포함)
         context_mode = drawing_data.get("context_mode")
         focus_entities = (drawing_data.get("focus_extraction") or {}).get("entities")
 
@@ -253,7 +252,6 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
     if has_drawing and intent in ("review", "fix_suggestion"):
         import asyncio as _asyncio
 
-        # [최적화] execute_async: rule 매핑 → LLM 배치 병렬 폴백 (미분류 항목만)
         _mapper = MappingAgent.get_instance(org_id=org_id)
 
         mapping_result, obj_mappings = await _asyncio.gather(
@@ -271,6 +269,69 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
         context["object_mapping"]  = obj_mappings
+        
+        # ── [환각 방지] 도메인 필터링 및 유령 텍스트 물리적 제거 ──
+        domain_tags = mapping_result.get("domain_tags", {})
+        all_elements = drawing_data.get("entities", [])
+        current_domain = "elec"
+        filtered = []
+        
+        for el in all_elements:
+            etype = str(el.get("type", "")).upper()
+            
+            # [핵심] 유령 텍스트 제거 (내용이 공백인 TEXT/MTEXT 삭제)
+            if etype in ("TEXT", "MTEXT"):
+                txt = str(el.get("text") or el.get("attributes", {}).get("TEXT") or "").strip()
+                if not txt:
+                    continue  # 내용 없는 텍스트는 필터링(제외)
+            
+            # [추가] 노이즈 필터링: 전용 레이어가 아니고 속성도 없는데 길이가 너무 짧은 선은 무시
+            if etype == "LINE":
+                length = float(el.get("length") or 0)
+                attrs = el.get("attributes", {})
+                has_elec_attr = any(attrs.get(k) for k in ("sq", "voltage", "ampere", "capacity"))
+                
+                # 길이가 100mm 미만이고 전기 속성이 전혀 없는 단순 선은 노이즈로 간주
+                if length < 100 and not has_elec_attr:
+                    continue
+            
+            ly = str(el.get("layer", "")).upper()
+            bn = str(el.get("block_name") or el.get("name", "")).upper()
+            tag = domain_tags.get(ly) or domain_tags.get(bn)
+            
+            # 전기(elec), 공통(common)이거나, 매핑되지 않아 태그가 없는 경우만 포함
+            if tag is None or tag == current_domain or tag == "common":
+                filtered.append(el)
+        
+        if len(filtered) < len(all_elements):
+            drawing_data["entities"] = filtered
+            # LLM에 전달할 레이아웃 데이터도 필터링된 결과로 갱신
+            context["raw_layout_data"] = json.dumps(drawing_data, ensure_ascii=False)
+            print(f"[ElectricNode FILTER] 도메인 필터링 완료: {len(all_elements)}건 -> {len(filtered)}건 (타 도메인 및 유령텍스트 제외)")
+
+        # ── [디버그] 필터링이 완료된 깨끗한 엔티티 저장 (눈으로 확인용) ──
+        try:
+            import os
+            debug_dir = r"C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\SKN23-FINAL\SKN23-FINAL-2TEAM\backend\services\agents\elec"
+            os.makedirs(debug_dir, exist_ok=True)  # 폴더가 없으면 안전하게 생성
+            debug_file = os.path.join(debug_dir, "debug_entities.json")
+            
+            debug_data = {
+                "summary": {
+                    "total_raw": len(all_elements),
+                    "filtered_clean": len(filtered),
+                    "timestamp_unix": t0
+                },
+                "clean_entities": filtered
+            }
+            
+            with open(debug_file, "w", encoding="utf-8") as f:
+                json.dump(debug_data, f, ensure_ascii=False, indent=2)
+            print(f"[ElectricNode DEBUG] 환각 방지 필터링 완료된 엔티티 저장: {debug_file}")
+        except Exception as e:
+            print(f"[ElectricNode DEBUG] 파일 저장 실패: {e}")
+        # ──────────────────────────────────────────────────────────────────
+
         lap_t = _lap("3+4b. 이름/위치 매핑 병렬", lap_t)
 
         auto_cnt = sum(1 for m in obj_mappings if m.get("method") == "auto")
@@ -281,7 +342,6 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
 
     elif has_drawing and intent == "action":
         # ── Fast Path: action 명령은 매핑 전체 스킵 (MappingAgent LLM 호출 없음) ──
-        # ActionAgent는 raw entities + handle만으로 동작 가능 (mapping_table 불필요)
         context["mapping_table"]   = {}
         context["style_map"]       = {}
         context["entity_type_map"] = {}
@@ -303,7 +363,6 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
     )
     lap_t = _lap("5. LLM 도구 선택", lap_t)
 
-    # LLM이 도구 없이 텍스트로 직접 응답한 경우 → 그대로 반환 (일반 대화·answer에 적합)
     if isinstance(tool_calls, str) and tool_calls.strip():
         logging.info(
             "[ElectricDebug] direct text answer (no tool) intent=%s chars=%s",
@@ -345,10 +404,6 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
 # ── 시스템 프롬프트 ──────────────────────────────────────────────────────────
 
 def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
-    """
-    현재 도면 상태 + 매핑된 설비 목록 + 수정 대기 항목 + 대화 메모리를 포함한
-    전기 에이전트 시스템 프롬프트를 생성합니다.
-    """
     drawing_loaded = context.get("drawing_loaded", False)
     is_mapped      = context.get("is_mapped", False)
     pending        = context.get("pending_fixes") or []
@@ -359,7 +414,6 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
     mapping_status = "매핑 완료"   if is_mapped      else "매핑 미완료"
     pending_status = f"수정 대기 {len(pending)}건" if pending else "수정 대기 없음"
 
-    # 설비 목록 요약 (최대 10개) — LLM이 target_id를 올바르게 선택할 수 있도록
     equipment_hint = ""
     if drawing_loaded and term_map:
         sample = list(term_map.items())[:10]
@@ -367,7 +421,6 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         more   = f"\n  ... 외 {len(term_map) - 10}건" if len(term_map) > 10 else ""
         equipment_hint = f"\n\n[도면 설비 목록 (매핑 후, 최대 10건)]\n{lines}{more}"
 
-    # 수정 대기 항목 요약 — LLM이 action tool 필요성 판단
     pending_hint = ""
     if pending:
         lines = "\n".join(
@@ -403,7 +456,7 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
     )
 
     return (
-        f"당신은 20년 경력의 기계설비/전기 전문 엔지니어 AI 에이전트입니다.\n"
+        f"당신은 20년 경력의 전기 전문 엔지니어 AI 에이전트입니다.\n"
         f"{intent_line}\n"
         f"현재 상태: {drawing_status} | {mapping_status} | {pending_status}"
         f"{drawing_id_hint}"
@@ -415,17 +468,17 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"반드시 올바른 JSON 형식을 유지해주세요."
         f"- call_query_agent  : 시방서·규정·기준 정보 조회 요청\n"
         f"- call_review_agent : 도면 검토 및 위반사항 분석 요청\n"
-        f"  ※ target_id: 설비 id 하나, 또는 'ALL'. 사용자가 드로잉에서 객쳐만 골랐으면 "
+        f"  ※ target_id: 설비 id 하나, 또는 'ALL'. 사용자가 드로잉에서 객체만 골랐으면 "
         f"컨텍스트의 raw_layout_data가 그 엔티티만 담는 경우가 있으니 ALL로 둬도 그 범위만 검토됨.\n"
-        f"- call_action_agent : 수정 지시 실행. 사용자가 원본 도면을 '수정', '변경', '교체', '옮기기' 등을 요청하면 즉시 이 도구를 사용하여 수정 명령을 생성하세요.\n"
-        f"  * 중요: 현재 선택된 객체({len(context.get('active_object_ids') or [])}개)가 있다면 이 도구를 사용하여 즉시 수정을 판단하세요.\n\n"
+        f"- call_action_agent : 수정 지시 실행. 사용자가 원본 도면을 '수정', '변경', '교체', '옮기기', '그리기', '추가하기' 등을 요청하면 즉시 이 도구를 사용하여 수정/생성 명령을 생성하세요.\n"
+        f"  * 중요: 현재 선택된 객체({len(context.get('active_object_ids') or [])}개)가 있다면 이 도구를 사용하여 즉시 처리하세요.\n\n"
         f"[답변 형식] 도구 없이 직접 답할 때는 마크다운(### 소제목, - 글머리, **강조**)으로, "
         f"조항을 `---` 한 줄로만 이어 붙이지 말고 소제목·목록으로 구분하세요.\n\n"
         f"반드시 하나의 도구를 선택하세요."
     )
 
 
-# ── RAG/직접응답 출처 (사용자 답변·API 메타) — 본문 끝은 한 줄 요약으로 유지
+# ── RAG/직접응답 출처 (사용자 답변·API 메타) ────────────────────────────────
 
 def _chunk_to_meta_row(r: dict) -> dict[str, Any]:
     src = (r.get("source") or "permanent") or "permanent"
@@ -441,9 +494,7 @@ def _chunk_to_meta_row(r: dict) -> dict[str, Any]:
 
 
 def _citation_line_from_rows(rows: list[dict], *, max_show: int = 3) -> str:
-    """채팅에 붙이는 [출처] 한 줄: 문서명#청크, 최대 max_show + 건수."""
-    if not rows:
-        return ""
+    if not rows: return ""
     show = rows[:max_show]
     parts: list[str] = []
     for m in show:
@@ -455,13 +506,11 @@ def _citation_line_from_rows(rows: list[dict], *, max_show: int = 3) -> str:
 
 
 def _retrieval_block_compact(meta_rows: list[dict]) -> dict[str, Any]:
-    """DB/response_meta — 긴 store 설명·전체 chunk 나열 대신 요약+소량 refs."""
     n = len(meta_rows)
     first = meta_rows[:4]
     return {
         "n_chunks": n,
-        "summary": _citation_line_from_rows(meta_rows, max_show=3)
-        + (f" (총{n}건)" if n else ""),
+        "summary": _citation_line_from_rows(meta_rows, max_show=3) + (f" (총{n}건)" if n else ""),
         "refs": [
             {
                 "doc": m.get("doc_name", "")[:80],
@@ -474,7 +523,6 @@ def _retrieval_block_compact(meta_rows: list[dict]) -> dict[str, Any]:
 
 
 def _format_rag_footer(rows: list[dict], *, n_chunks: int) -> str:
-    """RAG(시방 질의) 응답 끝 — 짧은 출처 한 줄."""
     if n_chunks <= 0:
         return "\n\n---\n[출처] RAG: 일치 시방 청크 없음(요약/직답일 수 있음)."
     line = _citation_line_from_rows(rows, max_show=3).strip()
@@ -495,12 +543,8 @@ def _format_review_rag_footer(rag_refs: list[Any]) -> str:
 
 
 def _lines_to_bullet_block(p: str) -> str:
-    """
-    시방 한 덩어리: 줄 앞 (1)·마.·- 항목 등을 마크다운 리스트/강조로 맞춤.
-    """
     p = p.strip()
-    if not p:
-        return p
+    if not p: return p
     lines = re.split(r"\r?\n", p)
     out: list[str] = []
     for line in lines:
@@ -539,58 +583,36 @@ def _lines_to_bullet_block(p: str) -> str:
 
 
 def _spec_text_to_readable_markdown(s: str) -> str:
-    """
-    `---` 로 이어 붙은 시방/규정 덩어리 → 제목(###)+목록/문단.
-    (LLM 직답·청크 본문 공통)
-    """
-    if not s or not s.strip():
-        return s
+    if not s or not s.strip(): return s
     s = s.strip()
     parts = re.split(r"(?:\r?\n)\s*---\s*(?:\r?\n)?|\n\s*---\s*\n|\s+---\s+|\n---\n", s)
     parts = [p.strip() for p in parts if p.strip()]
-    if not parts:
-        return s
-    if len(parts) == 1:
-        return _lines_to_bullet_block(parts[0])
+    if not parts: return s
+    if len(parts) == 1: return _lines_to_bullet_block(parts[0])
     blocks: list[str] = [f"### {i} · 요약\n\n{_lines_to_bullet_block(p)}" for i, p in enumerate(parts, 1)]
     return "\n\n".join(blocks)
 
 
 def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 5) -> str:
-    """RAG 청크 리스트 → 제목(####)+본문(가독성 정리)."""
     out_parts: list[str] = []
     n = 0
     for r in chunks:
-        if not isinstance(r, dict):
-            continue
+        if not isinstance(r, dict): continue
         content = (r.get("content") or "").strip()
-        if not content:
-            continue
+        if not content: continue
         n += 1
-        if n > max_chunks:
-            break
+        if n > max_chunks: break
         name = (r.get("doc_name") or f"시방 발췌 {n}").strip()
-        if len(name) > 100:
-            name = name[:97] + "…"
-        inner = (
-            _spec_text_to_readable_markdown(content) if ("---" in content) else _lines_to_bullet_block(content)
-        )
+        if len(name) > 100: name = name[:97] + "…"
+        inner = _spec_text_to_readable_markdown(content) if ("---" in content) else _lines_to_bullet_block(content)
         out_parts.append(f"#### {name}\n\n{inner}")
-    if not out_parts:
-        return "관련 시방 조항을 찾지 못했습니다."
+    if not out_parts: return "관련 시방 조항을 찾지 못했습니다."
     return "\n\n".join(out_parts)
 
 
 # ── AgentState 변환 ──────────────────────────────────────────────────────────
 
 async def _format_state(state: AgentState, workflow_results: list) -> AgentState:
-    """
-    WorkflowHandler 결과를 AgentState 필수 키로 변환합니다.
-
-    반환 AgentState 변경 키:
-      review_result, current_step, assistant_response,
-      retrieved_laws, pending_fixes
-    """
     violations: list[ViolationItem]   = []
     suggestions: list[str]            = []
     pending_fixes: list[PendingFix]   = []
@@ -715,11 +737,25 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
         "final_message":   final_message,
     }
 
+    # ── [디버그] 최종 분석 결과 저장 (눈으로 확인용) ────────────────────
+    try:
+        import os
+        debug_dir = r"C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\SKN23-FINAL\SKN23-FINAL-2TEAM\backend\services\agents\elec"
+        os.makedirs(debug_dir, exist_ok=True)
+        debug_res_file = os.path.join(debug_dir, "debug_review_result.json")
+        
+        with open(debug_res_file, "w", encoding="utf-8") as f:
+            json.dump(review_result, f, ensure_ascii=False, indent=2)
+        print(f"[ElectricNode DEBUG] AI 최종 분석 결과를 저장했습니다: {debug_res_file}")
+    except Exception as e:
+        print(f"[ElectricNode DEBUG] 분석 결과 파일 저장 실패: {e}")
+    # ──────────────────────────────────────────────────────────────────
+
     return {
         **state,
         "review_result":      review_result,
         "current_step":       current_step,
-        "assistant_response": final_message,   # ← memory_summary_node 가 recent_chat 에 저장
+        "assistant_response": final_message,
         "retrieved_laws":     retrieved_laws,
         "pending_fixes":      pending_fixes,
         "response_meta":      response_meta,
@@ -729,7 +765,6 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
 # ── 변환 헬퍼 ────────────────────────────────────────────────────────────────
 
 def _to_law_references(query_result: list[dict]) -> list[LawReference]:
-    """QueryAgent 반환값 → AgentState LawReference 형식 변환"""
     refs: list[LawReference] = []
     for r in query_result:
         rid = r.get("id")
@@ -748,11 +783,9 @@ def _to_law_references(query_result: list[dict]) -> list[LawReference]:
 
 
 def _violations_from_items(items: list) -> list[ViolationItem]:
-    """ReportAgent items → AgentState ViolationItem 형식 변환"""
     out: list[ViolationItem] = []
     for item in items:
         req = item.get("required_value")
-        # equipment_id가 태그명일 수 있으므로, handle 정보를 우선적으로 object_id에 할당
         obj_id = str(item.get("handle") or item.get("equipment_id") or "")
         row: dict = {
             "object_id":       obj_id,
@@ -767,17 +800,15 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
         }
         pa = item.get("proposed_action")
         if isinstance(pa, dict) and pa:
-            row["proposed_action"] = pa  # TypedDict 외 extra key — 런타임 정상
-        out.append(row)  # type: ignore[arg-type]
+            row["proposed_action"] = pa 
+        out.append(row)
     return out
 
 
 def _violations_from_pending_fixes(pending: list) -> list[ViolationItem]:
-    """수정 대기(pending_fixes)만 있고 Report violations 가 비는 경우 UI/CAD·로그 정합용."""
     out: list[ViolationItem] = []
     for f in pending or []:
-        if not isinstance(f, dict):
-            continue
+        if not isinstance(f, dict): continue
         eid = str(f.get("equipment_id") or "")
         vtype = str(f.get("violation_type") or "")
         desc = str(f.get("description") or "")
@@ -793,32 +824,20 @@ def _violations_from_pending_fixes(pending: list) -> list[ViolationItem]:
     return out
 
 
-def _ref_chunk_id_for_violation(
-    violation: dict,
-    laws: list[LawReference],
-) -> int | None:
+def _ref_chunk_id_for_violation(violation: dict, laws: list[LawReference]) -> int | None:
     ref = (violation.get("reference_rule") or "").strip()
-    if not ref:
-        return None
+    if not ref: return None
     for law in laws or []:
         lr = (law.get("legal_reference") or "").strip()
-        if not lr or (lr not in ref and ref not in lr):
-            continue
+        if not lr or (lr not in ref and ref not in lr): continue
         dcid = law.get("document_chunk_id")
-        if isinstance(dcid, int):
-            return dcid
+        if isinstance(dcid, int): return dcid
         ck = law.get("chunk_id")
-        if isinstance(ck, str) and ck.isdigit():
-            return int(ck)
+        if isinstance(ck, str) and ck.isdigit(): return int(ck)
     return None
 
 
-def _build_pending_fixes(
-    fixes: list,
-    violation_items: list,
-    retrieved_laws: list[LawReference] | None = None,
-) -> list[PendingFix]:
-    """RevisionAgent fixes → AgentState PendingFix 형식 변환 (HITL용)"""
+def _build_pending_fixes(fixes: list, violation_items: list, retrieved_laws: list[LawReference] | None = None) -> list[PendingFix]:
     laws = retrieved_laws or []
     violation_map = {item.get("equipment_id"): item for item in violation_items}
     result: list[PendingFix] = []
@@ -833,9 +852,7 @@ def _build_pending_fixes(
             "equipment_id":   eq_id,
             "violation_type": str(violation.get("violation_type", "")),
             "action":         str(action.value if hasattr(action, "value") else action),
-            "description":    str(
-                violation.get("description", "") or violation.get("reason", "") or proposed.get("reason", "")
-            ),
+            "description":    str(violation.get("description", "") or violation.get("reason", "") or proposed.get("reason", "")),
             "proposed_fix":   proposed,
         }
         if ref_cid is not None:
@@ -847,14 +864,7 @@ def _build_pending_fixes(
 # ── 2차 LLM 매핑 (규칙 기반 미처리 항목) ────────────────────────────────────
 
 async def _llm_map_unmapped(unmapped: list[str]) -> dict[str, str]:
-    """
-    규칙 기반 1차 매핑에서 처리하지 못한 레이어·블록명을
-    LLM이 전기 전문 용어(한국어)로 변환합니다.
-    response_format=json_object 으로 마크다운 코드블록 감싸기를 방지합니다.
-    """
-    if not unmapped:
-        return {}
-
+    if not unmapped: return {}
     names_str = "\n".join(f"- {n}" for n in unmapped)
     messages = [
         {
@@ -867,10 +877,7 @@ async def _llm_map_unmapped(unmapped: list[str]) -> dict[str, str]:
                 "예: {\"P-PIPE\": \"전기\", \"E-SYM\": \"전기 심볼\"}"
             ),
         },
-        {
-            "role": "user",
-            "content": f"다음 항목들을 전기 전문 용어로 변환해주세요:\n{names_str}",
-        },
+        {"role": "user", "content": f"다음 항목들을 전기 전문 용어로 변환해주세요:\n{names_str}"},
     ]
     try:
         result = await llm_service.generate_answer(
@@ -887,33 +894,17 @@ async def _llm_map_unmapped(unmapped: list[str]) -> dict[str, str]:
     return {}
 
 
-def _make_fallback_call(
-    message: str,
-    has_drawing: bool = False,
-    intent: str = "answer",
-    active_ids: list[str] | None = None,
-) -> dict:
-    """LLM이 tool을 선택하지 않을 경우 fallback.
-    - intent=answer: 시방/일반 질의(call_query) — 도면이 있어도 전수 검토로 끌고 가지 않음
-    - intent=review + 도면: call_review. layout은 위에서 active_ids에 맞게 이미 축소됨.
-      target_id: 선택 1개면 해당 handle(또는 id), 0/복수면 ALL(복수 시 본문은 선택 엔티티만 포함).
-    - 그 외(도면만, review 외): query 우선(안전)
-    """
+def _make_fallback_call(message: str, has_drawing: bool = False, intent: str = "answer", active_ids: list[str] | None = None) -> dict:
     ids = [str(x) for x in (active_ids or []) if x]
     if intent == "answer":
         return {
             "function": {
                 "name": "call_query_agent",
-                "arguments": json.dumps(
-                    {"query": message or "전기 시방/규정 질의"}, ensure_ascii=False
-                ),
+                "arguments": json.dumps({"query": message or "전기 시방/규정 질의"}, ensure_ascii=False),
             }
         }
     if has_drawing and intent == "review":
-        if len(ids) == 1:
-            tid = ids[0]
-        else:
-            tid = "ALL"
+        tid = ids[0] if len(ids) == 1 else "ALL"
         return {
             "function": {
                 "name": "call_review_agent",
@@ -930,9 +921,7 @@ def _make_fallback_call(
     return {
         "function": {
             "name": "call_query_agent",
-            "arguments": json.dumps(
-                {"query": message or "전기 규정 검토"}, ensure_ascii=False
-            ),
+            "arguments": json.dumps({"query": message or "전기 규정 검토"}, ensure_ascii=False),
         }
     }
 
@@ -940,7 +929,6 @@ def _make_fallback_call(
 # ── ActionAgent 결과 변환 헬퍼 ───────────────────────────────────────────────
 
 def _violations_from_action_fixes(fixes: list) -> list[ViolationItem]:
-    """ActionAgent LLM 분석 결과 → ViolationItem 형식 변환"""
     return [
         {
             "object_id":       f.get("handle", ""),
@@ -956,7 +944,6 @@ def _violations_from_action_fixes(fixes: list) -> list[ViolationItem]:
 
 
 def _pending_from_action_fixes(fixes: list) -> list[PendingFix]:
-    """ActionAgent LLM 분석 결과 → PendingFix 형식 변환"""
     return [
         {
             "fix_id":         str(uuid.uuid4()),

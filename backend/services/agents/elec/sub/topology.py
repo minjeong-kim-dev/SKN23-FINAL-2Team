@@ -31,7 +31,7 @@ _log = logging.getLogger(__name__)
 
 _CONN_TOL = 50.0
 _BLOCK_CONN_TOL_MUL = 3
-_MAX_LINES = 2000
+_MAX_LINES = 5000
 
 _LINE_RAW  = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
 _BLOCK_RAW = frozenset({"INSERT", "BLOCK"})
