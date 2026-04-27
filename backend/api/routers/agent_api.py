@@ -60,6 +60,20 @@ from backend.services.llm_service import generate_answer
 router = APIRouter()
 agent_service = AgentService()
 
+# DomainClassifier 모듈 레벨 싱글톤 (매 요청마다 joblib.load 방지)
+try:
+    from backend.services.agents.common.domain_classifier.classifier import DomainClassifier as _DC
+    _domain_classifier: "_DC | None" = _DC()
+    if not _domain_classifier.is_loaded:
+        _domain_classifier = None
+        logging.warning("[agent_api] DomainClassifier 로드 실패 — 조기 분류 비활성화")
+except Exception as _dc_err:
+    _domain_classifier = None
+    logging.warning("[agent_api] DomainClassifier import 실패: %s", _dc_err)
+
+# 도메인 코드 → 한글 (DOMAIN_MISMATCH 메시지·로그용)
+_DOMAIN_KR = {"arch": "건축", "elec": "전기", "fire": "소방", "pipe": "배관"}
+
 class AgentReviewRequest(BaseModel):
     session_id: str
     cad_cache_id: Optional[str] = None
@@ -224,6 +238,57 @@ async def start_agent_review(
             "ui",
         )
 
+        # ── 도메인 조기 검사 (LangGraph 시작 전) ─────────────────────────────
+        # skip_classification=True 이면 사용자가 이미 확인한 것 → 검사 생략
+        if not body.skip_classification:
+            try:
+                _cad_data = await cad_service.get_drawing_data(cad_cache_id)
+                _entities = (
+                    (_cad_data.get("entities") or _cad_data.get("elements") or [])
+                    if _cad_data else []
+                )
+                if _entities:
+                    if _domain_classifier is not None:
+                        _proba = _domain_classifier.predict_proba(_cad_data)
+                        _pred  = max(_proba, key=_proba.get)
+                        _pred_p = _proba.get(_pred, 0.0)
+                        _user_p = _proba.get(body.domain, 0.0)
+
+                        if _pred != body.domain and (_pred_p - _user_p) > 0.50:
+                            _pred_kr = _DOMAIN_KR.get(_pred, _pred)
+                            _user_kr = _DOMAIN_KR.get(body.domain, body.domain)
+                            await manager.send_to_group(
+                                {
+                                    "action": "DOMAIN_MISMATCH",
+                                    "session_id": body.session_id,
+                                    "payload": {
+                                        "predicted_domain": _pred,
+                                        "predicted_domain_kr": _pred_kr,
+                                        "original_domain": body.domain,
+                                        "original_domain_kr": _user_kr,
+                                        "probabilities": _proba,
+                                        "message": (
+                                            f"{_pred_kr} 도면으로 예측됩니다. "
+                                            "계속 진행하시겠습니까?"
+                                        ),
+                                    },
+                                },
+                                "ui",
+                            )
+                            logging.info(
+                                "[agent/start] 도메인 불일치 조기 감지 — "
+                                "user=%s(%.2f) pred=%s(%.2f) diff=%.2f → LangGraph 미시작",
+                                body.domain, _user_p, _pred, _pred_p, _pred_p - _user_p,
+                            )
+                            return AgentReviewResponse(
+                                status="DOMAIN_MISMATCH",
+                                job_id="",
+                                message=f"{_pred_kr} 도면으로 예측됩니다.",
+                            )
+            except Exception as _clf_err:
+                logging.warning("[agent/start] 조기 분류 실패 (무시): %s", _clf_err)
+        # ─────────────────────────────────────────────────────────────────────
+
         background_tasks.add_task(
             run_agent_background_task,
             session_id=body.session_id,
@@ -244,9 +309,6 @@ async def start_agent_review(
     except Exception as exc:
         logging.exception("[/agent/start] 예기치 않은 오류")
         raise HTTPException(status_code=500, detail=str(exc))
-
-
-_DOMAIN_KR = {"arch": "건축", "elec": "전기", "fire": "소방", "pipe": "배관"}
 
 
 async def _send_progress(session_id: str, step: str, message: str):
@@ -345,37 +407,9 @@ async def run_agent_background_task(
                 )
                 return  # 도면 없이 에이전트 실행 불가
 
-            # ── 도메인 분류기 로직 ──
-            if not skip_classification and runtime_drawing_data and entities:
-                try:
-                    from backend.services.agents.common.domain_classifier.classifier import DomainClassifier
-                    clf = DomainClassifier()
-                    if clf.is_loaded:
-                        probabilities = clf.predict_proba(runtime_drawing_data)
-                        predicted_domain = max(probabilities, key=probabilities.get)
-                        predicted_prob = probabilities.get(predicted_domain, 0.0)
-                        user_prob = probabilities.get(domain, 0.0)
-
-                        if predicted_domain != domain and predicted_prob > user_prob:
-                            predicted_kr = _DOMAIN_KR.get(predicted_domain, predicted_domain)
-                            user_kr = _DOMAIN_KR.get(domain, domain)
-                            await manager.send_to_group(
-                                {
-                                    "action": "DOMAIN_MISMATCH",
-                                    "session_id": session_id,
-                                    "payload": {
-                                        "predicted_domain": predicted_domain,
-                                        "predicted_domain_kr": predicted_kr,
-                                        "original_domain": domain,
-                                        "original_domain_kr": user_kr,
-                                        "probabilities": probabilities,
-                                        "message": f"{predicted_kr} 도면으로 예측됩니다. 계속 진행하시겠습니까?",
-                                    },
-                                },
-                                "ui",
-                            )
-                except Exception as clf_err:
-                    logging.warning(f"[DomainClassifier] 분류 실패 (무시하고 계속): {clf_err}")
+            if entities:
+                sample = entities[0]
+                print(f"[Agent DEBUG] entity sample: type={sample.get('type')}, layer={sample.get('layer')}, keys={list(sample.keys())[:8]}")
 
             if user_request and _persist:
                 message_id = await append_chat_message(

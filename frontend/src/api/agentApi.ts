@@ -29,7 +29,7 @@ export interface AgentReviewRequest {
 }
 
 export interface AgentReviewResponse {
-  status: "SUCCESS" | "ERROR";
+  status: "SUCCESS" | "ERROR" | "DOMAIN_MISMATCH";
   jobId: string;
   message: string;
 }
@@ -93,7 +93,10 @@ export const agentApi = {
   confirmReview: async (
     payload: AgentReviewRequest,
   ): Promise<AgentReviewResponse> => {
-    return agentApi.startReview({ ...payload, skipClassification: true } as any);
+    return agentApi.startReview({
+      ...payload,
+      skipClassification: true,
+    } as any);
   },
 
   /** 사용자가 승인한 수정 사항을 DB에 영구 저장 */
@@ -142,4 +145,3 @@ export const agentApi = {
     }
   },
 };
-
