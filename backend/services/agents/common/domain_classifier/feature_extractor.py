@@ -8,7 +8,7 @@ Description :
     CAD JSON → 도메인 분류용 피처 벡터 변환기.
     구조적·기하적 특성만 사용해 언어 독립적 분류 달성.
 
-    피처 구성 (총 87차원):
+    피처 구성 (총 94차원):
         [A] 엔티티 타입 비율       12차원
         [B] 엔티티 존재 여부        4차원
         [C] 파생 엔티티 비율        4차원
@@ -31,6 +31,9 @@ Description :
         [T] 기하 교호작용 비율      2차원
         [U] 엔티티 색상 시그니처    3차원  ← 신규 (소방=빨강/전기=노랑/배관=청록)
         [V] 블록·해치 비율          2차원  ← 신규
+        [W] 소프트 블록 키워드 매칭 3차원  ← 신규 (arch↔fire, pipe↔elec 분류 개선)
+        [X] 레이어명 키워드 매칭    3차원  ← 신규
+        [Y] 긴 선분 비율            1차원  ← 신규
 
 Modification History :
     2026-04-21 | 김다빈 | 최초 작성
@@ -43,6 +46,10 @@ Modification History :
                           [G] korean_ratio 제거, [H] AIA 6개 → 구조 패턴 4개 교체,
                           [I][J] entity_count 필드 → Counter 기반 수정,
                           [U][V] 신규 그룹 추가
+    2026-04-27 | 김다빈 | 분류 성능 개선 (87→94차원) [W][X][Y] 추가
+                          [W] 소프트 블록 키워드 매칭 (3),
+                          [X] 레이어명 키워드 매칭 (3),
+                          [Y] 긴 선분 비율 (1)
 """
 
 import math
@@ -66,6 +73,31 @@ UNIT_LIST: list[str] = ["mm", "inch", "m", "unknown"]
 _RED_COLORS    = frozenset((1, 10, 14))   # 소방 관행
 _YELLOW_COLORS = frozenset((2, 50))       # 전기 관행
 _CYAN_COLORS   = frozenset((4,))          # 배관 주배관 관행
+
+# ── 도메인별 블록명 키워드 (소프트 매칭용) ─────────────────────────────────
+_FIRE_BLOCK_KW: frozenset[str] = frozenset(k.upper() for k in (
+    "감지기", "DETECTOR", "스프링클러", "SPRINKLER", "소화기", "EXTINGUISHER",
+    "소화전", "HYDRANT", "FD", "연기", "SMOKE", "방화댐퍼",
+))
+_ELEC_BLOCK_KW: frozenset[str] = frozenset(k.upper() for k in (
+    "분전반", "PANEL", "차단기", "BREAKER", "콘센트", "OUTLET",
+    "스위치", "SWITCH", "전등", "LAMP", "형광등", "조명",
+))
+_PIPE_BLOCK_KW: frozenset[str] = frozenset(k.upper() for k in (
+    "밸브", "VALVE", "펌프", "PUMP", "플랜지", "FLANGE",
+    "트랩", "TRAP", "스트레이너", "STRAINER",
+))
+
+# ── 도메인별 레이어명 키워드 ───────────────────────────────────────────────
+_FIRE_LAYER_KW: tuple[str, ...] = (
+    "소방", "FIRE", "SP-", "SP_", "SPRK", "FHC", "FD-", "FD_", "감지",
+)
+_ELEC_LAYER_KW: tuple[str, ...] = (
+    "전기", "ELEC", "EL-", "EL_", "LIGHT", "POWER", "PWR", "LT-", "LT_",
+)
+_PIPE_LAYER_KW: tuple[str, ...] = (
+    "배관", "PIPE", "PLMB", "MECH", "HVAC", "WAT-", "WS-", "GAS-",
+)
 
 
 # ── 피처 메타 ───────────────────────────────────────────────────────────────
@@ -122,11 +154,17 @@ _FEATURE_NAMES: list[str] = [
     "red_entity_ratio", "yellow_entity_ratio", "cyan_entity_ratio",
     # [V] 블록·해치 비율 (2) — 신규
     "block_to_line_ratio", "hatch_to_total_ratio",
+    # [W] 소프트 블록 키워드 매칭 (3) — 신규
+    "soft_fire_block_ratio", "soft_elec_block_ratio", "soft_pipe_block_ratio",
+    # [X] 레이어명 키워드 매칭 (3) — 신규
+    "fire_layer_kw_ratio", "elec_layer_kw_ratio", "pipe_layer_kw_ratio",
+    # [Y] 긴 선분 비율 (1) — 신규
+    "long_line_ratio",
 ]
 
 
 def get_feature_names() -> list[str]:
-    """87차원 피처 이름 목록 반환"""
+    """94차원 피처 이름 목록 반환"""
     return list(_FEATURE_NAMES)
 
 
@@ -200,7 +238,7 @@ def _get_major_layer_entities(entities: list[dict], threshold: float = 0.5) -> l
 
 def extract_features(cad_json: dict) -> np.ndarray:
     """
-    CAD JSON → 87차원 피처 벡터.
+    CAD JSON → 94차원 피처 벡터.
 
     Parameters
     ----------
@@ -209,7 +247,7 @@ def extract_features(cad_json: dict) -> np.ndarray:
 
     Returns
     -------
-    np.ndarray  shape=(87,)  dtype=float32
+    np.ndarray  shape=(94,)  dtype=float32
     """
     layers   = cad_json.get("layers", [])
     # REFACTOR: entities 없으면 elements 폴백 (CAD JSON 필드명 차이 대응)
@@ -583,7 +621,57 @@ def extract_features(cad_json: dict) -> np.ndarray:
         type_counts["HATCH"] / entity_count,
     ], dtype=np.float32)
 
-    # ── 최종 결합 (12+4+4+4+4+4+5+4+2+4+4+2+2+2+8+8+2+2+3+2+3+2 = 87차원) ──
+    # ── [W] 소프트 블록 키워드 매칭 (3차원) ────────────────────────────────────
+    def _kw_match_ratio(names: list[str], keywords: frozenset[str]) -> float:
+        if not names:
+            return 0.0
+        hits = sum(1 for bn in names if any(kw in bn for kw in keywords))
+        return hits / len(names)
+
+    feat_W = np.array([
+        _kw_match_ratio(block_names, _FIRE_BLOCK_KW),
+        _kw_match_ratio(block_names, _ELEC_BLOCK_KW),
+        _kw_match_ratio(block_names, _PIPE_BLOCK_KW),
+    ], dtype=np.float32)
+
+    # ── [X] 레이어명 키워드 매칭 (3차원) ────────────────────────────────────────
+    layer_names_upper = [str(l.get("name", "") or "").upper() for l in layers]
+
+    def _layer_kw_ratio(names: list[str], keywords: tuple[str, ...]) -> float:
+        hits = sum(1 for n in names if any(kw in n for kw in keywords))
+        return hits / max(len(names), 1)
+
+    feat_X = np.array([
+        _layer_kw_ratio(layer_names_upper, _FIRE_LAYER_KW),
+        _layer_kw_ratio(layer_names_upper, _ELEC_LAYER_KW),
+        _layer_kw_ratio(layer_names_upper, _PIPE_LAYER_KW),
+    ], dtype=np.float32)
+
+    # ── [Y] 긴 선분 비율 (1차원) ────────────────────────────────────────────────
+    line_lengths_y: list[float] = []
+    for e in entities:
+        if str(e.get("type", "") or "").upper() == "LINE":
+            bb = e.get("bbox")
+            if bb:
+                try:
+                    w = abs(float(bb.get("x2", 0) or 0) - float(bb.get("x1", 0) or 0))
+                    h = abs(float(bb.get("y2", 0) or 0) - float(bb.get("y1", 0) or 0))
+                    length = math.hypot(w, h)
+                    if np.isfinite(length):
+                        line_lengths_y.append(length)
+                except (TypeError, ValueError):
+                    pass
+
+    if line_lengths_y and len(line_lengths_y) > 1:
+        median_len = float(np.median(line_lengths_y))
+        long_count  = sum(1 for l in line_lengths_y if l > median_len * 2.0)
+        long_line_r = long_count / len(line_lengths_y)
+    else:
+        long_line_r = 0.0
+
+    feat_Y = np.array([long_line_r], dtype=np.float32)
+
+    # ── 최종 결합 (12+4+4+4+4+4+5+4+2+4+4+2+2+2+8+8+2+2+3+2+3+2+3+3+1 = 94차원) ──
     return np.concatenate([
         feat_A,   # 12  엔티티 타입 비율
         feat_B,   # 4   이진 존재 여부
@@ -607,4 +695,7 @@ def extract_features(cad_json: dict) -> np.ndarray:
         feat_T,   # 2   기하 교호작용
         feat_U,   # 3   엔티티 색상 시그니처 (신규)
         feat_V,   # 2   블록·해치 비율 (신규)
+        feat_W,   # 3   소프트 블록 키워드 매칭 (신규)
+        feat_X,   # 3   레이어명 키워드 매칭 (신규)
+        feat_Y,   # 1   긴 선분 비율 (신규)
     ])
