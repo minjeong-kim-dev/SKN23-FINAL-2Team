@@ -72,6 +72,7 @@ namespace CadSllmAgent.Review
                 if (!TryGetObjectId(doc.Database, entity.Handle, out ObjectId objId))
                 {
                     doc.Editor.WriteMessage($"\n[DrawingPatcher] handle {entity.Handle} 미발견\n");
+                    tr.Abort(); // 명시적 트랜잭션 정리 (using 블록 암묵적 처리에 의존하지 않음)
                     return false;
                 }
 

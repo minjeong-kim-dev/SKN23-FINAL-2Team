@@ -140,20 +140,65 @@ namespace CadSllmAgent.Services
                 };
 
                 string json = JsonSerializer.Serialize(requestBody, _jsonOptions);
-                var content = new StringContent(json, Encoding.UTF8, "application/json");
                 if (i == 0)
                     ed?.WriteMessage(
                         $"\n[CAD-Agent] 도면 청크 전송 1/{total} (총 엔티티 {all.Count}개, {ExtractionEntityChunkSize}개/회)…");
 
-                var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content);
-                if (!response.IsSuccessStatusCode)
+                // 5xx / 타임아웃 에 한해 최대 3회 지수 백오프 재시도
+                bool chunkOk = false;
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    string err = await response.Content.ReadAsStringAsync();
-                    CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} HTTP {(int)response.StatusCode}: {err}");
-                    ed?.WriteMessage($"\n[CAD-Agent] 청크 전송 실패 ({i + 1}/{total}): {response.StatusCode}");
-                    ed?.WriteMessage($"\n[상세]: {err}");
-                    return;
+                    if (attempt > 0)
+                    {
+                        int delaySec = 1 << attempt; // 2s, 4s
+                        ed?.WriteMessage($"\n[CAD-Agent] 재시도 {attempt}/2 — {delaySec}초 후…");
+                        await Task.Delay(TimeSpan.FromSeconds(delaySec));
+                    }
+
+                    try
+                    {
+                        var content = new StringContent(json, Encoding.UTF8, "application/json");
+                        var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content);
+
+                        if (response.IsSuccessStatusCode)
+                        {
+                            chunkOk = true;
+                            break;
+                        }
+
+                        string err = await response.Content.ReadAsStringAsync();
+                        int statusCode = (int)response.StatusCode;
+
+                        // 4xx(클라이언트 오류)는 재시도해도 의미 없음 → 즉시 중단
+                        if (statusCode >= 400 && statusCode < 500)
+                        {
+                            CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} HTTP {statusCode} (클라이언트 오류): {err}");
+                            ed?.WriteMessage($"\n[CAD-Agent] 청크 전송 실패 ({i + 1}/{total}): {response.StatusCode}");
+                            ed?.WriteMessage($"\n[상세]: {err}");
+                            return;
+                        }
+
+                        // 5xx: 재시도 대상
+                        CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} 시도{attempt + 1} HTTP {statusCode}: {err}");
+                        if (attempt == 2)
+                        {
+                            ed?.WriteMessage($"\n[CAD-Agent] 청크 전송 최종 실패 ({i + 1}/{total}): {response.StatusCode}");
+                            ed?.WriteMessage($"\n[상세]: {err}");
+                            return;
+                        }
+                    }
+                    catch (TaskCanceledException)
+                    {
+                        CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} 시도{attempt + 1} 타임아웃");
+                        if (attempt == 2)
+                        {
+                            ed?.WriteMessage($"\n[CAD-Agent] 청크 {i + 1}/{total} 타임아웃 — 전송 중단");
+                            return;
+                        }
+                    }
                 }
+
+                if (!chunkOk) return;
 
                 ed?.WriteMessage(
                     (i < total - 1)

@@ -279,9 +279,9 @@ async def list_devices(org_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.delete("/devices/{device_id}")
 async def delete_device(device_id: str, db: AsyncSession = Depends(get_db)):
-    """디바이스 비활성화."""
+    """디바이스 영구 삭제."""
     result = await db.execute(
-        text("UPDATE devices SET is_active = false WHERE id = CAST(:did AS uuid)"),
+        text("DELETE FROM devices WHERE id = CAST(:did AS uuid)"),
         {"did": device_id},
     )
     await db.commit()

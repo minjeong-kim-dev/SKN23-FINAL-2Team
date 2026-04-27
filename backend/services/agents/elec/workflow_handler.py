@@ -6,6 +6,7 @@ Modified: 2026-04-24 (Phase 7 — topology/geometry 주입, RAG 도메인 추론
 Description : ELEC_SUB_AGENT_TOOLS 기반 툴 호출 처리 및 서브 에이전트 연동
 """
 
+import asyncio
 import json
 import logging
 import re as _re
@@ -115,46 +116,55 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 else (target_id if target_id != "ALL" else context.get("current_drawing_id", "UNKNOWN"))
             )
 
-            # 2. 위상 분석
-            topology = self.topology_builder.build(elements)
+            # 2-4. topology(CPU) · geometry(CPU) · RAG(I/O) 동시 실행 — gather 병렬화
+            rag_query = _build_rag_query(elements)
+            topology, geo, rag_results = await asyncio.gather(
+                asyncio.to_thread(self.topology_builder.build, elements),
+                asyncio.to_thread(self.geometry_proc.process, elements),
+                self.query_agent.execute(
+                    rag_query,
+                    spec_guid=context.get("spec_guid"),
+                    org_id=context.get("org_id"),
+                    domain="elec",
+                    limit=5,
+                ),
+            )
+            t_parallel = time.time() - t0 - t_parse
+
+            # topology 결과 주입
             parsed["elec_topology"] = topology
-            t_topo = time.time() - t0 - t_parse
             logging.info(
-                "[ElecWorkflow] topology runs=%d unconnected=%d panels=%d (%.2fs)",
+                "[ElecWorkflow] topology runs=%d unconnected=%d panels=%d | parallel=%.2fs",
                 topology.get("summary", {}).get("run_count", 0),
                 topology.get("summary", {}).get("unconnected_wires", 0),
                 topology.get("summary", {}).get("panel_count", 0),
-                t_topo,
+                t_parallel,
             )
 
-            # 3. 기하 전처리
-            geo = self.geometry_proc.process(elements)
+            # geometry 결과 주입
             parsed["conduit_clearances"] = geo.get("conduit_clearances", [])
             parsed["panel_clearances"]   = geo.get("panel_clearances", [])
             if geo.get("proxy_walls"):
                 parsed.setdefault("arch_elements", geo["proxy_walls"])
-            t_geo = time.time() - t0 - t_parse - t_topo
 
-            # 4. 도메인 추론 RAG
-            rag_query  = _build_rag_query(elements)
-            rag_results = await self.query_agent.execute(
-                rag_query,
-                spec_guid=context.get("spec_guid"),
-                org_id=context.get("org_id"),
-                domain="elec",
-                limit=5,
-            )
+            # RAG 결과
             spec_context = "\n".join(r["content"] for r in rag_results if r.get("content"))
             if not spec_context:
                 logging.warning("[ElecWorkflow] RAG 결과 없음 — KEC 폴백 적용")
                 spec_context = _KEC_FALLBACK_SPEC
-            t_rag = time.time() - t0 - t_parse - t_topo - t_geo
 
-            # 5. 규정 검증
-            violations = await self.compliance_agent.check_compliance_parsed(
-                effective_target, spec_context, parsed
-            )
-            t_comp = time.time() - t0 - t_parse - t_topo - t_geo - t_rag
+            # 5. 규정 검증 — 120초 타임아웃
+            try:
+                violations = await asyncio.wait_for(
+                    self.compliance_agent.check_compliance_parsed(
+                        effective_target, spec_context, parsed
+                    ),
+                    timeout=120.0,
+                )
+            except asyncio.TimeoutError:
+                logging.error("[ElecWorkflow] compliance 검증 타임아웃(120s) — 빈 violations 반환")
+                violations = []
+            t_comp = time.time() - t0 - t_parse - t_parallel
 
             # 6. 리포트
             report = self.report_agent.generate(
@@ -167,8 +177,8 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
 
             t_total = time.time() - t0
             logging.info(
-                "[ElecTracker] parse=%.2fs topo=%.2fs geo=%.2fs rag=%.2fs comp=%.2fs total=%.2fs",
-                t_parse, t_topo, t_geo, t_rag, t_comp, t_total,
+                "[ElecTracker] parse=%.2fs parallel(topo+geo+rag)=%.2fs comp=%.2fs total=%.2fs",
+                t_parse, t_parallel, t_comp, t_total,
             )
             return {
                 "agent": "review",

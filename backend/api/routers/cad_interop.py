@@ -233,23 +233,36 @@ async def analyze_cad(
                     status_code=400, detail="Invalid drawing_data for extraction chunk.",
                 )
             if i_x == 0:
-                merged0 = deepcopy(cad_data)
+                # 첫 청크: entities 제외한 메타데이터만 staging에 저장
+                meta_cad = {k: v for k, v in cad_data.items() if k != "entities"}
+                # focus_drawing_data도 entities를 분리 — 통째로 SETEX 하면 소켓 버퍼 초과
+                focus_raw_0 = raw_payload.get("focus_drawing_data")
+                focus_meta_0 = None
+                if isinstance(focus_raw_0, dict):
+                    focus_ents_0 = focus_raw_0.get("entities") or []
+                    focus_meta_0 = {k: v for k, v in focus_raw_0.items() if k != "entities"}
+                    if focus_ents_0:
+                        await cad_service.push_extraction_chunk_entities(
+                            f"{session_id}_focus", focus_ents_0
+                        )
                 st0 = {
-                    "merged_cad": merged0,
-                    "staged_focus": raw_payload.get("focus_drawing_data"),
+                    "merged_cad": meta_cad,
+                    "staged_focus_meta": focus_meta_0,
                 }
                 await cad_service.set_extraction_staging(str(session_id), st0)
             else:
-                st_in = await cad_service.get_extraction_staging(str(session_id))
-                if not st_in or not isinstance(st_in.get("merged_cad"), dict):
+                # 중간 청크: staging 존재 여부만 확인 (entities는 list에만 추가)
+                st_check = await cad_service.get_extraction_staging(str(session_id))
+                if not st_check:
                     raise HTTPException(
                         status_code=400,
                         detail="청크 순서 오류(이전 구간 누락). 동일 session_id로 순차 전송하세요.",
                     )
-                m = st_in["merged_cad"]
-                m["entities"] = (m.get("entities") or []) + (cad_data.get("entities") or [])
-                st_in["merged_cad"] = m
-                await cad_service.set_extraction_staging(str(session_id), st_in)
+
+            # 모든 청크: entities를 Redis list에 RPUSH (단일 값이 커지지 않음)
+            await cad_service.push_extraction_chunk_entities(
+                str(session_id), cad_data.get("entities") or []
+            )
 
             if i_x < c_t - 1:
                 logging.info(
@@ -273,17 +286,30 @@ async def analyze_cad(
                     "chunk_count": c_t,
                 }
 
+            # 마지막 청크: 메타데이터 + 누적 엔티티 list 병합 (Python 메모리에서)
             st_final = await cad_service.get_extraction_staging(str(session_id))
+            all_entities = await cad_service.pop_all_extraction_entities(str(session_id))
             await cad_service.clear_extraction_staging(str(session_id))
-            if not st_final or not isinstance(st_final.get("merged_cad"), dict):
+            if not st_final:
                 raise HTTPException(
                     status_code=500,
                     detail="청크 병합 실패(스테이징 없음).",
                 )
-            cad_data = st_final["merged_cad"]
+            merged_meta = st_final.get("merged_cad_meta") or st_final.get("merged_cad") or {}
+            merged_meta["entities"] = all_entities
+            cad_data = merged_meta
             recompute_layer_entity_counts(cad_data)
-            # 첫 청크에서만 보낸 focus를 사용(마지막 POST에는 없을 수 있음)
-            focus_raw = st_final.get("staged_focus")
+            # focus 복원: meta(소량) + entities list(배치 저장된 것) 재결합
+            focus_meta_saved = st_final.get("staged_focus_meta")
+            focus_ents_saved = await cad_service.pop_all_extraction_entities(f"{session_id}_focus")
+            try:
+                await cad_service.redis.delete(f"cad_extraction_entities:{session_id}_focus")
+            except Exception:
+                pass
+            if focus_meta_saved is not None:
+                focus_raw = {**focus_meta_saved, "entities": focus_ents_saved}
+            else:
+                focus_raw = st_final.get("staged_focus")  # 구형 호환
             logging.info(
                 "[CAD Interop] extraction chunks merged n_entities=%s session=%s",
                 len(cad_data.get("entities") or []),
@@ -361,6 +387,11 @@ async def analyze_cad(
                 detail="S3에 도면을 저장하지 못했습니다. 자격 증명·버킷·네트워크를 확인하세요.",
             )
         await cad_service.cache_drawing_path(str(session_id), s3_uri)
+        # 도면이 갱신됐으므로 이전 위치 매핑 캐시 무효화 (수정된 도면에 구 캐시 적용 방지)
+        try:
+            await cad_service.redis.delete(f"obj_mapping:{session_id}")
+        except Exception:
+            pass
         lt = await emit_pipeline_step(
             session_id=sid or None,
             stage="cad_s3_upload",
@@ -371,7 +402,7 @@ async def analyze_cad(
         )
 
         _dt_l = (str(_dt or "pipe")).lower()
-        if _dt_l in ("pipe", "pipe", ""):
+        if _dt_l in ("pipe", ""):
             unmapped_layers = compute_unmapped_layer_names(
                 drawing_data, o if o != "unknown" else ""
             )

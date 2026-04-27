@@ -14,6 +14,7 @@ Modification History :
     - 2026-04-22 : call_review — ComplianceAgent.check_compliance_parsed (elements 다회 LLM)
 """
 
+import asyncio
 import json
 import logging
 import re as _re
@@ -164,58 +165,49 @@ class PipeWorkflowHandler:
                         "drawing_data에 'entities' 키가 있는지 확인하세요."
                     )
 
-                # 1b. 배관 토폴로지 — LINE 끝점 근접으로 pipe_run 구성
-                t0 = time.time()
-                topology = PipeTopologyBuilder().build(elements)
+                # 1b+1c+RAG — topology(CPU)·geometry(CPU)·RAG(I/O) 동시 실행
+                effective_target = target_id
+                rag_query = _build_rag_query(elements)
+                logging.info("[WorkflowHandler] RAG query (domain): %s", rag_query)
+
+                t0_parallel = time.time()
+                topology, geo, rag_results = await asyncio.gather(
+                    asyncio.to_thread(PipeTopologyBuilder().build, elements),
+                    asyncio.to_thread(GeometryPreprocessor().process, elements),
+                    self.query_agent.execute(
+                        rag_query,
+                        spec_guid=context.get("spec_guid"),
+                        org_id=context.get("org_id"),
+                        domain="pipe",
+                        limit=5,
+                    ),
+                )
+                t_parallel = time.time() - t0_parallel
+
+                # topology 결과 주입
                 parsed["pipe_topology"] = topology
-                t_topology = time.time() - t0
                 logging.info(
-                    "[WorkflowHandler] topology runs=%d unconnected=%d blocks=%d (%.2fs)",
+                    "[WorkflowHandler] topology runs=%d unconnected=%d blocks=%d | parallel=%.2fs",
                     topology["summary"]["run_count"],
                     topology["summary"]["unconnected_lines"],
                     topology["summary"]["block_count"],
-                    t_topology,
+                    t_parallel,
                 )
 
-                # 1c. 기하 전처리 — MEP-MEP 이격, proxy_wall 추출
-                t0 = time.time()
-                geo = GeometryPreprocessor().process(elements)
+                # geometry 결과 주입
                 parsed["mep_clearances"]  = geo["mep_clearances"]
                 parsed["wall_clearances"] = geo["wall_clearances"]
-                # arch_elements 없을 때 proxy_walls로 보완
                 if not parsed.get("arch_elements") and geo["proxy_walls"]:
                     parsed["arch_elements"] = geo["proxy_walls"]
                     logging.info(
                         "[WorkflowHandler] arch_elements 없음 → proxy_walls %d개 주입",
                         len(geo["proxy_walls"]),
                     )
-                t_geo = time.time() - t0
-                logging.info(
-                    "[WorkflowHandler] geometry proxy_walls=%d mep_pairs=%d wall_pairs=%d (%.2fs)",
-                    geo["summary"]["proxy_walls"],
-                    len(geo["mep_clearances"]),
-                    len(geo["wall_clearances"]),
-                    t_geo,
-                )
 
-                # 2. target_id 결정
-                effective_target = target_id
-                # 3. 시방서 RAG 검색 — 도메인 추론 기반 특화 쿼리
-                t0 = time.time()
-                rag_query = _build_rag_query(elements)
-
-                logging.info("[WorkflowHandler] RAG query (domain): %s", rag_query)
-                rag_results = await self.query_agent.execute(
-                    rag_query,
-                    spec_guid=context.get("spec_guid"),
-                    org_id=context.get("org_id"),
-                    domain="pipe",
-                    limit=5,
-                )
+                # RAG 결과
                 spec_context = "\n".join(
                     r["content"] for r in rag_results if r.get("content")
                 )
-                t_query = time.time() - t0
 
                 if not spec_context:
                     logging.warning(
@@ -224,15 +216,25 @@ class PipeWorkflowHandler:
                         effective_target,
                     )
 
-                # 4. 규정 검증 (spec_context 없으면 건너뜀) — 컨텍스트 한도 시 elements 를 쪼개 LLM 병행 호출
+                # 4. 규정 검증 (spec_context 없으면 건너뜀) — 120초 타임아웃 적용
                 t0 = time.time()
-                violations = (
-                    await self.compliance_agent.check_compliance_parsed(
-                        effective_target, spec_context, parsed
+                try:
+                    violations = (
+                        await asyncio.wait_for(
+                            self.compliance_agent.check_compliance_parsed(
+                                effective_target, spec_context, parsed
+                            ),
+                            timeout=120.0,
+                        )
+                        if spec_context
+                        else []
                     )
-                    if spec_context
-                    else []
-                )
+                except asyncio.TimeoutError:
+                    logging.error(
+                        "[WorkflowHandler] compliance 검증 타임아웃(120s) target=%s — 빈 violations 반환",
+                        effective_target,
+                    )
+                    violations = []
                 t_compliance = time.time() - t0
 
                 # 5. 리포트 생성
@@ -253,8 +255,8 @@ class PipeWorkflowHandler:
 
                 t_total = time.time() - t_start
                 logging.info(
-                    "[PipingTracker] Parser=%.2fs Topology=%.2fs Geo=%.2fs RAG=%.2fs Compliance=%.2fs Report=%.2fs Revision=%.2fs | Total=%.2fs",
-                    t_parser, t_topology, t_geo, t_query, t_compliance, t_report, t_revision, t_total,
+                    "[PipingTracker] Parser=%.2fs Parallel(topo+geo+rag)=%.2fs Compliance=%.2fs Report=%.2fs Revision=%.2fs | Total=%.2fs",
+                    t_parser, t_parallel, t_compliance, t_report, t_revision, t_total,
                 )
 
                 logging.info(

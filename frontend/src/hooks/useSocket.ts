@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 // src/hooks/useSocket.ts
 import { useEffect, useRef, useCallback, useState } from "react";
 import useAgentStore from "../store/agentStore";
@@ -109,15 +110,14 @@ export const useSocket = () => {
           setAnalyzing(false);
           setProgressMessage(null);
           const t = Date.now();
+          const hasSources = Array.isArray(data.sources) && data.sources.length > 0;
           addMessage({
             id: `c-${t}`,
             ts: t,
             sender: "agent",
             text: data.message ?? data.payload?.message ?? "",
             timestamp: new Date().toISOString(),
-            sources: Array.isArray(data.sources) && data.sources.length > 0
-              ? data.sources
-              : undefined,
+            sources: hasSources ? data.sources : undefined,
             streaming: true,
           });
           break;
@@ -158,8 +158,16 @@ export const useSocket = () => {
           } | null;
           if (!p?.message) break;
           if (p.stage === "cad_data_ready") {
-            setPipelineProgress(null);
-            setAnalyzing(false);
+            // ✅ 수정: cad_data_ready는 도면 데이터가 백엔드에 도착한 중간 단계.
+            // 분석을 종료하지 않고, 진행 메시지만 업데이트 (isAnalyzing 유지).
+            // 이전 코드: setAnalyzing(false) → pendingReviewRef 기반 검토 트리거가 차단되던 버그
+            setPipelineProgress({
+              pipelineStartedAtIso: p.pipeline_started_at,
+              message: "도면 데이터 준비 완료, 에이전트 분석 시작 중...",
+              stage: p.stage,
+              stepMs: p.step_elapsed_ms ?? 0,
+              totalMs: p.total_elapsed_ms ?? 0,
+            });
             break;
           }
           setPipelineProgress({
@@ -231,6 +239,27 @@ export const useSocket = () => {
             probabilities:       p.probabilities || {},
             session_id:          data.session_id || "",
             message:             p.message || "",
+          });
+          break;
+        }
+
+        case "FIX_RESULT": {
+          const p = data.payload as {
+            violation_id?: string;
+            success?: boolean;
+            applied_count?: number;
+            total_count?: number;
+            message?: string;
+          } | null;
+          const t = Date.now();
+          addMessage({
+            id: `fix-${t}`,
+            ts: t,
+            sender: "agent",
+            text: p?.message ?? (p?.success
+              ? "수정이 CAD에 반영되었습니다."
+              : "자동 수정 항목이 없습니다. RevCloud 마크만 제거했습니다."),
+            timestamp: new Date().toISOString(),
           });
           break;
         }

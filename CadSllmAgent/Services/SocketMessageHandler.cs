@@ -52,7 +52,9 @@ namespace CadSllmAgent.Services
             {
                 using var jsonDoc = JsonDocument.Parse(jsonMessage);
                 JsonElement root = jsonDoc.RootElement;
-                string action = root.GetProperty("action").GetString() ?? "";
+                // CRIT-8: action 필드 없으면 KeyNotFoundException → TryGetProperty로 방어
+                if (!root.TryGetProperty("action", out var actionProp)) return;
+                string action = actionProp.GetString() ?? "";
 
                 switch (action)
                 {
@@ -138,7 +140,12 @@ namespace CadSllmAgent.Services
         {
             try
             {
-                var payload = root.GetProperty("payload");
+                // CRIT-8: GetProperty → TryGetProperty (payload 없으면 KeyNotFoundException 방지)
+                if (!root.TryGetProperty("payload", out var payload))
+                {
+                    CadDebugLog.Warn("HandleReviewResult: payload 필드 없음");
+                    return;
+                }
                 var result = JsonSerializer.Deserialize<ReviewResult>(payload.GetRawText(), _reviewResultJson);
                 if (result == null)
                 {
@@ -153,6 +160,7 @@ namespace CadSllmAgent.Services
                         .Where(ShouldDrawPipeReviewCloud)
                         .ToList();
                 }
+                RevCloudDrawer.RemoveAllCadSllmReviewMarks(); // 재검토 시 이전 구름마크 중첩 방지
                 RevCloudDrawer.DrawAll(_pendingEntities);
                 CadDebugLog.Info($"REVIEW_RESULT entities={_pendingEntities.Count}");
                 ed?.WriteMessage($"\n[CAD-Agent] AI 검토 결과 반영 완료 ({_pendingEntities.Count}건)");
@@ -236,6 +244,22 @@ namespace CadSllmAgent.Services
                 {
                     ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: 자동 반영 {success}건, RevCloud 제거 완료.\n");
                 }
+
+                // FIX_RESULT: Python relay → React 채팅창 피드백 (fire-and-forget)
+                _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    action  = "FIX_RESULT",
+                    payload = new
+                    {
+                        violation_id  = violationId,
+                        success       = success > 0,
+                        applied_count = success,
+                        total_count   = targets.Count,
+                        message       = success > 0
+                            ? $"수정 승인 완료: {success}건 자동 반영"
+                            : "수정 승인: auto_fix 없음, RevCloud 제거 처리"
+                    }
+                }));
             }
             catch (Exception ex)
             {
@@ -261,7 +285,8 @@ namespace CadSllmAgent.Services
             if (ed == null) return;
             try
             {
-                var payload = root.GetProperty("payload");
+                // CRIT-8: GetProperty → TryGetProperty
+                if (!root.TryGetProperty("payload", out var payload)) return;
                 string? handle = null;
                 if (payload.TryGetProperty("handle", out var hProp) && hProp.ValueKind == JsonValueKind.String)
                 {

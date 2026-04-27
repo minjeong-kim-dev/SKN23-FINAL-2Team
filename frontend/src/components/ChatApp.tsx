@@ -13,7 +13,7 @@ import { agentApi } from "../api/agentApi";
 import { C } from "../constants/theme";
 import { fmtDate } from "../utils/formatters";
 
-// 하위 UI 컴포넌트 임포트 (경로는 제안해드린 구조 기준)
+// 하위 UI 컴포넌트 임포트
 import AgentSelectGrid from "./chat/AgentSelectGrid";
 import ChatStatusStrip from "./chat/ChatStatusStrip";
 import ChatMessageRow from "./chat/ChatMessageRow";
@@ -113,7 +113,7 @@ export default function ChatApp() {
       try {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_CAD_REVIEW" }));
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_SELECTION_CACHE" }));
-      } catch {}
+      } catch { }
     }
   }, [clearResults]);
 
@@ -122,7 +122,7 @@ export default function ChatApp() {
     if (window.chrome?.webview) {
       try {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_SELECTION_CACHE" }));
-      } catch {}
+      } catch { }
     }
   }, [setActiveObjectIds]);
 
@@ -137,28 +137,15 @@ export default function ChatApp() {
       clearReviewUiFully();
       const list = await fetchSessionList(id).catch(() => []);
       setSessions(list);
-      if (list.length > 0) {
-        const last = list[0];
-        setSessionId(last.id);
-        const dbMessages = await fetchSessionMessages(last.id).catch(() => []);
-        if (dbMessages.length > 0) {
-          setMessages(
-            dbMessages.map((m) => ({
-              id: m.id,
-              ts: new Date(m.created_at).getTime(),
-              sender: m.role === "user" ? "user" : "agent",
-              text: m.content,
-            }))
-          );
-        } else {
-          setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
-        }
-        setView("chat");
+      const ns = await createSession(id, file).catch(() => null);
+      if (ns) {
+        setSessionId(ns.id);
+        setSessions((p) => [ns, ...p]);
       } else {
         setSessionId("");
-        setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
-        setView("sessions");
       }
+      setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+      setView("chat");
     },
     [clearReviewUiFully, setMessages],
   );
@@ -200,7 +187,7 @@ export default function ChatApp() {
           const id = String(msg.session_id).trim();
           if (id) {
             useAgentStore.getState().setCadSessionId(id, []);
-            try { localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, id); } catch {}
+            try { localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, id); } catch { }
           }
         }
         if (msg.action === "CLEAR_REVIEW_UI") {
@@ -208,7 +195,15 @@ export default function ChatApp() {
           setResolved(new Set());
           setActiveTab("chat");
         }
-      } catch {}
+        if (msg.action === "CAD_SELECTION_CHANGED") {
+          const ids: string[] = Array.isArray(msg.payload?.active_object_ids)
+            ? msg.payload.active_object_ids
+            : Array.isArray(msg.payload?.handles)
+            ? msg.payload.handles
+            : [];
+          useAgentStore.getState().setActiveObjectIds(ids, "focus");
+        }
+      } catch { }
     };
 
     if (window.chrome?.webview) {
@@ -228,12 +223,14 @@ export default function ChatApp() {
       const dbMessages = await fetchSessionMessages(sid).catch(() => []);
       if (dbMessages.length > 0) {
         setMessages(
-          dbMessages.map((m) => ({
-            id: m.id,
-            sender: m.role === "agent" ? "agent" : m.role === "user" ? "user" : "agent",
-            text: m.content,
-            timestamp: m.created_at,
-          })),
+          dbMessages
+            .filter((m) => (m.role as string) !== "system") 
+            .map((m) => ({
+              id: m.id,
+              sender: m.role === "user" ? "user" : "agent",
+              text: m.content,
+              timestamp: m.created_at,
+            })),
         );
       } else {
         setMessages([
@@ -300,7 +297,16 @@ export default function ChatApp() {
         cad_session_id: cadSid,
       });
     },
-    [sessionId, agent, dwg, isConnected, sendMessage, addMessage, activeObjectIds, cadEvent?.sessionId],
+    [
+      sessionId,
+      agent,
+      dwg,
+      isConnected,
+      sendMessage,
+      addMessage,
+      activeObjectIds,
+      cadEvent?.sessionId,
+    ],
   );
 
   const pushAgent = (txt: string) => {
@@ -330,7 +336,14 @@ export default function ChatApp() {
         pushAgent("분석 요청 중 오류가 발생했습니다.");
         setAnalyzing(false);
       });
-  }, [cadEvent, sessionId, activeObjectIds, selectedSpecIds, selectedTempSpecIds, setAnalyzing]);
+  }, [
+    cadEvent,
+    sessionId,
+    activeObjectIds,
+    selectedSpecIds,
+    selectedTempSpecIds,
+    setAnalyzing,
+  ]);
 
   const runDrawReviewExtract = () => {
     const domainMap: Record<string, string> = {
@@ -348,7 +361,11 @@ export default function ChatApp() {
         ? `CAD에서 선택한 ${nSel}개 객체에 대해 시방·규정 위반이 있는지 검토해 주세요.`
         : "도면 전체에 대해 시방·규정 위반을 전수 검토해 주세요.";
 
-    pendingReviewRef.current = { domain: domainCode, mode, prompt: defaultReview };
+    pendingReviewRef.current = {
+      domain: domainCode,
+      mode,
+      prompt: defaultReview,
+    };
     setAnalyzing(true);
     clearResults();
     setResolved(new Set());
@@ -356,7 +373,7 @@ export default function ChatApp() {
     if (window.chrome?.webview) {
       try {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_CAD_REVIEW" }));
-      } catch {}
+      } catch { }
     }
     sendMessage("EXTRACT_DATA", { domain: domainCode });
     pushAgent("파이썬 AI 서버에 도면 추출 및 분석을 요청했습니다...");
@@ -425,12 +442,14 @@ export default function ChatApp() {
       const dbMessages = await fetchSessionMessages(fromListSessionId).catch(() => []);
       if (dbMessages.length > 0) {
         setMessages(
-          dbMessages.map((m) => ({
-            id: m.id,
-            ts: new Date(m.created_at).getTime(),
-            sender: m.role === "user" ? "user" : "agent",
-            text: m.content,
-          }))
+          dbMessages
+            .filter((m) => (m.role as string) !== "system") 
+            .map((m) => ({
+              id: m.id,
+              ts: new Date(m.created_at).getTime(),
+              sender: m.role === "user" ? "user" : "agent",
+              text: m.content,
+            }))
         );
       } else {
         setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
@@ -443,15 +462,22 @@ export default function ChatApp() {
   const approve = async (vid: string) => {
     if (!sessionId) return;
     try {
-      const fixIds = vid === "ALL"
-        ? violations.map((v: any) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)
-        : [vid];
+      const fixIds =
+        vid === "ALL"
+          ? violations
+            .map((v: any) => (v.violation?.id != null ? String(v.violation.id) : ""))
+            .filter(Boolean)
+          : [vid];
 
       await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: fixIds });
       sendMessage("APPROVE_FIX", { violation_id: String(vid) });
 
       if (vid === "ALL") {
-        setResolved(new Set(violations.map((v: any) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)));
+        setResolved(
+          new Set(
+            violations.map((v: any) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)
+          )
+        );
       } else {
         setResolved((p) => new Set([...p, String(vid)]));
       }
@@ -464,7 +490,13 @@ export default function ChatApp() {
   const reject = (vid: string) => {
     sendMessage("REJECT_FIX", { violation_id: String(vid) });
     if (vid === "ALL") {
-      setResolved(new Set(violations.map((v: { violation?: { id?: string } }) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)));
+      setResolved(
+        new Set(
+          violations
+            .map((v: { violation?: { id?: string } }) => (v.violation?.id != null ? String(v.violation.id) : ""))
+            .filter(Boolean)
+        )
+      );
     } else {
       setResolved((p) => new Set([...p, String(vid)]));
     }
@@ -488,7 +520,13 @@ export default function ChatApp() {
               상단 메뉴 [Agent &gt; API키 관리...]에서 등록해 주세요.
             </p>
             <div className="flex gap-2 justify-end">
-              <button onClick={() => setShowApiAlert(false)} className="px-3 py-1 rounded text-[12px] font-medium transition-colors" style={{ background: C.accent, color: "#fff" }}>확인</button>
+              <button
+                onClick={() => setShowApiAlert(false)}
+                className="px-3 py-1 rounded text-[12px] font-medium transition-colors"
+                style={{ background: C.accent, color: "#fff" }}
+              >
+                확인
+              </button>
             </div>
           </div>
         </div>
@@ -499,12 +537,18 @@ export default function ChatApp() {
             <p className="text-[13px] font-medium mb-1" style={{ color: C.textPrimary }}>대화 삭제</p>
             <p className="text-[11px] mb-4" style={{ color: C.textSub }}>이 대화를 삭제하시겠습니까?</p>
             <div className="flex gap-2 justify-end">
-              <button onClick={() => setDeleteTarget(null)} className="px-3 py-1 rounded text-[12px] transition-colors" style={{ background: C.hover, color: C.textSub }}>취소</button>
+              <button
+                onClick={() => setDeleteTarget(null)}
+                className="px-3 py-1 rounded text-[12px] transition-colors"
+                style={{ background: C.hover, color: C.textSub }}
+              >
+                취소
+              </button>
               <button
                 onClick={async () => {
                   const id = deleteTarget;
                   setDeleteTarget(null);
-                  await deleteSession(id).catch(() => {});
+                  await deleteSession(id).catch(() => { });
                   setSessions((prev) => prev.filter((x) => x.id !== id));
                 }}
                 className="px-3 py-1 rounded text-[12px] font-medium transition-colors"
@@ -582,7 +626,11 @@ export default function ChatApp() {
                   type="button"
                   onClick={() => void newSession()}
                   className="flex-1 py-1.5 rounded text-[12px] font-medium transition-all"
-                  style={{ border: `1px solid ${C.border}`, color: C.textSub, background: "transparent" }}
+                  style={{
+                    border: `1px solid ${C.border}`,
+                    color: C.textSub,
+                    background: "transparent",
+                  }}
                 >
                   새 채팅
                 </button>
@@ -675,7 +723,7 @@ export default function ChatApp() {
                   resolved={resolved}
                   onApprove={approve}
                   onReject={reject}
-                  onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { bbox: e.bbox })}
+                  onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
                   onApproveAll={() => approve("ALL")}
                   onRejectAll={() => reject("ALL")}
                 />

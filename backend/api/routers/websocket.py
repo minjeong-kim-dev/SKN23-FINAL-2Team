@@ -73,6 +73,10 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                     cad_session_id=cad_session_id,
                 )
 
+                # CRIT-3: 반환값이 str이 아닌 경우(None·dict 등) 방어 처리
+                if not isinstance(ai_response, str):
+                    ai_response = str(ai_response) if ai_response else "응답을 생성하지 못했습니다."
+
                 # 요청한 소켓에만 응답 — payload 신규 포맷 + message 레거시 키 병행
                 await websocket.send_json(
                     make_ws_message("CHAT_RESPONSE", {"message": ai_response})
@@ -87,7 +91,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
             elif client_type == "ui" and action in ("APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY"):
                 await manager.send_to_group(data, "cad")
 
-            elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT"):
+            elif client_type == "cad" and action in ("CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT"):
                 await manager.send_to_group(data, "ui")
 
     except WebSocketDisconnect:
@@ -95,3 +99,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
     except Exception as e:
         print(f"WebSocket Error: {e}")
         manager.disconnect(websocket, client_type)
+        try:
+            await websocket.close(code=1001)
+        except Exception:
+            pass

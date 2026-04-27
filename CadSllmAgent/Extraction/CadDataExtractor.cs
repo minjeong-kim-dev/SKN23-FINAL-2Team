@@ -44,6 +44,8 @@
  *   - 2026-04-15 (김다빈) : elapsed_ms 제거 (LLM 노이즈), drawing_unit 추출 추가 (SFT 거리 판단용)
  *   - 2026-04-19 (김지우) : C# active_object_ids 추출 로직 추가
  *   - 2026-04-22 : Extract(maxEntityCount) — null이면 캡 없음(청크 업로드용)
+ *   - 2026-04-25 : ExtractLayoutRegions() 추가 (Paper Space 뷰포트 → 모델 좌표 범위)
+ *                  Extract()에서 entity마다 layout_name 할당
  */
 
 using System;
@@ -110,21 +112,42 @@ namespace CadSllmAgent.Extraction
         }
 
         private static HashSet<string> _cachedSelectionHandles = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>직전에 브로드캐스트한 핸들 집합 — 동일 선택 반복 전송 방지.</summary>
+        private static HashSet<string> _lastBroadcastedHandles = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>현재 이벤트가 등록된 Document. 문서 전환 시 재등록에 사용.</summary>
+        private static Document? _hookedDoc = null;
         private static bool _eventHooked = false;
 
-        public static void HookSelectionEvents()
+        /// <summary>
+        /// ImpliedSelectionChanged 이벤트를 현재 활성 Document에 등록한다.
+        /// <para><paramref name="forceRehook"/>=true이면 이미 등록된 경우에도 새 Document로 재등록한다.
+        /// 도면 파일 전환(DocumentActivated) 시 반드시 forceRehook=true로 호출할 것.</para>
+        /// </summary>
+        public static void HookSelectionEvents(bool forceRehook = false)
         {
-            if (_eventHooked) return;
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+
+            // 같은 Document에 이미 등록되어 있고 강제 재등록이 아니면 스킵
+            if (_eventHooked && !forceRehook && ReferenceEquals(_hookedDoc, doc)) return;
+
             try
             {
-                var doc = AcApp.DocumentManager.MdiActiveDocument;
-                if (doc != null)
+                // 이전 Document의 핸들러 해제 (중복 등록 방지)
+                if (_hookedDoc != null)
                 {
-                    doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
-                    _eventHooked = true;
+                    _hookedDoc.ImpliedSelectionChanged -= OnImpliedSelectionChanged;
                 }
+
+                doc.ImpliedSelectionChanged += OnImpliedSelectionChanged;
+                _hookedDoc   = doc;
+                _eventHooked = true;
+                CadDebugLog.Info($"[CadDataExtractor] ImpliedSelectionChanged 등록 완료: {doc.Name}");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HookSelectionEvents", ex);
+            }
         }
 
         private static void OnImpliedSelectionChanged(object? sender, EventArgs e)
@@ -139,26 +162,27 @@ namespace CadSllmAgent.Extraction
 
                 if (res.Status == PromptStatus.OK && res.Value.Count > 0)
                 {
-                    _cachedSelectionHandles.Clear();
                     var broadcast = new List<string>();
                     foreach (ObjectId id in res.Value.GetObjectIds())
-                    {
-                        var h = id.Handle.ToString();
-                        _cachedSelectionHandles.Add(h);
-                        broadcast.Add(h);
-                    }
+                        broadcast.Add(id.Handle.ToString());
+
+                    // 직전과 동일한 선택이면 불필요한 HTTP POST 생략
+                    if (broadcast.Count == _lastBroadcastedHandles.Count &&
+                        broadcast.All(h => _lastBroadcastedHandles.Contains(h)))
+                        return;
+
+                    _cachedSelectionHandles = new HashSet<string>(broadcast, StringComparer.OrdinalIgnoreCase);
+                    _lastBroadcastedHandles = new HashSet<string>(broadcast, StringComparer.OrdinalIgnoreCase);
                     _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(broadcast));
                     return;
                 }
 
                 // Implied가 비어 있을 때(ESC 누름 or 빈 도면 클릭)
-                // 기존에는 WebView2 포커스 이슈 때문에 캐시를 유지했으나,
                 // UX상 ESC를 눌렀을 때 프론트엔드도 선택이 풀리는 것이 맞으므로 동기화합니다.
-                if (_cachedSelectionHandles.Count > 0)
-                {
-                    _cachedSelectionHandles.Clear();
-                }
+                if (_lastBroadcastedHandles.Count == 0) return; // 이미 빈 상태 → 전송 불필요
 
+                _cachedSelectionHandles.Clear();
+                _lastBroadcastedHandles.Clear();
                 _ = Task.Run(async () => await ApiClient.BroadcastSelectionAsync(new List<string>()));
             }
             catch { }
@@ -287,6 +311,12 @@ namespace CadSllmAgent.Extraction
 
             using var tr = db.TransactionManager.StartTransaction();
 
+            // Paper Space 레이아웃/뷰포트 범위 추출 (DWG에 다수 도면 배치 시 구분용)
+            var layouts = ExtractLayoutRegions(db, tr);
+            result.Layouts.AddRange(layouts);
+            if (layouts.Count > 0)
+                ed.WriteMessage($"\n[EXT-01] Paper Space 레이아웃 {layouts.Count}개 뷰포트 감지\n");
+
             var layerTable = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
             var layerState = new Dictionary<string, bool[]>();
 
@@ -318,6 +348,17 @@ namespace CadSllmAgent.Extraction
                     var cadEnt = BuildCadEntity(tr, ent);
                     if (cadEnt == null) continue;
 
+                    // 엔티티 중심이 어느 레이아웃 뷰포트 범위에 속하는지 판단
+                    if (layouts.Count > 0 && cadEnt.BBox != null)
+                    {
+                        double cx = (cadEnt.BBox.X1 + cadEnt.BBox.X2) / 2.0;
+                        double cy = (cadEnt.BBox.Y1 + cadEnt.BBox.Y2) / 2.0;
+                        foreach (var lay in layouts)
+                        {
+                            if (lay.Contains(cx, cy)) { cadEnt.LayoutName = lay.Name; break; }
+                        }
+                    }
+
                     double bboxW = 0, bboxH = 0;
                     if (cadEnt.BBox != null)
                     {
@@ -330,8 +371,8 @@ namespace CadSllmAgent.Extraction
                     int priority = GetExtractionPriority(cadEnt.Type ?? "", ent.Layer ?? "");
 
                     rawEntities.Add((cadEnt, area, priority));
-                    layerCountMap.TryGetValue(ent.Layer, out int cnt);
-                    layerCountMap[ent.Layer] = cnt + 1;
+                    layerCountMap.TryGetValue(ent.Layer ?? "", out int cnt);
+                    layerCountMap[ent.Layer ?? ""] = cnt + 1;
                 }
                 catch (Autodesk.AutoCAD.Runtime.Exception ex)
                 {
@@ -780,7 +821,67 @@ namespace CadSllmAgent.Extraction
             Dimension => "DIMENSION",
             Spline => "SPLINE",
             Ellipse => "ELLIPSE",
+            Hatch => "HATCH",
+            Solid => "SOLID",
+            MLeader => "MLEADER",
             _ => ent.GetType().Name.ToUpper()
         };
+    /// <summary>
+    /// Paper Space 레이아웃에 포함된 뷰포트들이 참조하는 모델 좌표 범위를 추출한다.
+    ///
+    /// 하나의 DWG에 여러 도면(층별 평면도 등)이 Model Space에 배치되고
+    /// 각 Layout이 해당 영역을 Viewport로 참조하는 일반적인 구성에서,
+    /// 각 entity가 어느 도면(Layout 이름)에 속하는지 판별하는 데 사용한다.
+    ///
+    /// 반환 목록이 비면: Model Space 전용 DWG이거나 Paper Space 없음.
+    /// </summary>
+    public static List<DrawingLayout> ExtractLayoutRegions(Database db, Transaction tr)
+    {
+        var result = new List<DrawingLayout>();
+        try
+        {
+            var layoutDict = (DBDictionary)tr.GetObject(db.LayoutDictionaryId, OpenMode.ForRead);
+            foreach (System.Collections.DictionaryEntry entry in layoutDict)
+            {
+                Layout? layout = null;
+                try { layout = entry.Value is ObjectId oid ? tr.GetObject(oid, OpenMode.ForRead) as Layout : null; }
+                catch { }
+                if (layout == null) continue;
+                if (layout.LayoutName.Equals("Model", StringComparison.OrdinalIgnoreCase)) continue;
+
+                var btr = (BlockTableRecord)tr.GetObject(layout.BlockTableRecordId, OpenMode.ForRead);
+                foreach (ObjectId vpId in btr)
+                {
+                    Viewport? vp = null;
+                    try { vp = tr.GetObject(vpId, OpenMode.ForRead) as Viewport; }
+                    catch { }
+
+                    // Number==1 은 전체 페이퍼 뷰포트(출력 영역 자체) → 건너뜀
+                    if (vp == null || vp.Number <= 1) continue;
+
+                    double scale  = vp.CustomScale > 0 ? vp.CustomScale : 1.0;
+                    double halfW  = (vp.Width  / scale) / 2.0;
+                    double halfH  = (vp.Height / scale) / 2.0;
+                    double cx     = vp.ViewCenter.X;
+                    double cy     = vp.ViewCenter.Y;
+
+                    result.Add(new DrawingLayout
+                    {
+                        Name = layout.LayoutName,
+                        X1   = cx - halfW,
+                        Y1   = cy - halfH,
+                        X2   = cx + halfW,
+                        Y2   = cy + halfH,
+                    });
+                }
+            }
+        }
+        catch (System.Exception ex)
+        {
+            AcApp.DocumentManager.MdiActiveDocument?.Editor
+                 .WriteMessage($"\n[EXT-01] Layout 감지 실패(무시): {ex.Message}\n");
+        }
+        return result;
     }
+}
 }

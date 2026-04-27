@@ -77,13 +77,13 @@ async def search_law_tool(
         # doc_name 지정 시 domain 필터 해제 — 다른 도메인 에이전트에서도 해당 문서 접근 가능
         effective_domain = None if doc_name else (domain or None)
 
-        # 1. 영구 시방서 검색 (국가 표준 / 관리자 업로드)
-        perm_chunks = await vector_service.hybrid_search_permanent_chunks(
+        # 1. 영구 시방서 검색 (국가 표준 / 관리자 업로드) - Reranker 적용
+        perm_chunks = await vector_service.hybrid_search_permanent_chunks_with_rerank(
             db,
             query,
             domain=effective_domain,
             doc_name=doc_name or None,
-            limit=limit,
+            final_limit=limit,
         )
         for chunk in perm_chunks:
             doc = getattr(chunk, "doc_name", None) or chunk.domain or domain or ""
