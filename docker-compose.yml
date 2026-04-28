@@ -115,7 +115,18 @@ services:
       retries: 5
       start_period: 60s    # 모델 로딩 시간 고려
 
-  # ── 4. Langfuse 전용 Postgres ─────────────────────────────────────────────
+  # ── 4. 프론트엔드 (React/Vite) ──────────────────────────────────────────────
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: frontend_container
+    restart: unless-stopped
+    networks: [backend_net]
+    ports:
+      - "5173:5173"
+
+  # ── 5. Langfuse 전용 Postgres ─────────────────────────────────────────────
   # Langfuse 불필요 시 이 서비스와 langfuse-server/worker를 주석 처리
   langfuse-db:
     image: postgres:16-alpine
