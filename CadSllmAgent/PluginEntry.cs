@@ -29,6 +29,9 @@ namespace CadSllmAgent
             {
                 MachineId = ReadMachineGuid();
                 AcApp.Idle += Application_Idle;
+                
+                // ✨ [추가됨] 문서 전환/오픈 시 자동으로 감지하기 위한 이벤트 등록
+                AcApp.DocumentManager.DocumentActivated += OnDocumentActivated;
             }
             catch { }
         }
