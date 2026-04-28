@@ -40,6 +40,7 @@ class ReportAgent:
     def _format_item(violation: dict, seq: int) -> dict:
         return {
             "seq": seq,
+            "handle": violation.get("handle") or violation.get("equipment_id"),
             "equipment_id": violation.get("equipment_id"),
             "violation_type": violation.get("violation_type"),
             "reference_rule": violation.get("reference_rule"),
