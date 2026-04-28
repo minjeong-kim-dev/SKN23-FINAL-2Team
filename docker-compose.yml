@@ -125,6 +125,8 @@ services:
     networks: [backend_net]
     ports:
       - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: "http://15.164.110.240:8000"
 
   # ── 5. Langfuse 전용 Postgres ─────────────────────────────────────────────
   # Langfuse 불필요 시 이 서비스와 langfuse-server/worker를 주석 처리

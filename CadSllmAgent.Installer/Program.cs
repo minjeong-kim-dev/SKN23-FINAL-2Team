@@ -200,7 +200,9 @@ class Program
                     if (string.IsNullOrEmpty(entry.Name))
                         continue;
 
-                    string destPath = Path.Combine(contentsDir, entry.FullName);
+                    // ZIP 구조: Contents/CadSllmAgent.dll, PackageContents.xml
+                    // bundleDir 기준으로 추출해야 Contents/ 경로가 올바르게 배치됨
+                    string destPath = Path.Combine(bundleDir, entry.FullName);
                     string? destDir = Path.GetDirectoryName(destPath);
                     if (destDir != null && !Directory.Exists(destDir))
                         Directory.CreateDirectory(destDir);
@@ -278,12 +280,14 @@ class Program
           <Components>
             <RuntimeRequirements
                 OS="Win64"
-                Platform="AutoCAD" />
+                Platform="AutoCAD"
+                SeriesMin="R24.0"
+                SeriesMax="R27.0" />
             <ComponentEntry
                 AppName="CadSllmAgent"
                 Version="{version}"
                 ModuleName="./Contents/CadSllmAgent.dll"
-                AppType="Assembly"
+                AppType=".Net"
                 LoadOnAutoCADStartup="True" />
           </Components>
         </ApplicationPackage>
