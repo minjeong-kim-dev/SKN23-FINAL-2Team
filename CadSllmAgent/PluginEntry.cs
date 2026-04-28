@@ -91,6 +91,9 @@ namespace CadSllmAgent
                 CreateTopMenuBar();
                 CadDataExtractor.HookSelectionEvents();
 
+                // 플러그인 자동 업데이트 체크 (논블로킹 — 실패해도 플러그인 동작에 영향 없음)
+                _ = UpdateChecker.CheckAndPrepareAsync();
+
                 try
                 {
                     AgentPalette.Show();
