@@ -25,8 +25,8 @@
     <RuntimeRequirements
         OS="Win64"
         Platform="AutoCAD"
-        SeriesMin="R25.0"
-        SeriesMax="R26.0" />
+        SeriesMin="R24.0"
+        SeriesMax="R27.0" />
     <ComponentEntry
         AppName="CadSllmAgent"
         Version="1.0.0"
