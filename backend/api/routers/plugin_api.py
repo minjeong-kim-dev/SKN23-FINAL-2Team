@@ -13,10 +13,10 @@ Endpoints:
     GET  /api/v1/plugin/download       — 플러그인 zip 바이너리 스트리밍
 """
 
+import asyncio
 import logging
 from fastapi import APIRouter, HTTPException, Header
 from fastapi.responses import StreamingResponse
-from sqlalchemy import text
 
 from backend.utils.s3_manager import S3Manager
 
@@ -34,7 +34,7 @@ def _get_s3() -> S3Manager:
 
 
 async def _verify_api_key(api_key: str) -> bool:
-    """API 키가 유효한지 간단 검증 (DB 조회 없이 환경에서 허용된 키 목록 또는 licenses 테이블 참조).
+    """API 키가 유효한지 간단 검증.
     현재는 빈 키만 거부. 프로덕션에서는 DB 조회로 강화."""
     if not api_key or not api_key.strip():
         return False
@@ -44,15 +44,7 @@ async def _verify_api_key(api_key: str) -> bool:
 # ── 1. 버전 체크 ─────────────────────────────────────────────────────────
 @router.get("/version-check")
 async def version_check(x_api_key: str = Header(default="")):
-    """S3의 plugin/latest.json을 읽어 최신 버전 정보를 반환한다.
-
-    Response:
-        {
-            "latest_version": "1.0.0",
-            "release_notes": "초기 배포",
-            "file_size": 12345678
-        }
-    """
+    """S3의 plugin/latest.json을 읽어 최신 버전 정보를 반환한다."""
     if not await _verify_api_key(x_api_key):
         raise HTTPException(status_code=401, detail="유효하지 않은 API Key입니다.")
 
@@ -75,11 +67,7 @@ async def version_check(x_api_key: str = Header(default="")):
 # ── 2. 바이너리 스트리밍 다운로드 ──────────────────────────────────────
 @router.get("/download")
 async def download_plugin(x_api_key: str = Header(default="")):
-    """S3에서 최신 플러그인 zip을 읽어 HTTP 응답 본문에 바이트 스트림으로 전송.
-
-    클라이언트는 이 엔드포인트에 GET 요청 → 응답 Body를 파일로 저장하면 됨.
-    S3 접근은 백엔드만 수행하므로 버킷 비공개 유지 가능.
-    """
+    """S3에서 최신 플러그인 zip을 읽어 HTTP 응답 본문에 바이트 스트림으로 전송."""
     if not await _verify_api_key(x_api_key):
         raise HTTPException(status_code=401, detail="유효하지 않은 API Key입니다.")
 
@@ -95,11 +83,14 @@ async def download_plugin(x_api_key: str = Header(default="")):
         version = meta.get("latest_version", "unknown")
         file_size = meta.get("file_size", 0)
 
-        # 2) S3에서 오브젝트를 직접 스트리밍
-        s3_obj = s3.s3_client.get_object(
-            Bucket=s3.bucket_name,
-            Key=zip_key,
-        )
+        # 2) S3에서 오브젝트를 가져오기 (동기 I/O → 스레드로 비동기 처리)
+        def _get_s3_object():
+            return s3.s3_client.get_object(
+                Bucket=s3.bucket_name,
+                Key=zip_key,
+            )
+
+        s3_obj = await asyncio.to_thread(_get_s3_object)
         body = s3_obj["Body"]
         content_length = s3_obj.get("ContentLength", file_size)
 
@@ -138,3 +129,4 @@ async def download_plugin(x_api_key: str = Header(default="")):
             status_code=500,
             detail=f"플러그인 다운로드 실패: {str(e)}"
         )
+

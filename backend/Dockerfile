@@ -21,7 +21,7 @@ RUN mkdir -p /app/models
 
 RUN pip install --no-cache-dir uv
 
-COPY backend/requirements.txt /app/requirements.txt
+COPY requirements.txt /app/requirements.txt
 RUN uv pip install --system --no-cache -r /app/requirements.txt
 
 COPY backend /app/backend
