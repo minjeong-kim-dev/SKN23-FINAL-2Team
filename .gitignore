@@ -122,3 +122,12 @@ catboost_info/
 
 # --- Vite 자동 생성 캐시 ---
 frontend/.vite/
+
+
+# --- kjw ---
+file_scale.py
+*.bak*
+*.dwl*
+*.dwl2*
+debug_*.json
+generate_test_elec_dxf.py

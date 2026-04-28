@@ -628,7 +628,9 @@ namespace CadSllmAgent.Extraction
 
         private static void FillMText(CadEntity c, MText mt)
         {
-            c.Text = mt.Text;
+            // mt.Text에 MText 서식 코드({\\fArial;} 등)가 남아있는 경우를 방어
+            // CleanMText()로 순수 텍스트만 추출하여 LLM에 전달
+            c.Text = CleanMText(mt.Text ?? mt.Contents ?? "");
             c.InsertPoint = new CadPoint
             {
                 X = Math.Round(mt.Location.X, 4),
@@ -782,14 +784,56 @@ namespace CadSllmAgent.Extraction
             return attrs.Count > 0 ? attrs : null;
         }
 
+        // AutoCAD ACI 표준 7색 — LLM이 전선 상(phase) 색상을 인식할 수 있도록 이름 병기
+        private static readonly Dictionary<int, string> _aciColorNames = new()
+        {
+            { 1, "RED"     },
+            { 2, "YELLOW"  },
+            { 3, "GREEN"   },
+            { 4, "CYAN"    },
+            { 5, "BLUE"    },
+            { 6, "MAGENTA" },
+            { 7, "WHITE"   },
+        };
+
+        /// <summary>
+        /// entity의 색상을 문자열로 반환합니다.
+        /// ACI 표준 7색은 "N(NAME)" 형식(예: "1(RED)")으로, 나머지는 인덱스 숫자만 반환합니다.
+        /// </summary>
         private static string GetColorString(Entity ent)
         {
             return ent.Color.ColorMethod switch
             {
                 Autodesk.AutoCAD.Colors.ColorMethod.ByLayer => "BYLAYER",
                 Autodesk.AutoCAD.Colors.ColorMethod.ByBlock => "BYBLOCK",
-                _ => ent.Color.ColorIndex.ToString()
+                _ => _aciColorNames.TryGetValue(ent.Color.ColorIndex, out var name)
+                     ? $"{ent.Color.ColorIndex}({name})"
+                     : ent.Color.ColorIndex.ToString()
             };
+        }
+
+        // MText 서식 코드 제거용 정규식
+        // {\fArial|b0|i0|c0|p34;}, {\C1;}, \P(단락구분), \\(이스케이프 백슬래시) 등 제거
+        private static readonly System.Text.RegularExpressions.Regex _mtextFormatRe =
+            new System.Text.RegularExpressions.Regex(
+                @"\{\\[^}]*\}|\\[A-Za-z]\d*;|\\[Pp]",
+                System.Text.RegularExpressions.RegexOptions.Compiled
+            );
+
+        /// <summary>
+        /// MText 서식 코드를 제거하고 순수 텍스트를 반환합니다.
+        /// mt.Text가 이미 클린하면 그대로 사용하고, 서식 코드가 남아있으면 정규식으로 제거합니다.
+        /// </summary>
+        private static string CleanMText(string rawText)
+        {
+            if (string.IsNullOrEmpty(rawText)) return rawText ?? "";
+            // 서식 코드가 없으면 바로 반환 (성능 최적화)
+            if (!rawText.Contains('\\') && !rawText.Contains('{'))
+                return rawText.Trim();
+            var cleaned = _mtextFormatRe.Replace(rawText, " ");
+            // 연속 공백 정리 및 줄바꿈 통일
+            cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"\s+", " ");
+            return cleaned.Trim();
         }
 
         private static string GetLineweightString(Entity ent)

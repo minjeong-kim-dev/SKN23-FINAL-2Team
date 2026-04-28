@@ -679,17 +679,79 @@ def _entity_by_object_id(object_id: str, entities: list, entity_by: dict) -> dic
     oid = str(object_id).strip()
     if not oid:
         return {}
+    # 1차: 정확한 키 매칭
     e = entity_by.get(oid) or entity_by.get(object_id)
     if isinstance(e, dict) and e:
         return e
+    # 2차: 대소문자 무시 (LLM이 hex 핸들을 소문자로 출력하는 경우 대비)
+    oid_upper = oid.upper()
+    oid_lower = oid.lower()
+    if oid_upper != oid:
+        e = entity_by.get(oid_upper)
+        if isinstance(e, dict) and e:
+            return e
+    if oid_lower != oid:
+        e = entity_by.get(oid_lower)
+        if isinstance(e, dict) and e:
+            return e
+    # 3차: 전체 목록 선형 탐색 (대소문자 무시)
     for ent in entities or []:
         if not isinstance(ent, dict):
             continue
         tags = (ent.get("attributes") or {}).get("TAG_NAME")
         for k in (ent.get("handle"), ent.get("id"), ent.get("block_name"), tags):
-            if k is not None and str(k).strip() == oid:
+            if k is not None and str(k).strip().upper() == oid_upper:
                 return ent
     return {}
+
+
+def _bbox_from_entity(ent: dict) -> dict | None:
+    """엔티티 dict에서 bbox를 추출하거나 위치 좌표로 합성합니다.
+    C# 추출 데이터는 항상 bbox를 포함하지만, 파서가 변환한 데이터는 없을 수 있으므로 방어적 처리.
+    """
+    bbox = ent.get("bbox")
+    if isinstance(bbox, dict) and bbox:
+        # 키 유효성 확인
+        if all(k in bbox for k in ("x1", "y1", "x2", "y2")):
+            return bbox
+
+    # bbox가 없으면 위치 좌표에서 합성 (작은 영역으로 지정)
+    _SYNTH_HALF = 50.0  # 100mm × 100mm 합성 영역
+    
+    # ==== 테스트 0428'1230 ====
+    
+    # 1순위: LINE 객체는 start/end의 중간점(Midpoint)을 중심으로 사용
+    if ent.get("type") == "LINE":
+        s = ent.get("start")
+        e = ent.get("end")
+        if isinstance(s, dict) and isinstance(e, dict):
+            try:
+                cx = (float(s.get("x", 0)) + float(e.get("x", 0))) / 2
+                cy = (float(s.get("y", 0)) + float(e.get("y", 0))) / 2
+                return {
+                    "x1": cx - _SYNTH_HALF, "y1": cy - _SYNTH_HALF,
+                    "x2": cx + _SYNTH_HALF, "y2": cy + _SYNTH_HALF
+                }
+            except (TypeError, ValueError): pass
+    # ===============================
+
+    # 2순위: 기타 객체 (INSERT, CIRCLE 등)
+    for pos_key in ("insert_point", "center", "position", "start"):
+        pos = ent.get(pos_key)
+        if isinstance(pos, dict):
+            try:
+                cx = float(pos.get("x", 0) or 0)
+                cy = float(pos.get("y", 0) or 0)
+                if cx or cy:
+                    return {
+                        "x1": cx - _SYNTH_HALF,
+                        "y1": cy - _SYNTH_HALF,
+                        "x2": cx + _SYNTH_HALF,
+                        "y2": cy + _SYNTH_HALF,
+                    }
+            except (TypeError, ValueError):
+                pass
+    return None
 
 
 def _resolve_entity_for_violation(
@@ -815,11 +877,18 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         if v.get("proposed_action"):
             _violation_dict["proposed_action"] = v["proposed_action"]
             
+        # handle: 실제 CAD hex 핸들 우선. 엔티티를 못 찾은 경우 obj_id가 fallback이 되어
+        # C#에서 Convert.ToInt64(hex, 16) 실패 가능성이 있으므로 가능한 한 실제 handle을 사용.
+        _handle = ent.get("handle") or fix.get("handle") or obj_id
+
+        # bbox: C# RevCloud/ZoomToEntity 양쪽 모두 null이면 완전히 무기능 → 반드시 채움
+        _bbox = _bbox_from_entity(ent)
+
         annotated_entities.append({
-            "handle": ent.get("handle") or fix.get("handle") or obj_id,
+            "handle": _handle,
             "type":   ent.get("type", ""),
             "layer":  ent.get("layer", ""),
-            "bbox":   ent.get("bbox"),
+            "bbox":   _bbox,
             "violation": _violation_dict,
         })
 

@@ -174,8 +174,16 @@ class ParserAgent:
             "material": material,
             "attributes": attrs,
         }
-        # start/end/bbox 기하 좌표는 LLM 프롬프트 토큰을 낭비하므로 전달하지 않음
-        # (ComplianceAgent는 규정 검증에 이 필드를 직접 사용하지 않음)
+        # LINE/ARC 타입은 끝점(start, end)을 보존 — 파이프 위상 분석(단선 감지)에 필수
+        if raw_type.upper() in ("LINE", "ARC", "POLYLINE", "LWPOLYLINE"):
+            if item.get("start"):
+                out_el["start"] = item["start"]
+            if item.get("end"):
+                out_el["end"] = item["end"]
+            if item.get("length") is not None:
+                out_el["length"] = item["length"]
+            if item.get("vertices"):
+                out_el["vertices"] = item["vertices"]
 
         lr = item.get("layer_role")
         if lr is not None:
