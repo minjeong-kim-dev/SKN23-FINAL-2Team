@@ -13,6 +13,7 @@ Modification History:
 
 import json
 import logging
+import math
 import re
 from typing import Any
 
@@ -36,6 +37,42 @@ def _infer_fire_category(layer: str, raw_type: str, block_name: str = "") -> str
         if pattern.search(text):
             return category
     return "unknown"
+
+
+def _compute_fire_topology(elements: list) -> dict:
+    """
+    sprinkler 카테고리 헤드들의 pairwise 거리를 계산한다.
+    결과는 compliance 프롬프트의 fire_topology 필드로 전달된다.
+    """
+    heads = [
+        el for el in elements
+        if isinstance(el, dict)
+        and el.get("fire_category") == "sprinkler"
+        and isinstance(el.get("position"), dict)
+    ]
+    if len(heads) < 2:
+        return {"sprinkler_spacings": [], "min_spacing_mm": 0.0, "max_spacing_mm": 0.0}
+
+    spacings: list[dict] = []
+    for i in range(len(heads)):
+        for j in range(i + 1, len(heads)):
+            pa = heads[i]["position"]
+            pb = heads[j]["position"]
+            dx = float(pa.get("x") or 0) - float(pb.get("x") or 0)
+            dy = float(pa.get("y") or 0) - float(pb.get("y") or 0)
+            dist = math.sqrt(dx * dx + dy * dy)
+            spacings.append({
+                "head_a": str(heads[i].get("handle") or heads[i].get("id") or ""),
+                "head_b": str(heads[j].get("handle") or heads[j].get("id") or ""),
+                "distance_mm": round(dist, 1),
+            })
+
+    dists = [s["distance_mm"] for s in spacings]
+    return {
+        "sprinkler_spacings": spacings,
+        "min_spacing_mm": min(dists),
+        "max_spacing_mm": max(dists),
+    }
 
 
 class ParserAgent:
@@ -138,7 +175,10 @@ class ParserAgent:
             })
 
         logging.debug("[FireParserAgent] parse() elements=%d", len(elements))
-        return {"elements": elements}
+        return {
+            "elements": elements,
+            "fire_topology": _compute_fire_topology(elements),
+        }
 
     # ── 레거시 인터페이스 (hasattr 어댑터 호환) ──────────────────────────────
 

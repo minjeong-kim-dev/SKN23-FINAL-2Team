@@ -34,19 +34,27 @@ def call_query_agent(query: str):
 
 
 @tool
-def call_review_agent(review_context: str = None):
+def call_review_agent(target_id: str = "ALL"):
     """
     도면 내 소방 설비들에 대해 NFSC 기준 준수 여부를 종합 검토하고 위반사항을 분석합니다.
-    검토할 구역명이나 특정 설비군 정보를 선택적으로 받을 수 있습니다.
+    검토할 설비 ID를 입력받으며, 전체 도면 검토 시 ALL을 사용합니다.
     """
     pass
 
 
 @tool
-def call_action_agent(action_data: str):
+def call_action_agent(modifications: str = ""):
     """
     분석된 위반사항에 대해 도면 수정 명령(RevCloud, 마킹 등)을 생성하여 C# 클라이언트로 전송 대기합니다.
     수정 대상 및 명령 정보를 포함한 JSON 데이터를 입력으로 받습니다.
+    """
+    pass
+
+
+@tool
+def get_cad_entity_info(handle: str):
+    """
+    CAD 도면에서 특정 handle의 엔티티 정보를 상세 조회합니다.
     """
     pass
 
@@ -56,6 +64,7 @@ FIRE_LANGCHAIN_TOOLS = [
     call_query_agent,
     call_review_agent,
     call_action_agent,
+    get_cad_entity_info,
 ]
 
 # workflow_handler / llm_service.generate_answer 호출 시 사용하는 OpenAI Tool Dict 스키마
@@ -82,11 +91,12 @@ FIRE_SUB_AGENT_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "review_context": {
+                    "target_id": {
                         "type": "string",
-                        "description": "검토할 구역명이나 특정 설비군 정보 (선택사항)",
+                        "description": "검토 대상 설비 ID. 전체 도면 검토 시 'ALL'을 입력하세요.",
                     }
                 },
+                "required": ["target_id"],
             },
         },
     },
@@ -98,12 +108,29 @@ FIRE_SUB_AGENT_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action_data": {
+                    "modifications": {
                         "type": "string",
                         "description": "수정 대상 및 명령 정보를 포함한 JSON 데이터",
                     }
                 },
-                "required": ["action_data"],
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_cad_entity_info",
+            "description": "CAD 도면에서 특정 handle의 엔티티 정보를 상세 조회합니다.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "handle": {
+                        "type": "string",
+                        "description": "조회할 CAD 객체의 handle 값",
+                    }
+                },
+                "required": ["handle"],
             },
         },
     },

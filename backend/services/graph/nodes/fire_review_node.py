@@ -66,10 +66,17 @@ async def _classify_intent(user_message: str) -> str:
 
     action_keywords = (
         "수정", "변경", "옮겨", "이동", "교체", "삭제", "적용",
+        "위로", "아래로", "올려", "내려", "좌측", "우측", "왼쪽", "오른쪽",
         "modify", "move", "delete", "replace", "apply",
     )
     if any(k in msg for k in action_keywords):
         return "action"
+
+    fix_keywords = (
+        "수정안", "수정 방법", "고치는 방법", "어떻게 고쳐", "fix suggestion",
+    )
+    if any(k in msg for k in fix_keywords):
+        return "fix_suggestion"
 
     review_keywords = (
         "검토", "리뷰", "위반", "법규", "기준", "점검", "진단",
@@ -85,11 +92,12 @@ async def _classify_intent(user_message: str) -> str:
         return "answer"
 
     system_prompt = """당신은 소방 설비 AI 라우터입니다.
-사용자 요청을 answer, review, action 중 하나로 분류하세요.
+사용자 요청을 answer, review, fix_suggestion, action 중 하나로 분류하세요.
 - answer: 일반 질의, 법규 설명, 인사
 - review: 도면 검토, 위반 탐지, 기준 점검
+- fix_suggestion: 이미 발견된 위반 또는 특정 항목의 수정 방법 제안
 - action: 수정 지시, 변경, 이동, 교체
-반드시 JSON {\"intent\": \"answer\" | \"review\" | \"action\"} 형식으로만 답하세요."""
+반드시 JSON {\"intent\": \"answer\" | \"review\" | \"fix_suggestion\" | \"action\"} 형식으로만 답하세요."""
     try:
         res = await llm_service.generate_answer(
             messages=[
@@ -99,7 +107,10 @@ async def _classify_intent(user_message: str) -> str:
             response_format={"type": "json_object"},
         )
         if isinstance(res, dict):
-            return str(res.get("intent") or "answer")
+            intent = str(res.get("intent") or "answer")
+            if intent not in ("answer", "review", "fix_suggestion", "action"):
+                return "answer"
+            return intent
     except Exception:
         pass
     return "answer"
@@ -206,13 +217,18 @@ async def _run_fire(state: AgentState, db: AsyncSession) -> AgentState:
 
     context["raw_layout_data"] = raw_layout
 
-    if has_drawing and intent != "answer":
+    if has_drawing and intent in ("review", "fix_suggestion"):
         mapper = MappingAgent.get_instance(org_id=org_id)
         mapping_result = await mapper.execute_async(drawing_data)
         context["mapping_table"] = mapping_result
         context["style_map"] = mapping_result.get("style_map", {})
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"] = True
+    elif has_drawing and intent == "action":
+        context["mapping_table"] = {}
+        context["style_map"] = {}
+        context["entity_type_map"] = {}
+        context["is_mapped"] = False
 
     system_prompt = _build_system_prompt(context, memory_text)
     tool_calls = await llm_service.generate_answer(
@@ -252,7 +268,7 @@ def _make_fallback_call(
                 "arguments": json.dumps({"query": message or "소방 법규 질의"}, ensure_ascii=False),
             }
         }
-    if has_drawing and intent == "review":
+    if has_drawing and intent in ("review", "fix_suggestion"):
         target_id = ids[0] if len(ids) == 1 else "ALL"
         return {
             "function": {

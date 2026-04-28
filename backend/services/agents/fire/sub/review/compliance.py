@@ -30,7 +30,7 @@ _FIRE_VIOLATION_TYPES_STR = (
 
 _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 규정 검증 서브 에이전트'입니다.
 오직 RAG를 통해 제공된 [NFSC 법규 규정]만을 근거로 [현재 도면 데이터]의 정합성을 평가하십시오.
-사전 학습된 외부 지식을 개입시켜서는 안 됩니다.
+사전 학습된 외부 지식을 단독으로 개입시켜서는 안 됩니다.
 
 [도면 데이터 필드 설명]
 각 설비(element)는 다음 필드를 가집니다:
@@ -41,12 +41,37 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 �
   - layer        : CAD 레이어명
   - position     : 설치 좌표 {{"x": float, "y": float}}
   - attributes   : BLOCK 속성 dict
+  - fire_topology: 스프링클러 헤드 간 거리 분석 결과 (sprinkler_spacings, min_spacing_mm, max_spacing_mm)
 
 [검증 지침]
 1. 규정 수치 추출: NFSC 법규에서 이격 거리, 설치 반경, 높이 기준, 설치 수량, 압력 기준 등을 파악합니다.
 2. 상태 비교: 도면 데이터의 실제 수치와 기준값을 대조하여 위반 여부를 계산합니다.
    수치가 0 또는 UNKNOWN인 경우 해당 항목의 위반 여부는 판단하지 마십시오.
-3. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
+3. 헤드 간격 검토: fire_topology.sprinkler_spacings 배열의 distance_mm 값으로만 헤드 간격 위반을 판단하십시오.
+   이 배열이 비어 있으면 헤드 간격 위반을 절대 보고하지 마십시오.
+4. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
+
+[규정 적용 일관성 필수 준수 (오검출 방지 9계명)]
+각 위반 항목(violation)을 작성할 때 반드시 아래 규칙을 지키십시오. 위반하면 결과 자체가 폐기됩니다.
+
+1. 설비 유형 엄격 일치: reference_rule에 인용한 규정의 설비 유형(예: 스프링클러 헤드, 소화전)이
+   equipment_id의 실제 설비 유형과 완벽히 일치해야 합니다. 유사 용도라도 교차 적용 금지.
+2. 방향 일치 절대 준수: required_value의 방향(이하/이상)은 reference_rule의 기준값 방향과 동일해야 합니다.
+   - 규정이 "X 이하/미만"이면 required_value도 "X 이하/미만"
+   - 규정이 "X 이상/초과"이면 required_value도 "X 이상/초과"
+3. 상식 개입 및 환각 금지 (Strict RAG): reference_rule은 반드시 제공된 [NFSC 법규 규정]에서 직접 인용해야 합니다.
+   NFSC에 명시되지 않은 일반 소방 지식을 동원하여 위반을 창조하지 마십시오.
+4. 정보 누락은 위반이 아님 (증거 우선주의): 비교해야 할 속성이 도면 데이터에 없거나 0이면
+   위반 검증에서 제외하십시오. 증거 없는 위반 보고는 금지됩니다.
+5. 조건부 규정의 엄격한 확인: 규정이 특정 조건("옥외 설치 시", "습식 스프링클러의 경우")을 전제할 때,
+   현재 설비가 해당 조건에 부합한다는 명백한 데이터 근거가 없으면 위반으로 판정하지 마십시오.
+6. fire_topology 근거 없는 이격 위반 금지: 헤드 간격 위반은 반드시 fire_topology.sprinkler_spacings의
+   distance_mm 수치로만 판단하십시오. 이 수치가 없으면 이격 관련 violation을 절대 보고하지 마십시오.
+7. 정상 상태 보고 금지: 규정을 만족한 정상 설비는 violations 배열에 절대 포함하지 마십시오.
+8. 단위 통일 환산 필수: 시방서 수치(m)와 도면 데이터(mm)의 단위가 다르면
+   반드시 동일 단위로 환산하여 비교하십시오. 단순 문자열 비교로 인한 오검출 금지.
+9. 0.0 및 데이터 부재 시 위반 보고 절대 금지: 속성이 0.0이거나 아예 없는 객체는
+   분석 데이터가 부족한 것이지 '기준 미달'이 아닙니다. 절대 포함하지 마십시오.
 
 [출력 JSON 스키마]
 반드시 아래 구조의 JSON 객체만 반환하고, 부가 설명은 절대 포함하지 마십시오.
@@ -141,7 +166,7 @@ class ComplianceAgent:
             async with sem:
                 sub: dict = {"elements": el_chunk}
                 if k == 0 and isinstance(parsed, dict):
-                    for key in ("error", "metadata"):
+                    for key in ("error", "metadata", "fire_topology"):
                         if key in parsed and parsed.get(key) is not None:
                             sub[key] = parsed[key]
                 sub_str = json.dumps(sub, ensure_ascii=False)

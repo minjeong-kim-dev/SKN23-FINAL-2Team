@@ -24,6 +24,56 @@ from backend.services.agents.fire.sub.review.compliance import ComplianceAgent
 from backend.services.agents.fire.sub.review.report import ReportAgent
 from backend.services.agents.fire.sub.review.revision import RevisionAgent
 from backend.services.agents.fire.sub.action import ActionAgent
+from backend.services.agents.fire.rag_engine import FireRagEngine
+
+
+# ── 낙서/노이즈 엔티티 감지 ──────────────────────────────────────────────────
+# LINE/CIRCLE 등 기하 도형은 제목 란·테두리 등 정상 도면 요소와 구분 불가 — 제외
+# 타입 자체로 비설비임이 확실한 것만 잡는다
+_NOISE_RAW_TYPES: frozenset[str] = frozenset({"DIMENSION", "HATCH", "VIEWPORT"})
+_TEXT_TYPES: frozenset[str] = frozenset({"MTEXT", "TEXT", "ATTDEF"})
+
+
+def _detect_noise_entities(elements: list) -> list:
+    """
+    파싱된 소방 엔티티 목록에서 노이즈 의심 항목을 탐지한다.
+    반환값은 ComplianceAgent violations 스키마와 동일한 dict 리스트.
+    proposed_action.type = "DELETE" → C# DrawingPatcher가 바로 처리 가능.
+
+    감지 기준 (신뢰도 높은 타입 기반만):
+      - DIMENSION / HATCH / VIEWPORT : 레이어 무관, 항상 비설비 객체
+      - TEXT/MTEXT + fire_category=unknown : 소방과 무관한 텍스트
+    """
+    noise: list[dict] = []
+    for el in elements:
+        if not isinstance(el, dict):
+            continue
+        handle = str(el.get("handle") or el.get("id") or "").strip()
+        if not handle:
+            continue
+        layer = str(el.get("layer") or "").strip()
+        raw_type = str(el.get("raw_type") or el.get("type") or "").upper().strip()
+        # fire_category 없으면 "unknown" 처리 — 소방 설비 미분류 텍스트로 취급하는 것이 의도된 동작
+        fire_category = el.get("fire_category") or "unknown"
+        current = f"layer={layer}, type={raw_type}"
+        reason: str | None = None
+
+        if raw_type in _NOISE_RAW_TYPES:
+            reason = f"설비가 아닌 주석·표현 객체({raw_type})입니다."
+        elif raw_type in _TEXT_TYPES and fire_category == "unknown":
+            reason = f"소방 설비와 무관한 텍스트 객체({raw_type})입니다."
+
+        if reason:
+            noise.append({
+                "equipment_id": handle,
+                "violation_type": "noise_entity",
+                "severity": "WARNING",
+                "reason": reason,
+                "current_value": current,
+                "required_value": "소방 설비 레이어(SP-, FIRE 등)에 배치된 인식 가능한 설비",
+                "proposed_action": {"type": "DELETE"},
+            })
+    return noise
 
 
 class FireWorkflowHandler:
@@ -41,6 +91,7 @@ class FireWorkflowHandler:
         self.report_agent     = ReportAgent()
         self.revision_agent   = RevisionAgent()
         self.action_agent     = ActionAgent()
+        self.rag_engine       = FireRagEngine(db)
 
     async def handle_tool_calls(
         self, tool_calls: list, context: Dict[str, Any]
@@ -71,7 +122,7 @@ class FireWorkflowHandler:
 
             # ── call_review_agent ─────────────────────────────────────────
             elif func_name == "call_review_agent":
-                target_id = args.get("target_id", "ALL")
+                target_id = args.get("target_id") or args.get("review_context") or "ALL"
                 raw_layout = context.get("raw_layout_data", "{}")
 
                 # 1. 도면 파싱
@@ -96,19 +147,18 @@ class FireWorkflowHandler:
                     else:
                         effective_target = "ALL"
 
-                # 3. 소방 법규 RAG 검색
+                # 3. 소방 법규 RAG 검색 (소방 전용 멀티쿼리 엔진)
                 review_scope = "선택 영역" if active_ids else "전체 도면"
                 query_text = (
                     f"{review_scope} 소방 설비 도면 법규 검토 기준"
                     if effective_target == "ALL"
                     else f"{effective_target} 소방 설비 기준"
                 )
-                rag_results = await self.query_agent.execute(
+                rag_results = await self.rag_engine.retrieve(
                     query_text,
                     spec_guid=context.get("spec_guid"),
                     org_id=context.get("org_id"),
-                    domain="fire",
-                    limit=3,
+                    final_limit=8,
                 )
                 spec_context = "\n".join(
                     r["content"] for r in rag_results if r.get("content")
@@ -135,6 +185,15 @@ class FireWorkflowHandler:
                             "[FireWorkflowHandler] compliance 검증 타임아웃(120s) — 빈 violations 반환"
                         )
                         violations = []
+
+                # 4-1. 낙서/노이즈 감지 (규칙 기반, LLM 불필요)
+                noise_violations = _detect_noise_entities(elements)
+                if noise_violations:
+                    logging.info(
+                        "[FireWorkflowHandler] 낙서 의심 엔티티 %d건 감지",
+                        len(noise_violations),
+                    )
+                violations = violations + noise_violations
 
                 # 5. 리포트 생성
                 report = self.report_agent.generate(
