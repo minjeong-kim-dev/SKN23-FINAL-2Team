@@ -89,9 +89,8 @@ services:
       # Redis
       REDIS_URL:   redis://redis_cache:6379/0
       # AI 모델 캐시 (볼륨 마운트와 일치)
+      # 최초 기동 시 모델 자동 다운로드 → 이후 캐시 사용
       HF_HOME:              /app/models
-      HF_HUB_OFFLINE:       "1"
-      TRANSFORMERS_OFFLINE: "1"
       # Langfuse 트레이싱 (선택 — langfuse 서비스 비활성화 시 빈 값 유지)
       LANGFUSE_HOST:        ${LANGFUSE_HOST:-http://langfuse-server:3000}
       LANGFUSE_PUBLIC_KEY:  ${LANGFUSE_PUBLIC_KEY:-}
@@ -104,12 +103,11 @@ services:
       # OpenAI
       OPENAI_API_KEY:        ${OPENAI_API_KEY:-}
     volumes:
-      # 호스트의 ./models 디렉터리를 컨테이너 /app/models 에 마운트 (읽기 전용)
-      # 최초 1회: python scripts/download_models.py  실행 후 시작
+      # 호스트의 ./models 디렉터리를 컨테이너 /app/models 에 마운트
+      # 최초 기동 시 model_check.py가 자동 다운로드 (쓰기 필요)
       - type: bind
         source: ${MODEL_DIR:-./models}
         target: /app/models
-        read_only: true
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health')\" 2>/dev/null || exit 1"]
       interval: 30s
