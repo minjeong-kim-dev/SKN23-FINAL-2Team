@@ -23,6 +23,7 @@ _FIRE_VIOLATION_ACTION_MAP: dict[str, str] = {
     "access_blocked":       "move_entity",
     "material_error":       "replace_material",
     "other_violation":      "manual_review",
+    "noise_entity":         "delete_entity",
 }
 
 
@@ -49,6 +50,7 @@ class RevisionAgent:
             "add_equipment":    self._add_equipment,
             "change_size":      self._change_size,
             "replace_material": self._replace_material,
+            "delete_entity":    self._delete_entity,
         }
         handler = handlers.get(action)
         if handler:
@@ -94,4 +96,11 @@ class RevisionAgent:
             "required_material": violation.get("required_value"),
             "current_material": violation.get("current_value"),
             "equipment_position": current,
+        }
+
+    @staticmethod
+    def _delete_entity(violation: dict, current: dict) -> dict:
+        return {
+            "action": "DELETE",
+            "reason": violation.get("reason", "낙서/노이즈 엔티티 삭제"),
         }
