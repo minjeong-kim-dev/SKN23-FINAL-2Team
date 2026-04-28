@@ -122,3 +122,5 @@ catboost_info/
 
 # --- Vite 자동 생성 캐시 ---
 frontend/.vite/
+# Plugin build artifacts
+build_output/
