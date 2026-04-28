@@ -101,11 +101,6 @@ def _split_elements_by_json_size(elements: list) -> list[list]:
         chunks.append(best)
         i += len(best)
     return chunks
-<<<<<<< HEAD
-
-=======
->>>>>>> ce88251c0bd02929f1d0b32b8956255a3adaf34e
-
 class ComplianceAgent:
     async def check_compliance_parsed(
         self, target_id: str, spec_context: str, parsed: dict

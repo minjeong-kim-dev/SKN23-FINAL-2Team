@@ -34,6 +34,7 @@ from backend.services.graph.state import AgentState
 from backend.services.graph.nodes.memory_summary_node import memory_summary_node
 from backend.services.graph.nodes.review_agent_template import review_agent_node
 from backend.services.graph.nodes.pipe_review_node import pipe_review_node
+from backend.services.graph.nodes.fire_review_node import fire_review_node
 
 # 1. 선형 워크플로우 빌더 (건축, 소방, 배관용)
 #    배관: LangGraph 노드 2개 — domain_node(=pipe_review_node) → memory_summary_node.
@@ -61,5 +62,5 @@ electric_review_graph = build_review_graph(node_fn=elec_review_node)
 
 pipe_review_graph = build_review_graph(node_fn=pipe_review_node)
 arch_review_graph = build_review_graph(node_fn=arch_review_node)
-fire_review_graph = build_review_graph(node_fn=review_agent_node)
+fire_review_graph = build_review_graph(node_fn=fire_review_node)
 review_graph = build_review_graph()
