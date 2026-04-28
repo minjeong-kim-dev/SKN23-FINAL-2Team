@@ -15,6 +15,7 @@ class ElectricViolationType(str, Enum):
     BREAKER_CAPACITY_ERROR   = "breaker_capacity_error"      # 차단기 용량 부족/초과
     CONDUIT_SIZE_ERROR       = "conduit_size_error"          # 배관 점적률 초과 (전선관 크기)
     GROUNDING_WIRE_ERROR     = "grounding_wire_error"        # 접지선 규격 미달
+    OPEN_CIRCUIT_ERROR       = "open_circuit_error"          # 회로 단선 (전선 끊김)
 
 class RevisionAction(str, Enum):
     CHANGE_CABLE_SIZE        = "change_cable_size"      # 전선 굵기 변경

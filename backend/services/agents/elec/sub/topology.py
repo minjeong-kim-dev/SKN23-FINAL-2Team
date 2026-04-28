@@ -29,8 +29,10 @@ from typing import Any
 
 _log = logging.getLogger(__name__)
 
-_CONN_TOL = 50.0
-_BLOCK_CONN_TOL_MUL = 3
+_CONN_TOL = 50.0           # 두 끝점이 이 거리 이내면 연결로 판정 (mm)
+_BREAK_DETECT_MAX = 200.0  # 이 거리 이내의 미연결 끝점 쌍 → 단선 후보로 보고 (mm)
+                            # 2000mm는 너무 넓어 정상 회로 단말부도 오보됨 → 200mm로 축소
+_BLOCK_CONN_TOL_MUL = 1.5
 _MAX_LINES = 5000
 
 _LINE_RAW  = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
@@ -73,8 +75,11 @@ class ElecTopologyBuilder:
     """전기 도면 회로 경로 및 분전반 연결 그래프 구성."""
 
     def build(self, elements: list[dict]) -> dict:
-        lines  = [e for e in elements if str(e.get("raw_type") or "").upper() in _LINE_RAW]
-        blocks = [e for e in elements if str(e.get("raw_type") or "").upper() in _BLOCK_RAW]
+        def _etype(e: dict) -> str:
+            return str(e.get("raw_type") or e.get("type") or "").upper()
+
+        lines  = [e for e in elements if _etype(e) in _LINE_RAW]
+        blocks = [e for e in elements if _etype(e) in _BLOCK_RAW]
 
         if len(lines) > _MAX_LINES:
             _log.warning("[ElecTopology] LINE %d개 초과 — 앞 %d개만 처리", len(lines), _MAX_LINES)
@@ -157,17 +162,130 @@ class ElecTopologyBuilder:
                             break
 
         unconnected = sum(1 for r in circuit_runs if not r["connected_panels"])
+
+        # ── [노이즈 필터] 짧은 고립 선 핸들 사전 수집 ──────────────────────────
+        # 단독 LINE 1개짜리 run이 100mm 미만이면 도면 노이즈(치수선 보조, 해칭 등)
+        # → dangling/broken 분석에서 제외하여 환각 방지
+        _NOISE_LINE_MAX_MM = 100.0
+        noise_handles: set[str] = set()
+        for run in circuit_runs:
+            if len(run["handles"]) == 1 and run["total_length"] < _NOISE_LINE_MAX_MM:
+                noise_handles.add(run["handles"][0])
+        if noise_handles:
+            _log.debug("[ElecTopology] 노이즈 고립 선 %d개 제외 (dangling 분석)", len(noise_handles))
+
+        # ── 단선(끊어진 선) 감지 ────────────────────────────────────────────────
+        # 각 LINE 끝점 중 어떤 다른 끝점과도 _CONN_TOL 이내에 없는 것이 "dangling endpoint"
+        # dangling endpoint 쌍 중 _BREAK_DETECT_MAX 이내면 → 의도적 단선으로 보고
+        all_endpoints: list[dict] = []  # {handle, side, x, y}
+        for line_ent in lines:
+            h = str(line_ent.get("handle") or "")
+            if h in noise_handles:
+                continue  # 노이즈 선은 분석에서 제외
+            s, t = _endpoints(line_ent)
+            if s:
+                all_endpoints.append({"handle": h, "side": "start", "x": s[0], "y": s[1]})
+            if t:
+                all_endpoints.append({"handle": h, "side": "end",   "x": t[0], "y": t[1]})
+
+        # 연결 여부 판정 — O(N²) 이지만 일반 도면 수준(수천 개)에서 충분히 빠름
+        dangling: list[dict] = []
+        for i, ep in enumerate(all_endpoints):
+            connected = False
+            for j, other in enumerate(all_endpoints):
+                if i == j or ep["handle"] == other["handle"]:
+                    continue
+                if math.hypot(ep["x"] - other["x"], ep["y"] - other["y"]) <= _CONN_TOL:
+                    connected = True
+                    break
+            if not connected:
+                dangling.append(ep)
+
+        # ── [핵심 필터] 블록(INSERT) 근처의 dangling endpoint 제거 ────────────
+        # 전선 끝점이 블록 삽입점(모터, 차단기, 분전반 등) 근처에서 끝나면
+        # 이는 "블록에 연결됨"을 의미하지, 단선이 아님.
+        # 블록 크기를 고려하여 _CONN_TOL * _BLOCK_CONN_TOL_MUL 범위 내 제거.
+        block_conn_radius = _CONN_TOL * _BLOCK_CONN_TOL_MUL
+        block_points: list[tuple[float, float]] = []
+        for e in blocks:
+            pt = _pt(e, "insert_point", "position", "center")
+            if pt:
+                block_points.append(pt)
+
+        if block_points:
+            pre_filter_count = len(dangling)
+            dangling = [
+                ep for ep in dangling
+                if not any(
+                    math.hypot(ep["x"] - bp[0], ep["y"] - bp[1]) <= block_conn_radius
+                    for bp in block_points
+                )
+            ]
+            block_filtered = pre_filter_count - len(dangling)
+            if block_filtered:
+                _log.debug(
+                    "[ElecTopology] 블록 근처 dangling %d개 제거 (블록 연결로 판정)",
+                    block_filtered,
+                )
+
+        # dangling 쌍 중 가까운 것들 → 단선(broken segment) 후보
+        broken_segments: list[dict] = []
+        reported: set[frozenset] = set()
+        for i, a in enumerate(dangling):
+            for b in dangling[i + 1:]:
+                if a["handle"] == b["handle"]:
+                    continue  # 같은 선의 두 끝점 — 단독 선분, 단선 아님
+                gap_mm = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
+                if gap_mm <= _BREAK_DETECT_MAX:
+                    pair_key = frozenset({a["handle"], b["handle"]})
+                    if pair_key in reported:
+                        continue
+                    reported.add(pair_key)
+                    broken_segments.append({
+                        "handle_a":  a["handle"],
+                        "side_a":    a["side"],
+                        "handle_b":  b["handle"],
+                        "side_b":    b["side"],
+                        "gap_mm":    round(gap_mm, 2),
+                        "midpoint":  {
+                            "x": round((a["x"] + b["x"]) / 2, 4),
+                            "y": round((a["y"] + b["y"]) / 2, 4),
+                        },
+                    })
+
+        if broken_segments:
+            _log.warning(
+                "[ElecTopology] 단선 감지: %d건 (dangling=%d)", len(broken_segments), len(dangling)
+            )
+
+        # ── 노이즈 회로 제거 (circuit_runs에서도) ────────────────────────────────
+        # 단독 LINE 1개짜리 run이 100mm 미만이면 도면 노이즈
+        # → compliance AI에 전달 시 "0.0SQ 위반" 환각의 원인이 되므로 제거
+        clean_runs = [
+            r for r in circuit_runs
+            if not (len(r["handles"]) == 1 and r["total_length"] < _NOISE_LINE_MAX_MM)
+        ]
+        noise_removed = len(circuit_runs) - len(clean_runs)
+        if noise_removed:
+            _log.debug("[ElecTopology] 노이즈 회로 %d개 제거 (circuit_runs)", noise_removed)
+
+        unconnected = sum(1 for r in clean_runs if not r["connected_panels"])
+
         _log.info(
-            "[ElecTopology] circuit_runs=%d unconnected=%d panels=%d",
-            len(circuit_runs), unconnected, len(panel_graph),
+            "[ElecTopology] circuit_runs=%d (noise_removed=%d) unconnected=%d panels=%d broken=%d",
+            len(clean_runs), noise_removed, unconnected, len(panel_graph), len(broken_segments),
         )
         return {
-            "circuit_runs": circuit_runs,
-            "panel_graph": panel_graph,
+            "circuit_runs":    clean_runs,
+            "panel_graph":     panel_graph,
+            "broken_segments": broken_segments,
+            "dangling_endpoints": dangling,
             "summary": {
-                "run_count": len(circuit_runs),
-                "total_lines": len(lines),
+                "run_count":         len(clean_runs),
+                "total_lines":       len(lines),
                 "unconnected_wires": unconnected,
-                "panel_count": len(panel_graph),
+                "panel_count":       len(panel_graph),
+                "broken_count":      len(broken_segments),
+                "noise_removed":     noise_removed,
             },
         }

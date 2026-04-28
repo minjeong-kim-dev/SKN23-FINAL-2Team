@@ -107,7 +107,7 @@ class ParserAgent:
             if voltage and not enriched_attrs.get("VOLTAGE"):
                 enriched_attrs["VOLTAGE"] = str(voltage)
 
-            parsed.append({
+            el_dict: dict = {
                 "id":           handle,
                 "handle":       handle,
                 "tag_name":     equipment_id,
@@ -118,7 +118,20 @@ class ParserAgent:
                 "voltage":      voltage,
                 "cable_sqmm":   cable_sqmm,
                 "attributes":   enriched_attrs,
-            })
+            }
+
+            # LINE/ARC 타입은 끝점(start, end)을 보존 — topology builder가 연결성 분석에 필수
+            if raw_type.upper() in ("LINE", "ARC", "POLYLINE", "LWPOLYLINE"):
+                if item.get("start"):
+                    el_dict["start"] = item["start"]
+                if item.get("end"):
+                    el_dict["end"] = item["end"]
+                if item.get("length") is not None:
+                    el_dict["length"] = item["length"]
+                if item.get("vertices"):
+                    el_dict["vertices"] = item["vertices"]
+
+            parsed.append(el_dict)
 
         return {"elements": parsed}
 

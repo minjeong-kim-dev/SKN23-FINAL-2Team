@@ -472,14 +472,21 @@ namespace CadSllmAgent.Services
                     }
                 }
 
-                // 2. 캐시된 bbox(과거) 사용
-                if (!bboxFound && payload.TryGetProperty("bbox", out var bbox))
+                // 2. 캐시된 bbox(Python 송신값) 폴백
+                // bbox JSON 값이 null인 경우 GetProperty 호출 시 InvalidOperationException 발생 → 명시적 null guard
+                if (!bboxFound
+                    && payload.TryGetProperty("bbox", out var bbox)
+                    && bbox.ValueKind == JsonValueKind.Object)
                 {
-                    x1 = bbox.GetProperty("x1").GetDouble();
-                    y1 = bbox.GetProperty("y1").GetDouble();
-                    x2 = bbox.GetProperty("x2").GetDouble();
-                    y2 = bbox.GetProperty("y2").GetDouble();
-                    bboxFound = true;
+                    try
+                    {
+                        x1 = bbox.GetProperty("x1").GetDouble();
+                        y1 = bbox.GetProperty("y1").GetDouble();
+                        x2 = bbox.GetProperty("x2").GetDouble();
+                        y2 = bbox.GetProperty("y2").GetDouble();
+                        bboxFound = true;
+                    }
+                    catch { /* bbox 구조 이상 — 무시하고 계속 */ }
                 }
 
                 if (!bboxFound) return;

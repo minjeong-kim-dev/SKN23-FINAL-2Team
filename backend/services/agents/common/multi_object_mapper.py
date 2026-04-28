@@ -51,6 +51,13 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+# ── 전역 상수: 함수 정의보다 먼저 선언해야 기본 파라미터 값으로 사용 가능 ────────────
+_SPATIAL_FILTER_THRESHOLD_MM: float = 50_000.0
+"""텍스트·블록 쌍 비교 시 이 거리 초과는 매핑 후보에서 제외.
+평면도(단선계통도 포함)는 텍스트-블록이 수 미터 떨어져 있을 수 있으므로
+50,000mm(50m)를 기본값으로 설정한다. score_kwargs의 max_distance_mm와
+동기화하여 실수로 후보를 너무 좁게 자르지 않도록 주의한다."""
+
 @dataclass
 class LayerBonusConfig:
     """
@@ -70,18 +77,21 @@ def _get_pos(entity: dict[str, Any]) -> tuple[float, float] | None:
 
 
 def _bbox_overlap(a: dict, b: dict) -> bool:
-    """두 엔티티의 bbox가 겹치거나 근접한지 확인합니다."""
+    """두 엔티티의 bbox가 겹치거나 근접한지 확인합니다.
+    CadBBox 직렬화 규격 (x1, y1, x2, y2) 기반.
+    """
     a_bbox = a.get("bbox") or {}
     b_bbox = b.get("bbox") or {}
     if not a_bbox or not b_bbox:
         return False
     try:
         margin = 50.0
+        # CadBBox JSON 필드: x1(min_x), x2(max_x), y1(min_y), y2(max_y)
         return not (
-            float(a_bbox.get("max_x", 0)) + margin < float(b_bbox.get("min_x", 0)) or
-            float(b_bbox.get("max_x", 0)) + margin < float(a_bbox.get("min_x", 0)) or
-            float(a_bbox.get("max_y", 0)) + margin < float(b_bbox.get("min_y", 0)) or
-            float(b_bbox.get("max_y", 0)) + margin < float(a_bbox.get("min_y", 0))
+            float(a_bbox.get("x2", 0)) + margin < float(b_bbox.get("x1", 0)) or
+            float(b_bbox.get("x2", 0)) + margin < float(a_bbox.get("x1", 0)) or
+            float(a_bbox.get("y2", 0)) + margin < float(b_bbox.get("y1", 0)) or
+            float(b_bbox.get("y2", 0)) + margin < float(a_bbox.get("y1", 0))
         )
     except (TypeError, ValueError):
         return False
@@ -91,7 +101,7 @@ def calculate_mapping_score(
     text_entity: dict[str, Any],
     block_entity: dict[str, Any],
     *,
-    max_distance_mm: float = 2000.0,
+    max_distance_mm: float = _SPATIAL_FILTER_THRESHOLD_MM,  # 기본값을 전역 상수와 일치
     distance_weight: float = 0.05,
     layer_bonus_config: LayerBonusConfig | None = None,
 ) -> float:
@@ -105,11 +115,18 @@ def calculate_mapping_score(
         dist = math.hypot(t_pos[0] - b_pos[0], t_pos[1] - b_pos[1])
 
         if dist < 100:
-            score += 500.0
-        elif dist < 500:
-            score += 300.0
+            score += 1500.0   # 초근접 (단선도/결선도 — 확정적 매칭)
+        elif dist < 300:
+            score += 800.0    # 근접 (단선도 일반)
+        elif dist < 1000:
+            score += 400.0    # 유효 범위 (단선도 원거리)
         elif dist < max_distance_mm:
-            score += max(0.0, (max_distance_mm - dist) * distance_weight)
+            # ── 연속 지수 감쇠 (평면도·대형 도면 대응) ──────────────────────
+            # 1000mm=400점 → max_distance_mm≈0점으로 부드럽게 감소
+            # 이 방식은 5000mm vs 8000mm 같은 미세한 거리 차이도 점수 차를 만들어
+            # 익명 블록(A$C072071E9)이 많은 도면에서 LLM fallback을 최소화한다.
+            t = (dist - 1000.0) / (max_distance_mm - 1000.0)  # 0~1 정규화
+            score += 400.0 * math.exp(-3.0 * t)  # 1000mm=400, 점진 감소
 
     if _bbox_overlap(text_entity, block_entity):
         score += 200.0
@@ -230,6 +247,25 @@ async def llm_fallback_resolver(
         logger.error("[llm_fallback_resolver] LLM 호출 실패, 후보 A 반환: %s", exc)
         return handle_a
 
+
+def _preparse_positions(
+    entities: list[dict[str, Any]],
+) -> list[tuple[float, float] | None]:
+    """
+    엔티티 리스트의 좌표를 (x, y) 튜플로 사전 파싱합니다.
+    루프 내 반복 파싱을 피해 매핑 성능을 개선합니다.
+    좌표가 없으면 None을 반환합니다.
+    """
+    result: list[tuple[float, float] | None] = []
+    for ent in entities:
+        pos = ent.get("insert_point") or ent.get("position") or ent.get("center") or {}
+        try:
+            result.append((float(pos.get("x", 0)), float(pos.get("y", 0))))
+        except (TypeError, ValueError, AttributeError):
+            result.append(None)
+    return result
+
+
 async def auto_map_entities(
     text_entities: list[dict[str, Any]],
     block_entities: list[dict[str, Any]],
@@ -238,33 +274,113 @@ async def auto_map_entities(
     domain_hint: str = "",
     score_kwargs: dict | None = None,
     llm_concurrency: int = 8,
+    spatial_threshold_mm: float = _SPATIAL_FILTER_THRESHOLD_MM,
 ) -> list[dict[str, Any]]:
+    """
+    텍스트-블록 간 최적 매핑을 계산합니다.
+
+    매핑 전략 (Greedy Assignment):
+    - 1단계: 모든 텍스트의 후보 쌍과 점수를 사전 계산합니다.
+    - 2단계: 전체 후보 쌍을 점수 내림차순으로 정렬합니다.
+    - 3단계: 점수가 높은 쌍부터 순서대로 "이미 매핑된 텍스트"는 건너뜁니다.
+             → 하나의 텍스트는 반드시 하나의 블록에만 매핑됩니다.
+
+    최적화:
+    - 좌표 사전 파싱(pre-parse): 루프 진입 전 모든 엔티티 좌표를 float 튜플로 변환
+    - 공간 필터링(spatial filter): spatial_threshold_mm 초과 블록은 후보 제외
+      → O(N×M) 전수 비교에서 O(N×k) (k ≪ M)로 복잡도 감소
+    """
     import asyncio
 
-    auto_results: list[dict[str, Any]] = []
-    ambiguous_tasks: list[tuple[dict, dict, dict]] = []
+    # ── 좌표 사전 파싱 ───────────────────────────────────────────────────────
+    text_positions  = _preparse_positions(text_entities)
+    block_positions = _preparse_positions(block_entities)
 
-    for text_ent in text_entities:
-        mapping_result = find_best_match(
+    # ── 공간 필터 임계값: score_kwargs의 max_distance_mm와 동기화 ──────────────
+    _max_dist = float((score_kwargs or {}).get("max_distance_mm", _SPATIAL_FILTER_THRESHOLD_MM))
+    _effective_spatial = max(spatial_threshold_mm, _max_dist)  # 더 넓은 쪽 사용
+
+    # ── Adaptive Ambiguity Threshold ──────────────────────────────────────────
+    # 단선도 근거리(score>=400): 점수 차 100 이상이어야 auto 판정 (기본)
+    # 평면도 원거리(score<400) : 연속 감쇠로 실제 차이가 생기므로 20점으로도 충분
+    # → 익명 블록 도면에서 LLM fallback 비율을 대폭 낮춤
+    _HIGH_CONF_THRESHOLD = max(ambiguity_threshold, 100.0)  # 근거리용 엄격 기준
+    _LOW_CONF_THRESHOLD  = 20.0                              # 원거리용 완화 기준
+
+    # ── 1단계: 모든 후보 쌍의 점수 사전 계산 ─────────────────────────────────
+    all_candidate_pairs: list[dict[str, Any]] = []
+
+    for t_idx, text_ent in enumerate(text_entities):
+        t_pos = text_positions[t_idx]
+
+        # ── 공간 필터링: _effective_spatial 이내 블록만 후보로 구성 ────────────
+        if t_pos is not None:
+            tx, ty = t_pos
+            candidates = [
+                block_entities[b_idx]
+                for b_idx, b_pos in enumerate(block_positions)
+                if b_pos is None or math.hypot(tx - b_pos[0], ty - b_pos[1]) <= _effective_spatial
+            ]
+        else:
+            candidates = block_entities
+
+        if not candidates:
+            continue
+
+        m_res = find_best_match(
             text_ent,
-            block_entities,
-            ambiguity_threshold=ambiguity_threshold,
+            candidates,
+            # 근거리(고신뢰) vs 원거리(저신뢰) adaptive threshold
+            ambiguity_threshold=_HIGH_CONF_THRESHOLD,
             score_kwargs=score_kwargs,
         )
 
-        if mapping_result.best is None:
+        if m_res.best is None:
             continue
 
-        if mapping_result.is_ambiguous and mapping_result.second is not None:
-            ambiguous_tasks.append((text_ent, mapping_result.best, mapping_result.second))
+        # ── Adaptive: 원거리 저신뢰 쌍은 더 낮은 threshold로 재판정 ──────────
+        # 둘 다 400점 미만(원거리)이면, 20점 이상 차이면 auto로 확정
+        if m_res.is_ambiguous and m_res.best_score < 400.0:
+            tight_gap = (m_res.best_score - m_res.second_score) if m_res.second else m_res.best_score
+            if tight_gap > _LOW_CONF_THRESHOLD:
+                m_res.is_ambiguous = False  # 원거리에서는 20점 차이면 충분
+
+        all_candidate_pairs.append({
+            "text_ent":     text_ent,
+            "best":         m_res.best,
+            "second":       m_res.second,
+            "score":        m_res.best_score,
+            "is_ambiguous": m_res.is_ambiguous,
+        })
+
+    # ── 2단계: 점수 내림차순 정렬 (확실한 짝부터 선점) ──────────────────────
+    all_candidate_pairs.sort(key=lambda x: x["score"], reverse=True)
+
+    # ── 3단계: Greedy Assignment — 중복 텍스트 방지 ──────────────────────────
+    auto_results:      list[dict[str, Any]]          = []
+    ambiguous_tasks:   list[tuple[dict, dict, dict]] = []
+    used_text_handles: set[str]                      = set()
+
+    for pair in all_candidate_pairs:
+        t_h = str(pair["text_ent"].get("handle", ""))
+        b_h = str(pair["best"].get("handle", ""))
+
+        if t_h in used_text_handles:
+            continue  # 이미 더 높은 점수로 매핑된 텍스트는 건너뜀
+
+        if pair["is_ambiguous"] and pair["second"] is not None:
+            ambiguous_tasks.append((pair["text_ent"], pair["best"], pair["second"]))
         else:
             auto_results.append({
-                "text_handle":  str(text_ent.get("handle", "")),
-                "block_handle": str(mapping_result.best.get("handle", "")),
-                "score":        mapping_result.best_score,
+                "text_handle":  t_h,
+                "block_handle": b_h,
+                "score":        pair["score"],
                 "method":       "auto",
             })
 
+        used_text_handles.add(t_h)
+
+    # ── LLM Fallback: 모호한 쌍만 AI에게 위임 ───────────────────────────────
     llm_results: list[dict[str, Any]] = []
     if ambiguous_tasks:
         sem = asyncio.Semaphore(llm_concurrency)
@@ -273,9 +389,7 @@ async def auto_map_entities(
             async with sem:
                 try:
                     winner = await llm_fallback_resolver(t, a, b, domain_hint=domain_hint)
-                    score = (
-                        find_best_match(t, [a, b], score_kwargs=score_kwargs).best_score
-                    )
+                    score  = find_best_match(t, [a, b], score_kwargs=score_kwargs).best_score
                     return {
                         "text_handle":  str(t.get("handle", "")),
                         "block_handle": winner,
@@ -291,4 +405,9 @@ async def auto_map_entities(
         )
         llm_results = [r for r in resolved if r is not None]
 
+    logger.debug(
+        "[auto_map_entities] 완료: text=%d blocks=%d → 자동=%d LLM=%d (공간필터 threshold=%.0fmm)",
+        len(text_entities), len(block_entities),
+        len(auto_results), len(llm_results), spatial_threshold_mm,
+    )
     return auto_results + llm_results

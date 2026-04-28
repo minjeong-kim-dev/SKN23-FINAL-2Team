@@ -20,8 +20,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math as _math
+import os
 import re
 import uuid
+
+# ── [긴급] Langfuse 에러로 인한 서버 종료 방지 (Tracing 비활성화) ──
+os.environ["LANGFUSE_PUBLIC_KEY"] = ""
+os.environ["LANGFUSE_SECRET_KEY"] = ""
+os.environ["LANGFUSE_HOST"] = ""
+# ──────────────────────────────────────────────────────────────────
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,6 +57,32 @@ from backend.services.graph.state import (
 
 logger = logging.getLogger(__name__)
 
+# ── 인접성 보호 임계값 (mm) ───────────────────────────────────────────────────
+# 비전기 레이어에 있는 BLOCK/INSERT가 이 거리 이내에 전기 엔티티가 있으면
+# 도메인 필터링에서 제외(보호)하여 AI에게 전달합니다.
+_ELEC_ADJACENCY_THRESHOLD_MM: float = 500.0
+
+
+def _entity_center(el: dict) -> tuple[float, float] | None:
+    """엔티티의 대표 좌표(중심)를 반환합니다."""
+    # BLOCK/INSERT: insert_point 우선
+    ip = el.get("insert_point") or el.get("position") or el.get("center")
+    if isinstance(ip, dict):
+        try:
+            return float(ip.get("x", 0)), float(ip.get("y", 0))
+        except (TypeError, ValueError):
+            pass
+    # bbox 중심값 폴백
+    bbox = el.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            return (
+                (float(bbox.get("x1", 0)) + float(bbox.get("x2", 0))) / 2.0,
+                (float(bbox.get("y1", 0)) + float(bbox.get("y2", 0))) / 2.0,
+            )
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 # ── LangGraph 노드 진입점 ─────────────────────────────────────────────────────
@@ -261,6 +295,8 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
                 domain_hint="전기",
                 log_prefix="[ElectricNode]",
                 layer_bonus_config=ELEC_LAYER_BONUS,
+                max_distance_mm=50_000.0,  # 평면도는 텍스트-블록이 수 미터 떨어져 있음
+                ambiguity_threshold=100.0,
             ),
         )
 
@@ -269,45 +305,97 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
         context["object_mapping"]  = obj_mappings
+
+        # ── [디버그] 매핑 데이터 저장 (어떤 텍스트가 어떤 블록에 묶였는지 확인용) ──
+        try:
+            import os
+            debug_map_dir = r"C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\SKN23-FINAL\SKN23-FINAL-2TEAM\backend\services\agents\elec"
+            os.makedirs(debug_map_dir, exist_ok=True)
+            debug_map_file = os.path.join(debug_map_dir, "debug_mapping_result.json")
+            with open(debug_map_file, "w", encoding="utf-8") as f:
+                json.dump(obj_mappings, f, ensure_ascii=False, indent=2)
+            print(f"[ElectricNode DEBUG] 매핑 데이터 저장 완료: {debug_map_file}")
+        except Exception as e:
+            print(f"[ElectricNode DEBUG] 매핑 데이터 저장 실패: {e}")
+        # ────────────────────────────────────────────────────────────────────────
         
         # ── [환각 방지] 도메인 필터링 및 유령 텍스트 물리적 제거 ──
         domain_tags = mapping_result.get("domain_tags", {})
         all_elements = drawing_data.get("entities", [])
         current_domain = "elec"
         filtered = []
-        
+
+        # ── [인접성 보호 전처리] 전기/공통/미태그 엔티티의 위치 사전 수집 ──
+        # 비전기 레이어에 있는 BLOCK이 이 좌표 집합 근처면 전기 장비로 보호한다.
+        safe_positions: list[tuple[float, float]] = []
+        for _el in all_elements:
+            _ly  = str(_el.get("layer", "")).upper()
+            _bn  = str(_el.get("block_name") or _el.get("name", "")).upper()
+            _tag = domain_tags.get(_ly) or domain_tags.get(_bn)
+            if _tag is None or _tag == current_domain or _tag == "common":
+                _pos = _entity_center(_el)
+                if _pos:
+                    safe_positions.append(_pos)
+
         for el in all_elements:
             etype = str(el.get("type", "")).upper()
-            
-            # [핵심] 유령 텍스트 제거 (내용이 공백인 TEXT/MTEXT 삭제)
+
+            # [핵심] 유령 텍스트 제거 및 표/주석 필터링
             if etype in ("TEXT", "MTEXT"):
                 txt = str(el.get("text") or el.get("attributes", {}).get("TEXT") or "").strip()
                 if not txt:
                     continue  # 내용 없는 텍스트는 필터링(제외)
-            
-            # [추가] 노이즈 필터링: 전용 레이어가 아니고 속성도 없는데 길이가 너무 짧은 선은 무시
+
+                # [환각 방지] 명확한 표 헤더만 제외 (데이터까지 지우지 않도록 주의)
+                _txt_up = txt.upper()
+                if any(k in _txt_up for k in ("DATA TABLE", "ANGLE SET DATA TABLE", "ENGINEER MODE")):
+                    logging.debug("[ElectricNode PROTECT] 표 헤더 제외: %s", txt)
+                    continue
+
+            # [LINE 필터링 완화] 너무 짧은 노이즈만 제거
             if etype == "LINE":
                 length = float(el.get("length") or 0)
-                attrs = el.get("attributes", {})
-                has_elec_attr = any(attrs.get(k) for k in ("sq", "voltage", "ampere", "capacity"))
-                
-                # 길이가 100mm 미만이고 전기 속성이 전혀 없는 단순 선은 노이즈로 간주
-                if length < 100 and not has_elec_attr:
+                if length < 10: # 10mm 미만만 진짜 노이즈로 간주
                     continue
-            
+
+            # [POLYLINE 필터링 완화]
+            if etype in ("POLYLINE", "LWPOLYLINE"):
+                length = float(el.get("length") or 0)
+                if length > 100000: # 도곽 테두리 수준(100m)만 제외
+                    continue
+
+            # [BLOCK 보존] 블록은 어떤 경우에도 필터링하지 않음
+            if etype in ("BLOCK", "INSERT"):
+                filtered.append(el)
+                continue
+
             ly = str(el.get("layer", "")).upper()
             bn = str(el.get("block_name") or el.get("name", "")).upper()
             tag = domain_tags.get(ly) or domain_tags.get(bn)
-            
-            # 전기(elec), 공통(common)이거나, 매핑되지 않아 태그가 없는 경우만 포함
+
+            # 기본적으로 모두 포함하되, 다른 도메인으로 명확히 태그된 경우만 제외
             if tag is None or tag == current_domain or tag == "common":
                 filtered.append(el)
-        
+            # [인접성 보호] 타 도메인으로 태그된 BLOCK도 인접 전기 엔티티가 있으면 보호
+            elif etype in ("BLOCK", "INSERT") and safe_positions:
+                pos = _entity_center(el)
+                if pos is not None:
+                    px, py = pos
+                    if any(
+                        _math.hypot(px - ex, py - ey) <= _ELEC_ADJACENCY_THRESHOLD_MM
+                        for ex, ey in safe_positions
+                    ):
+                        filtered.append(el)
+                        logging.debug(
+                            "[ElectricNode PROTECT] 인접성 보호 BLOCK 포함: handle=%s layer=%s",
+                            el.get("handle"), el.get("layer"),
+                        )
+
         if len(filtered) < len(all_elements):
             drawing_data["entities"] = filtered
             # LLM에 전달할 레이아웃 데이터도 필터링된 결과로 갱신
             context["raw_layout_data"] = json.dumps(drawing_data, ensure_ascii=False)
-            print(f"[ElectricNode FILTER] 도메인 필터링 완료: {len(all_elements)}건 -> {len(filtered)}건 (타 도메인 및 유령텍스트 제외)")
+            print(f"[ElectricNode FILTER] 도메인 필터링 완료: {len(all_elements)}건 -> {len(filtered)}건 (타 도메인/유령텍스트 제외, 인접 BLOCK 보호 포함)")
 
         # ── [디버그] 필터링이 완료된 깨끗한 엔티티 저장 (눈으로 확인용) ──
         try:
@@ -316,13 +404,24 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
             os.makedirs(debug_dir, exist_ok=True)  # 폴더가 없으면 안전하게 생성
             debug_file = os.path.join(debug_dir, "debug_entities.json")
             
+            # handle 기준 중복 제거
+            seen_handles: set[str] = set()
+            deduped: list = []
+            for _e in filtered:
+                _h = str(_e.get("handle", ""))
+                if _h and _h in seen_handles:
+                    continue
+                seen_handles.add(_h)
+                deduped.append(_e)
+
             debug_data = {
                 "summary": {
                     "total_raw": len(all_elements),
-                    "filtered_clean": len(filtered),
+                    "filtered_clean": len(deduped),
+                    "duplicates_removed": len(filtered) - len(deduped),
                     "timestamp_unix": t0
                 },
-                "clean_entities": filtered
+                "clean_entities": deduped
             }
             
             with open(debug_file, "w", encoding="utf-8") as f:
@@ -456,7 +555,7 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
     )
 
     return (
-        f"당신은 20년 경력의 전기 전문 엔지니어 AI 에이전트입니다.\n"
+        f"당신은 60년 경력의 전기 전문 엔지니어 AI 에이전트입니다.\n"
         f"{intent_line}\n"
         f"현재 상태: {drawing_status} | {mapping_status} | {pending_status}"
         f"{drawing_id_hint}"
@@ -472,6 +571,10 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"컨텍스트의 raw_layout_data가 그 엔티티만 담는 경우가 있으니 ALL로 둬도 그 범위만 검토됨.\n"
         f"- call_action_agent : 수정 지시 실행. 사용자가 원본 도면을 '수정', '변경', '교체', '옮기기', '그리기', '추가하기' 등을 요청하면 즉시 이 도구를 사용하여 수정/생성 명령을 생성하세요.\n"
         f"  * 중요: 현재 선택된 객체({len(context.get('active_object_ids') or [])}개)가 있다면 이 도구를 사용하여 즉시 처리하세요.\n\n"
+        f"[주의사항 - 환각 방지]\n"
+        f"1. 도면의 '표(Table)', '주석(Note)', '도면 범례'에 포함된 선(Line)이나 텍스트는 분석하지 마세요.\n"
+        f"2. 전선 속성(굵기, 재질 등)이 없는 일반 선을 보고 '굵기가 0이다'라고 분석하는 것은 환각입니다. 확실한 전선 객체만 검토하세요.\n"
+        f"3. 동일한 회로에서 발생하는 인접한 위반 사항들은 하나로 통합하여 요약 보고하세요.\n\n"
         f"[답변 형식] 도구 없이 직접 답할 때는 마크다운(### 소제목, - 글머리, **강조**)으로, "
         f"조항을 `---` 한 줄로만 이어 붙이지 말고 소제목·목록으로 구분하세요.\n\n"
         f"반드시 하나의 도구를 선택하세요."
