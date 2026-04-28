@@ -87,6 +87,7 @@ services:
       DB_USER:     ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
       # Redis
+      REDIS_HOST:  redis_cache
       REDIS_URL:   redis://redis_cache:6379/0
       # AI 모델 캐시 (볼륨 마운트와 일치)
       # 최초 기동 시 모델 자동 다운로드 → 이후 캐시 사용
