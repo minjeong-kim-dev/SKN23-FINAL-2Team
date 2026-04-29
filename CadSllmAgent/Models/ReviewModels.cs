@@ -100,6 +100,10 @@ namespace CadSllmAgent.Models
         /// <summary>1=속성(Safe) 2=블록/심볼(승인) 3=동적블록 4=자유형상(AI_PROPOSAL 덧그리기)</summary>
         [JsonPropertyName("modification_tier")]
         public int ModificationTier { get; set; } = 1;
+        /// <summary>Python confidence_score (0.0~1.0). 0.7 미만이면 RevCloud를 AI_REVIEW_LOW 레이어에 점선으로 표시.</summary>
+        [JsonPropertyName("confidence_score")]  public double? ConfidenceScore  { get; set; }
+        /// <summary>신뢰도가 낮은 이유 (Python confidence_reason)</summary>
+        [JsonPropertyName("confidence_reason")] public string? ConfidenceReason { get; set; }
         [JsonPropertyName("auto_fix")]    public AutoFix?    AutoFix     { get; set; }
     }
 

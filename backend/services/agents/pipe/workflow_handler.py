@@ -6,12 +6,14 @@ Description : PIPE_SUB_AGENT_TOOLS 스키마 기반 툴 호출 처리 및 서브
 
 Modification History :
     - 2026-04-09 (송주엽) : 서브 에이전트 연동 워크플로우 통제 로직 초기 작성
-    - 2026-04-14 (송주엽) : 생성자 인자 통일(session, db) 및 async 처리,
-                            QueryAgent/ComplianceAgent를 vector_service/llm_service 기반으로 수정
-    - 2026-04-15 (송주엽) : layout_data를 context.raw_layout_data로 fallback,
-                            target_id="ALL" 처리, parser 출력에서 current_layout 올바르게 추출
-    - 2026-04-19 (김지우) : get_cad_entity_info 툴 호출 및 결과 처리 로직 구현
-    - 2026-04-22 : call_review — ComplianceAgent.check_compliance_parsed (elements 다회 LLM)
+    - 2026-04-14 (송주엽) : 생성자 인자 통일(session, db) 및 async 처리
+    - 2026-04-15 (송주엽) : layout_data 폴백, target_id='ALL' 처리
+    - 2026-04-19 (김지우) : get_cad_entity_info 툴 연동
+    - 2026-04-22 : call_review — ComplianceAgent.check_compliance_parsed
+    - 2026-04-29 (송주엽) : #1 DeterministicChecker 통합
+                            #3 topology unit_factor 주입, total_length_mm
+                            #4 _build_domain_rag_queries 병렬 멀티쿼리
+                            #5 confidence 기반 violations 분리 출력
 """
 
 import asyncio
@@ -31,6 +33,7 @@ from backend.services.agents.pipe.sub.review.revision import RevisionAgent
 from backend.services.agents.pipe.sub.action import ActionAgent
 from backend.services.agents.pipe.sub.topology import PipeTopologyBuilder
 from backend.services.agents.pipe.sub.geometry import GeometryPreprocessor
+from backend.services.agents.pipe.sub.deterministic_checker import run_deterministic_checks
 
 
 _GAS_LAYER_RE = _re.compile(r"GAS|가스|L4", _re.IGNORECASE)
@@ -76,6 +79,54 @@ _DOMAIN_LAYER_RE = _re.compile(
 )
 
 
+_FIRE_LAYER_WH_RE = _re.compile(r"FIRE|SP[-_]|소화|SPRINK", _re.IGNORECASE)
+_WATER_LAYER_WH_RE = _re.compile(r"CWS|HWS|급수|급탕|WATER", _re.IGNORECASE)
+_HVAC_LAYER_WH_RE  = _re.compile(r"HVAC|냉난방|공조|DUCT", _re.IGNORECASE)
+
+# confidence 임계값 — violations 분리 기준
+_CONFIDENCE_THRESHOLD = 0.7
+
+
+def _build_domain_rag_queries(
+    elements: list[dict],
+    domain_hint: str | None = None,
+) -> list[str]:
+    """#4 멀티쿼리: elements + domain_hint에서 감지된 모든 도메인의 RAG 쿼리를 병렬 실행용으로 수집.
+
+    domain_hint(타이틀 블록 자동 추출)를 1순위로 사용하여 RAG 정확도를 향상시킵니다.
+    """
+    queries: list[str] = []
+    seen: set[str] = set()
+
+    def _add(q: str) -> None:
+        if q not in seen:
+            seen.add(q)
+            queries.append(q)
+
+    # domain_hint 우선 (타이틀 블록에서 자동 추출된 도메인)
+    if domain_hint and domain_hint.upper() in _DOMAIN_RAG:
+        _add(_DOMAIN_RAG[domain_hint.upper()])
+
+    materials = {str(e.get("material") or "").upper() for e in elements}
+    layers    = [str(e.get("layer") or "") for e in elements]
+    layer_str = " ".join(layers)
+
+    if "GAS" in materials or _GAS_LAYER_RE.search(layer_str):
+        _add(_DOMAIN_RAG["GAS"])
+    if _FIRE_LAYER_WH_RE.search(layer_str):
+        _add(_DOMAIN_RAG["FIRE"])
+    if _WATER_LAYER_WH_RE.search(layer_str):
+        _add(_DOMAIN_RAG["WATER"])
+    if _HVAC_LAYER_WH_RE.search(layer_str):
+        _add(_DOMAIN_RAG["HVAC"])
+
+    # 감지된 도메인 없음 → 기존 단일 쿼리 폴백
+    if not queries:
+        _add(_build_rag_query(elements))
+
+    return queries
+
+
 def _build_rag_query(elements: list[dict]) -> str:
     """elements의 material·layer에서 도메인을 추론하여 특화 RAG 쿼리를 생성한다."""
     materials = {str(e.get("material") or "").upper() for e in elements}
@@ -116,6 +167,7 @@ class PipeWorkflowHandler:
     async def handle_tool_calls(
         self, tool_calls: list, context: Dict[str, Any]
     ) -> list:
+        import json
         final_actions = []
 
         for call in tool_calls:
@@ -148,15 +200,31 @@ class PipeWorkflowHandler:
 
                 # layout_data: LLM 인자 → context fallback (LLM은 spec_context·layout_data를 제공하지 않아도 됨)
                 raw_layout = context.get("raw_layout_data", "{}")
+                # [DEBUG] 원본 데이터에 존재하는 모든 레이어명 확인
+                try:
+                    raw_json = json.loads(raw_layout)
+                    raw_ents = raw_json.get("entities") or raw_json.get("elements") or []
+                    all_raw_layers = {str(e.get("layer") or "0") for e in raw_ents if isinstance(e, dict)}
+                    logging.info("[Workflow Raw Debug] ALL layers sent from CAD: %s", sorted(list(all_raw_layers)))
+                except:
+                    pass
 
                 # 1. 도면 파싱 (C# 엔티티 형식 → 정규화)
                 t0 = time.time()
                 parsed = self.parser_agent.parse(
                     raw_layout,
                     mapping_table=context.get("mapping_table"),
+                    layer_resolved_roles=context.get("layer_resolved_roles"),
                 )
                 elements = parsed.get("elements", [])
                 _enrich_with_object_mapping(elements, context.get("object_mapping") or [])
+                
+                # [DEBUG LOG] 검증기로 넘어가기 전 최종 데이터 상태
+                final_layers = {e.get("layer") for e in elements}
+                logging.info(
+                    "[Workflow Debug] Final elements count for checker: %d | Remaining Layers: %s",
+                    len(elements), sorted(list(final_layers))
+                )
                 t_parser = time.time() - t0
 
                 if not elements:
@@ -167,21 +235,66 @@ class PipeWorkflowHandler:
 
                 # 1b+1c+RAG — topology(CPU)·geometry(CPU)·RAG(I/O) 동시 실행
                 effective_target = target_id
-                rag_query = _build_rag_query(elements)
-                logging.info("[WorkflowHandler] RAG query (domain): %s", rag_query)
+                _drawing_data = context.get("drawing_data") or {}
+                _unit_factor  = float(_drawing_data.get("unit_to_mm_factor") or 1.0)
+
+                # #4 멀티쿼리: 도메인별 쿼리 수집
+                domain_hint = _drawing_data.get("domain_hint") or None
+                rag_queries = _build_domain_rag_queries(elements, domain_hint=domain_hint)
+                logging.info(
+                    "[WorkflowHandler] RAG queries (multi-domain, %d): %s",
+                    len(rag_queries), rag_queries,
+                )
 
                 t0_parallel = time.time()
-                topology, geo, rag_results = await asyncio.gather(
-                    asyncio.to_thread(PipeTopologyBuilder().build, elements),
-                    asyncio.to_thread(GeometryPreprocessor().process, elements),
-                    self.query_agent.execute(
-                        rag_query,
-                        spec_guid=context.get("spec_guid"),
-                        org_id=context.get("org_id"),
-                        domain="pipe",
-                        limit=5,
+
+                # 병렬 실행: topology + geometry + 도메인별 RAG(동시)
+                parallel_tasks = [
+                    asyncio.to_thread(
+                        PipeTopologyBuilder().build, elements, _unit_factor  # #3
                     ),
+                    asyncio.to_thread(
+                        GeometryPreprocessor(unit_factor=_unit_factor).process, elements
+                    ),
+                    *[
+                        self.query_agent.execute(
+                            q,
+                            spec_guid=context.get("spec_guid"),
+                            org_id=context.get("org_id"),
+                            domain="pipe",
+                            limit=5,
+                        )
+                        for q in rag_queries
+                    ],
+                ]
+                parallel_results = await asyncio.gather(*parallel_tasks, return_exceptions=True)
+
+                # topology / geo 실패 시 방어적 기본값
+                topology = (
+                    parallel_results[0]
+                    if not isinstance(parallel_results[0], Exception)
+                    else {"pipe_runs": [], "summary": {"run_count": 0, "unconnected_lines": 0, "block_count": 0}}
                 )
+                if isinstance(parallel_results[0], Exception):
+                    logging.error("[WorkflowHandler] topology 빌드 실패: %s", parallel_results[0])
+
+                geo = (
+                    parallel_results[1]
+                    if not isinstance(parallel_results[1], Exception)
+                    else {"mep_clearances": [], "wall_clearances": [], "proxy_walls": []}
+                )
+                if isinstance(parallel_results[1], Exception):
+                    logging.error("[WorkflowHandler] geometry 빌드 실패: %s", parallel_results[1])
+
+                # 멀티 RAG 결과 병합 + 중복 제거 (content 기준) — 개별 실패 무시
+                _seen_rag: set[str] = set()
+                rag_results: list[dict] = []
+                for _rag_batch in parallel_results[2:]:
+                    for _r in (_rag_batch or []):
+                        _key = str(_r.get("content") or "")[:120]
+                        if _key not in _seen_rag:
+                            _seen_rag.add(_key)
+                            rag_results.append(_r)
                 t_parallel = time.time() - t0_parallel
 
                 # topology 결과 주입
@@ -219,7 +332,7 @@ class PipeWorkflowHandler:
                 # 4. 규정 검증 (spec_context 없으면 건너뜀) — 120초 타임아웃 적용
                 t0 = time.time()
                 try:
-                    violations = (
+                    llm_violations = (
                         await asyncio.wait_for(
                             self.compliance_agent.check_compliance_parsed(
                                 effective_target, spec_context, parsed
@@ -234,42 +347,89 @@ class PipeWorkflowHandler:
                         "[WorkflowHandler] compliance 검증 타임아웃(120s) target=%s — 빈 violations 반환",
                         effective_target,
                     )
-                    violations = []
+                    llm_violations = []
                 t_compliance = time.time() - t0
 
-                # 5. 리포트 생성
-                t0 = time.time()
-                report = self.report_agent.generate(
-                    violations, drawing_id=context.get("current_drawing_id", "")
+                # #1 확정적 위반 검출 (LLM 없이 코드 기반)
+                t0_det = time.time()
+                det_violations = run_deterministic_checks(
+                    elements, topology, geo, unit_factor=_unit_factor,
                 )
+                t_det = time.time() - t0_det
+
+                # LLM + 확정적 violations 병합 (handle+type 중복 제거)
+                _seen_viol: set[tuple] = {
+                    (str(v.get("equipment_id") or ""), str(v.get("violation_type") or ""))
+                    for v in llm_violations
+                }
+                merged_violations = list(llm_violations)
+                for dv in det_violations:
+                    key = (str(dv.get("equipment_id") or ""), str(dv.get("violation_type") or ""))
+                    if key not in _seen_viol:
+                        merged_violations.append(dv)
+
+                # #5 confidence 기준 분리
+                high_conf = [
+                    v for v in merged_violations
+                    if float(v.get("confidence_score") or 1.0) >= _CONFIDENCE_THRESHOLD
+                ]
+                low_conf = [
+                    v for v in merged_violations
+                    if float(v.get("confidence_score") or 1.0) < _CONFIDENCE_THRESHOLD
+                ]
+                logging.info(
+                    "[WorkflowHandler] violations total=%d (high=%d low=%d det=%d)",
+                    len(merged_violations), len(high_conf), len(low_conf), len(det_violations),
+                )
+
+                # 5. 리포트 생성 (high confidence 기준)
+                t0 = time.time()
+                drawing_id = (
+                    context.get("current_drawing_id")
+                    or _drawing_data.get("drawing_number")
+                    or ""
+                )
+                report = self.report_agent.generate(high_conf, drawing_id=drawing_id)
                 t_report = time.time() - t0
 
                 # 6. 수정 대안 계산
                 t0 = time.time()
                 current_layout = {
-                    el["id"]: el.get("position", {})
+                    el.get("id") or el.get("handle", ""): el.get("position") or {}
                     for el in elements
                 }
-                fixes = self.revision_agent.calculate_fix(violations, current_layout)
+                fixes = self.revision_agent.calculate_fix(high_conf, current_layout)
                 t_revision = time.time() - t0
 
                 t_total = time.time() - t_start
                 logging.info(
-                    "[PipingTracker] Parser=%.2fs Parallel(topo+geo+rag)=%.2fs Compliance=%.2fs Report=%.2fs Revision=%.2fs | Total=%.2fs",
-                    t_parser, t_parallel, t_compliance, t_report, t_revision, t_total,
+                    "[PipingTracker] Parser=%.2fs Parallel=%.2fs Compliance=%.2fs Det=%.2fs Report=%.2fs Revision=%.2fs | Total=%.2fs",
+                    t_parser, t_parallel, t_compliance, t_det, t_report, t_revision, t_total,
                 )
-
                 logging.info(
-                    "[PipingDebug] call_review_agent report_items=%s fixes=%s",
+                    "[PipingDebug] call_review_agent report_items=%s fixes=%s low_conf=%s",
                     len((report or {}).get("items") or []),
                     len(fixes or []),
+                    len(low_conf),
                 )
                 final_actions.append({
                     "agent": "review",
                     "result": {
-                        "report": report,
-                        "fixes": fixes,
+                        "report":  report,
+                        "fixes":   fixes,
                         "rag_references": rag_results,
+                        # #5 confidence 분리 — UI에서 탭 분리 가능
+                        "low_confidence_violations": low_conf,
+                        # #1 확정적 위반 — 별도 표시용
+                        "deterministic_violations": det_violations,
+                        "meta": {
+                            "unit_factor":        _unit_factor,
+                            "rag_domain_count":   len(rag_queries),
+                            "total_violations":   len(merged_violations),
+                            "high_conf_count":    len(high_conf),
+                            "low_conf_count":     len(low_conf),
+                            "deterministic_count": len(det_violations),
+                        },
                     },
                 })
 

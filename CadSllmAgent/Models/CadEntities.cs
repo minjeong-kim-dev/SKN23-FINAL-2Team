@@ -198,6 +198,7 @@ namespace CadSllmAgent.Models
     {
         [JsonPropertyName("x")] public double X { get; set; }
         [JsonPropertyName("y")] public double Y { get; set; }
+        [JsonPropertyName("z")] public double Z { get; set; }
     }
 
     /// <summary>폴리라인 꼭짓점 (x, y, bulge).</summary>

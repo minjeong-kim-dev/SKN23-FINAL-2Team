@@ -18,7 +18,8 @@ namespace CadSllmAgent.Review
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static class RevCloudDrawer
     {
-        public const string ReviewLayer = "AI_REVIEW";
+        public const string ReviewLayer    = "AI_REVIEW";
+        public const string ReviewLayerLow = "AI_REVIEW_LOW";   // confidence < 0.7
         private const string XDataApp = "CADSLLM";
 
         private static readonly Dictionary<string, short> SeverityColor = new()
@@ -45,7 +46,8 @@ namespace CadSllmAgent.Review
                 using var lockDoc = doc.LockDocument();
                 using var tr = doc.Database.TransactionManager.StartTransaction();
 
-                EnsureLayer(doc.Database, tr);
+                EnsureLayer(doc.Database, tr, ReviewLayer);
+                EnsureLayer(doc.Database, tr, ReviewLayerLow);
                 RegisterXDataApp(doc.Database, tr);
 
                 var valid = new List<AnnotatedEntity>();
@@ -77,7 +79,11 @@ namespace CadSllmAgent.Review
                                 }
                             }
                         }
-                        catch { }
+                        catch (System.Exception bboxEx)
+                        {
+                            doc.Editor?.WriteMessage(
+                                $"\n[RevCloud] handle {entity.Handle} BBox 추출 실패(무시): {bboxEx.Message}\n");
+                        }
                     }
 
                     if (entity.BBox == null) continue;
@@ -123,7 +129,9 @@ namespace CadSllmAgent.Review
 
         public static void RemoveCloud(string violationId)
         {
-            Document doc = AcApp.DocumentManager.MdiActiveDocument;
+            Document? doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;  // 도면 없으면 무시
+
             using var lockDoc = doc.LockDocument();
             using var tr = doc.Database.TransactionManager.StartTransaction();
 
@@ -200,16 +208,25 @@ namespace CadSllmAgent.Review
             if (cluster.Any(e => e.Violation?.Severity == "Critical")) colorIdx = 1;
             else if (cluster.Any(e => e.Violation?.Severity == "Major")) colorIdx = 30;
 
-            double margin = Math.Max((maxX - minX + maxY - minY) * 0.05, 1.0);
+            double margin = Math.Max((maxX - minX + maxY - minY) * 0.08, 10.0);
             double x1 = minX - margin, y1 = minY - margin;
             double x2 = maxX + margin, y2 = maxY + margin;
 
             var bt = (BlockTable)tr.GetObject(db.BlockTableId, OpenMode.ForRead);
             var btr = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
+            // confidence_score < 0.7 이면 LOW_CONF 레이어에 점선 처리
+            bool isLowConf = cluster.All(e =>
+                e.Violation != null &&
+                e.Violation.ConfidenceScore.HasValue &&
+                e.Violation.ConfidenceScore.Value < 0.7);
+            string targetLayer = isLowConf ? ReviewLayerLow : ReviewLayer;
+
             var cloud = BuildCloudPolyline(x1, y1, x2, y2);
-            cloud.Layer = ReviewLayer;
+            cloud.Layer = targetLayer;
             cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx);
+            if (isLowConf)
+                cloud.Linetype = "DASHED";  // ACAD 기본 DASHED 선종류 (없으면 BYLAYER)
             btr.AppendEntity(cloud);
             tr.AddNewlyCreatedDBObject(cloud, true);
 
@@ -227,8 +244,9 @@ namespace CadSllmAgent.Review
             var mtext = BuildClusterAnnotation(db, x1, y1, cluster, colorIdx, cloudW, cloudH);
             btr.AppendEntity(mtext);
             tr.AddNewlyCreatedDBObject(mtext, true);
-            mtext.Width = Math.Max(cloudW * 1.5, 300.0);
-            mtext.XData = MakeXData(ids);
+            mtext.Width  = Math.Min(Math.Max(cloudW * 1.5, 300.0), 1500.0);
+            mtext.Layer  = targetLayer;
+            mtext.XData  = MakeXData(ids);
         }
 
         private static Polyline BuildCloudPolyline(double x1, double y1, double x2, double y2)
@@ -261,29 +279,29 @@ namespace CadSllmAgent.Review
 
         private static MText BuildClusterAnnotation(Database db, double x, double y, List<AnnotatedEntity> cluster, short colorIdx, double cloudW, double cloudH)
         {
-            double textH = Math.Max(Math.Min(cloudW, cloudH) * 0.1, 5.0);
-            double offsetY = textH * 1.5;
-            double textWidth = Math.Max(cloudW * 1.5, 300.0);
+            // 글자 크기를 구름마크에 너무 의존하지 않고, 읽기 편한 수준으로 최적화 (최소 2.0, 최대 100.0 사이에서 조절)
+            double textH = Math.Clamp(Math.Min(cloudW, cloudH) * 0.05, 2.5, 80.0);
+            double offsetY = textH * 2.0;
+            double textWidth = Math.Min(Math.Max(cloudW, 200.0), 800.0); // 너비 제한으로 줄바꿈 유도
 
             var sb = new StringBuilder();
             if (cluster.Count == 1)
             {
                 var v = cluster[0].Violation!;
-                sb.Append($"[{v.Rule}]\\P{v.Description}");
-                if (!string.IsNullOrWhiteSpace(v.Suggestion))
-                    sb.Append($"\\P→ {v.Suggestion}");
+                string ruleName = v.Rule.Length > 20 ? v.Rule.Substring(0, 18) + ".." : v.Rule;
+                sb.Append($"{{\\H1.1x;\\b1;[위반] {ruleName}}}\\P");
+                sb.Append($"{{\\C252;{v.Description.Split('\n')[0]}}}\\P"); // 첫 줄만 표시
+                sb.Append("{\\C251;(웹에서 상세 모달 확인)}");
             }
             else
             {
-                sb.Append($"{{\\H1.2x;복합 위반 사항 ({cluster.Count}건)}}\\P\\P");
+                sb.Append($"{{\\H1.2x;\\b1;복합 위반 ({cluster.Count}건)}}\\P\\P");
                 for (int i = 0; i < cluster.Count; i++)
                 {
                     var v = cluster[i].Violation!;
-                    sb.Append($"{i + 1}. [{v.Rule}]\\P{v.Description}");
-                    if (!string.IsNullOrWhiteSpace(v.Suggestion))
-                        sb.Append($"\\P→ {v.Suggestion}");
-                    if (i < cluster.Count - 1)
-                        sb.Append("\\P\\P");
+                    string ruleName = v.Rule.Length > 25 ? v.Rule.Substring(0, 23) + ".." : v.Rule;
+                    sb.Append($"{i + 1}. {ruleName}\\P");
+                    if (i >= 4) { sb.Append("... (외 상세 목록 참조)"); break; } // 최대 5개까지만
                 }
             }
 
@@ -309,12 +327,12 @@ namespace CadSllmAgent.Review
             return rb;
         }
 
-        private static void EnsureLayer(Database db, Transaction tr)
+        private static void EnsureLayer(Database db, Transaction tr, string layerName)
         {
             var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
-            if (lt.Has(ReviewLayer)) return;
+            if (lt.Has(layerName)) return;
             lt.UpgradeOpen();
-            var layer = new LayerTableRecord { Name = ReviewLayer };
+            var layer = new LayerTableRecord { Name = layerName };
             lt.Add(layer);
             tr.AddNewlyCreatedDBObject(layer, true);
         }

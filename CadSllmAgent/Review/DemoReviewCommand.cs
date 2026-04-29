@@ -256,41 +256,62 @@ namespace CadSllmAgent.Review
         public void RunCleanDemo()
         {
             var doc = AcApp.DocumentManager.MdiActiveDocument;
-            var ed  = doc?.Editor;
-
-            using var lockDoc = doc!.LockDocument();
-            using var tr      = doc.Database.TransactionManager.StartTransaction();
-
-            var bt  = (Autodesk.AutoCAD.DatabaseServices.BlockTable)
-                      tr.GetObject(doc.Database.BlockTableId,
-                                   Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
-            var btr = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)
-                      tr.GetObject(bt[Autodesk.AutoCAD.DatabaseServices.BlockTableRecord.ModelSpace],
-                                   Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite);
-
-            int count = 0;
-            var toErase = new List<Autodesk.AutoCAD.DatabaseServices.ObjectId>();
-
-            foreach (var id in btr)
+            if (doc == null)
             {
-                var ent = tr.GetObject(id, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead)
-                          as Autodesk.AutoCAD.DatabaseServices.Entity;
-                if (ent?.Layer == RevCloudDrawer.ReviewLayer)
+                System.Windows.Forms.MessageBox.Show(
+                    "열린 도면이 없습니다. NEW로 도면을 먼저 여세요.",
+                    "CLEANDEMO", System.Windows.Forms.MessageBoxButtons.OK,
+                    System.Windows.Forms.MessageBoxIcon.Warning);
+                return;
+            }
+            var ed = doc.Editor;
+            try
+            {
+                using var lockDoc = doc.LockDocument();  // ← 필수: 트랜잭션 전 Lock
+                using var tr      = doc.Database.TransactionManager.StartTransaction();
+
+                var bt  = (Autodesk.AutoCAD.DatabaseServices.BlockTable)
+                          tr.GetObject(doc.Database.BlockTableId,
+                                       Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                var btr = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)
+                          tr.GetObject(bt[Autodesk.AutoCAD.DatabaseServices.BlockTableRecord.ModelSpace],
+                                       Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite);
+
+                // AI_REVIEW + AI_REVIEW_LOW 양쪽 모두 청소
+                var reviewLayers = new System.Collections.Generic.HashSet<string>
                 {
-                    toErase.Add(id);
-                    count++;
+                    RevCloudDrawer.ReviewLayer,
+                    RevCloudDrawer.ReviewLayerLow,
+                };
+
+                int count = 0;
+                var toErase = new List<Autodesk.AutoCAD.DatabaseServices.ObjectId>();
+
+                foreach (var id in btr)
+                {
+                    var ent = tr.GetObject(id, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead)
+                              as Autodesk.AutoCAD.DatabaseServices.Entity;
+                    if (ent != null && reviewLayers.Contains(ent.Layer))
+                    {
+                        toErase.Add(id);
+                        count++;
+                    }
                 }
-            }
 
-            foreach (var id in toErase)
+                foreach (var id in toErase)
+                {
+                    var ent = tr.GetObject(id, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite)
+                              as Autodesk.AutoCAD.DatabaseServices.Entity;
+                    ent?.Erase();
+                }
+
+                tr.Commit();
+                ed.WriteMessage($"\n[DEMO] AI_REVIEW 레이어 객체 {count}개 삭제 완료\n");
+            }
+            catch (System.Exception ex)
             {
-                var ent = tr.GetObject(id, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite)
-                          as Autodesk.AutoCAD.DatabaseServices.Entity;
-                ent?.Erase();
+                ed.WriteMessage($"\n[CLEANDEMO 오류] {ex.Message}\n");
             }
-
-            tr.Commit();
-            ed?.WriteMessage($"\n[DEMO] AI_REVIEW 레이어 객체 {count}개 삭제 완료\n");
         }
     }
 }

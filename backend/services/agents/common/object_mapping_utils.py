@@ -21,8 +21,9 @@ from backend.services.agents.common.multi_object_mapper import (
 _log = logging.getLogger(__name__)
 
 # ── 도메인별 레이어 보너스 (공용 상수) ────────────────────────────────────────
-PIPE_LAYER_BONUS = LayerBonusConfig(block_layer="L4",     text_layer="TEX",    bonus=20.0)
-ELEC_LAYER_BONUS = LayerBonusConfig(block_layer="L4",     text_layer="TEX",    bonus=20.0)
+# (과거 L4 등 특정 레이어 가산점이 있었으나, 모호성 제거를 위해 보수적으로 운영)
+PIPE_LAYER_BONUS = None
+ELEC_LAYER_BONUS = None
 ARCH_LAYER_BONUS = LayerBonusConfig(block_layer="A-AREA", text_layer="A-ANNO", bonus=15.0)
 # 소방(fire): 레이어 보너스 없음 → None 전달
 
@@ -81,12 +82,12 @@ async def run_object_mapping(
     # 건축 레이어 필터 (배관 전용: 건축 엔티티와 섞이지 않도록)
     arch_handles: set[str] = set()
     if filter_arch_layers:
-        from backend.services.arch_pipe_layer_split import entity_layer_role
-        arch_handles = {
-            str(e.get("handle", ""))
-            for e in raw
-            if entity_layer_role(e) == "arch"
-        }
+        from backend.services.arch_pipe_layer_split import split_entities_by_layer_role
+        # 고도화된 통계 기반 분류기 사용 (L4, L3 등 대응)
+        arch_list, _, _, _, _ = split_entities_by_layer_role(
+            raw, drawing_data=drawing_data
+        )
+        arch_handles = {str(e.get("handle", "")) for e in arch_list}
 
     text_ents = [
         e for e in raw

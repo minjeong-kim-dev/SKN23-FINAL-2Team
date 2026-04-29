@@ -61,18 +61,23 @@ export function Header({
   );
 }
 
-export function TabBar({ activeTab, onTabChange, reviewPendingCount }: any) {
+export function TabBar({ activeTab, onTabChange, reviewPendingCount, rightContent }: any) {
   return (
-    <div className="flex border-b border-gray-700 bg-[#252526]">
-      {(["chat", "violations"] as const).map((tab) => (
-        <button key={tab} onClick={() => onTabChange(tab)} className={`px-4 py-2 text-xs relative ${activeTab === tab ? "text-white" : "text-gray-400"}`}>
-          {tab === "chat" ? "채팅" : "수정 및 검토"}
-          {tab === "violations" && reviewPendingCount > 0 && (
-            <span className="ml-1 px-1.5 py-0.5 bg-amber-600 text-white rounded text-[10px]">{reviewPendingCount}</span>
-          )}
-          {activeTab === tab && <div className="absolute bottom-0 left-0 w-full h-[2px] bg-blue-500" />}
-        </button>
-      ))}
+    <div className="flex items-center justify-between border-b border-gray-700 bg-[#252526] pr-2">
+      <div className="flex">
+        {(["chat", "violations"] as const).map((tab) => (
+          <button key={tab} onClick={() => onTabChange(tab)} className={`px-4 py-2 text-xs relative ${activeTab === tab ? "text-white" : "text-gray-400"}`}>
+            {tab === "chat" ? "채팅" : "수정 및 검토"}
+            {tab === "violations" && reviewPendingCount > 0 && (
+              <span className="ml-1 px-1.5 py-0.5 bg-amber-600 text-white rounded text-[10px]">{reviewPendingCount}</span>
+            )}
+            {activeTab === tab && <div className="absolute bottom-0 left-0 w-full h-[2px] bg-blue-500" />}
+          </button>
+        ))}
+      </div>
+      <div className="flex items-center gap-1.5">
+        {rightContent}
+      </div>
     </div>
   );
 }

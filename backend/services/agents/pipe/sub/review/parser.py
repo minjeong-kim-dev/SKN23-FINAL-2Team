@@ -14,7 +14,10 @@ Modification History :
     - 2026-04-16 (송주엽) : 공통 다중객체 매핑 모듈(common.multi_object_mapper) 연동.
                             map_texts_to_blocks() / async_map_texts_to_blocks() 메서드 추가.
                             배관 도메인 LayerBonusConfig(L4/TEX) 적용.
-    - 2026-04-23 : CAD_JSON_DEBUG 시 최상위 키·요소 샘plers(handle/type/attributes 키) INFO 로그
+    - 2026-04-23 : CAD_JSON_DEBUG 시 최상위 키·요소 샘플러(handle/type/attributes 키) INFO 로그
+    - 2026-04-28 (송주엽) : TextAttributeExtractor 추가 (TEXT 엔티티에서 DN/재질/압력 추출)
+                            도면층 기반 매핑 (LayerBasedScoringEngine) 통합.
+                            map_texts_to_blocks_layer_enhanced() 메서드 추가.
 """
 
 import json
@@ -32,6 +35,8 @@ from backend.services.agents.common.object_mapping_utils import (
     map_texts_to_blocks as _map_texts_to_blocks_util,
     PIPE_LAYER_BONUS,
 )
+from backend.services.payload_service import extract_layers_json
+from backend.services.agents.pipe.sub.mapping import LayerBasedScoringEngine
 
 _PIPING_LAYER_BONUS = PIPE_LAYER_BONUS
 
@@ -57,6 +62,130 @@ _DIM_BLOCK_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+# ── TEXT 속성 추출기 ─────────────────────────────────────────────────────────
+
+class TextAttributeExtractor:
+    """
+    TEXT / MTEXT / MLEADER 엔티티 문자열에서 배관 속성을 추출합니다.
+
+    지원 패턴:
+      DN50 / φ50 / Ø50    → diameter_mm
+      SUS / ST / PVC 등   → material
+      0.4MPa / 2atm       → pressure_mpa
+      Q=150m³/h / 120LPM  → flow_rate_m3h
+      85℃ / T=60          → temp_c
+      v=2.0m/s            → velocity_ms
+      @1500 / @2000mm     → hanger_spacing_mm
+      FL+150 / EL.1200    → elevation_mm
+    """
+
+    DN_PATTERN = re.compile(
+        r"DN\s*(\d+(?:\.\d+)?)"
+        r"|φ\s*(\d+(?:\.\d+)?)"
+        r"|Ø\s*(\d+(?:\.\d+)?)"
+        r"|(?<!\w)(\d+(?:\.\d+)?)\s*[Aa]",
+        re.IGNORECASE,
+    )
+    MATERIAL_PATTERN = re.compile(
+        r"\b(SUS\s*\d*|ST(?:PG|PY|PW|K)?|PVC|CPVC|PP[-_]R|PE|동관|강관|"
+        r"아연도금|스테인리스|비닐|흑관|백관|동관|HDPE|UPVC)\b",
+        re.IGNORECASE,
+    )
+    PRESSURE_PATTERN = re.compile(
+        r"(\d+(?:\.\d+)?)\s*MPa"
+        r"|(\d+(?:\.\d+)?)\s*kPa"
+        r"|(\d+(?:\.\d+)?)\s*atm",
+        re.IGNORECASE,
+    )
+    FLOW_PATTERN = re.compile(
+        r"[Qq]\s*[=:]?\s*(\d+(?:\.\d+)?)\s*m.?\/h"
+        r"|(\d+(?:\.\d+)?)\s*(?:LPM|CMH)",
+        re.IGNORECASE,
+    )
+    TEMP_PATTERN = re.compile(
+        r"[Tt]\s*[=:]?\s*(\d+(?:\.\d+)?)[~\-]?\d*\s*(?:℃|°C)"
+        r"|(\d+(?:\.\d+)?)\s*(?:℃|°C)",
+        re.IGNORECASE,
+    )
+    VELOCITY_PATTERN = re.compile(r"[Vv]\s*[=:]?\s*(\d+(?:\.\d+)?)\s*m/s", re.IGNORECASE)
+    HANGER_PATTERN   = re.compile(r"@\s*(\d+(?:\.\d+)?)\s*(?:mm)?(?!\d)", re.IGNORECASE)
+    ELEVATION_PATTERN = re.compile(r"(?:FL|EL|GL)\s*[+.\-]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+    @classmethod
+    def extract_from_text(cls, text: str) -> dict[str, Any]:
+        """TEXT 문자열에서 배관 속성 추출."""
+        if not text:
+            return {}
+        attrs: dict[str, Any] = {}
+
+        dn_match = cls.DN_PATTERN.search(text)
+        if dn_match:
+            raw = next(g for g in dn_match.groups() if g is not None)
+            attrs["diameter_mm"] = float(raw)
+
+        mat_match = cls.MATERIAL_PATTERN.search(text)
+        if mat_match:
+            attrs["material"] = mat_match.group(1).strip()
+
+        press_match = cls.PRESSURE_PATTERN.search(text)
+        if press_match:
+            if press_match.group(1):
+                attrs["pressure_mpa"] = float(press_match.group(1))
+            elif press_match.group(2):
+                attrs["pressure_mpa"] = round(float(press_match.group(2)) / 1000.0, 6)
+            elif press_match.group(3):
+                attrs["pressure_mpa"] = round(float(press_match.group(3)) * 0.101325, 6)
+
+        flow_match = cls.FLOW_PATTERN.search(text)
+        if flow_match:
+            raw_f = next(g for g in flow_match.groups() if g is not None)
+            attrs["flow_rate_m3h"] = float(raw_f)
+
+        temp_match = cls.TEMP_PATTERN.search(text)
+        if temp_match:
+            raw_t = next(g for g in temp_match.groups() if g is not None)
+            attrs["temp_c"] = float(raw_t)
+
+        vel_match = cls.VELOCITY_PATTERN.search(text)
+        if vel_match:
+            attrs["velocity_ms"] = float(vel_match.group(1))
+
+        hanger_match = cls.HANGER_PATTERN.search(text)
+        if hanger_match:
+            attrs["hanger_spacing_mm"] = float(hanger_match.group(1))
+
+        elev_match = cls.ELEVATION_PATTERN.search(text)
+        if elev_match:
+            attrs["elevation_mm"] = float(elev_match.group(1))
+
+        return attrs
+
+    @classmethod
+    def enrich_element(cls, element: dict, extracted: dict[str, Any]) -> dict:
+        """
+        추출된 속성을 element에 병합. 기존 값이 있는 필드(overwrite 대상)는 덮어쓰지 않음.
+        신규 확장 필드(additive)는 element에 없으면 그냥 추가.
+        """
+        changed = False
+        _OVERWRITE = {"diameter_mm", "material", "pressure_mpa"}
+        _ADDITIVE  = {"flow_rate_m3h", "temp_c", "velocity_ms",
+                      "hanger_spacing_mm", "elevation_mm"}
+        for key in _OVERWRITE:
+            existing = element.get(key)
+            if key in extracted and (not existing or existing == 0 or existing == "UNKNOWN"):
+                element[key] = extracted[key]
+                changed = True
+        for key in _ADDITIVE:
+            if key in extracted and key not in element:
+                element[key] = extracted[key]
+                changed = True
+        if changed:
+            element["source_attributes"] = "text_extracted"
+        return element
+
+
+# ── 메인 파서 클래스 ─────────────────────────────────────────────────────────
 
 class ParserAgent:
     """
@@ -87,6 +216,7 @@ class ParserAgent:
         item: Any,
         term_map: dict[str, str],
         entity_type_map: dict[str, str],
+        layer_resolved_roles: dict[str, str] | None = None,
     ) -> dict | None:
         if not isinstance(item, dict) or not self._REQUIRED.issubset(item.keys()):
             return None
@@ -94,12 +224,23 @@ class ParserAgent:
         raw_type = str(item["type"])
         layer = str(item.get("layer", ""))
 
+        # ⓪ 통계 기반 레이어 역할 필터링 (arch인 경우 즉시 제외)
+        if layer_resolved_roles and layer_resolved_roles.get(layer) == "arch":
+            if settings.CAD_JSON_DEBUG:
+                logging.info("[Parser Debug] Skip arch layer entity: handle=%s layer=%s", handle, layer)
+            return None
+
         # ① 엔티티 타입 기준 제외: DIMENSION, HATCH 등
         if raw_type.upper() in _SKIP_RAW_TYPES:
             return None
-        # ② 치수/주석 전용 레이어 제외 (레이어명이 명확할 때만 — 빈 레이어는 통과)
-        if layer and _DIM_LAYER_RE.search(layer):
-            return None
+            
+        # ② 치수/주석 전용 레이어 제외 (TEX는 배관 주석이므로 제외 대상에서 명시적 보호)
+        if layer:
+            if layer.upper() == "TEX":
+                # TEX 레이어는 무조건 보존
+                pass
+            elif _DIM_LAYER_RE.search(layer):
+                return None
 
         attrs = item.get("attributes") or {}
         equipment_id = str(attrs.get("TAG_NAME") or handle)
@@ -153,74 +294,131 @@ class ParserAgent:
             or self._to_float(item.get("radius", 0)) * 2
             or self._parse_dn_size(attrs.get("SIZE", ""))
         )
+        # CIRCLE 단면: radius >= 2.5mm 이면 배관 단면으로 간주
+        if raw_type.upper() == "CIRCLE" and not diameter_mm:
+            r = self._to_float(item.get("radius", 0))
+            if r >= 2.5:
+                diameter_mm = r * 2
+
         pressure_mpa = self._to_float(attrs.get("PRESSURE") or item.get("pressure", 0))
-        slope_pct = self._to_float(attrs.get("SLOPE") or item.get("slope", 0))
-        material = str(
+        slope_pct    = self._to_float(attrs.get("SLOPE") or item.get("slope", 0))
+        material     = str(
             item.get("material")
             or attrs.get("MATERIAL")
             or attrs.get("MAT")
             or "UNKNOWN"
         )
+
+        # ── 신규: 도면 표현 필드 ──────────────────────────────────────────────
+        color      = item.get("color")                  # ACI int or RGB dict
+        linetype   = str(item.get("linetype") or "")   # CONTINUOUS/HIDDEN/DASHDOT 등
+        lineweight = item.get("lineweight")             # 100 = 1.0mm
+
         out_el: dict[str, Any] = {
-            "id": equipment_id,
-            "handle": handle,
-            "type": resolved_type,
-            "raw_type": raw_type,
-            "layer": layer,
-            "position": position,
-            "diameter_mm": diameter_mm,
+            "id":           equipment_id,
+            "handle":       handle,
+            "type":         resolved_type,
+            "raw_type":     raw_type,
+            "layer":        layer,
+            "position":     position,
+            "diameter_mm":  diameter_mm,
             "pressure_mpa": pressure_mpa,
-            "slope_pct": slope_pct,
-            "material": material,
-            "attributes": attrs,
+            "slope_pct":    slope_pct,
+            "material":     material,
+            "attributes":   attrs,
+            # 신규 필드
+            "color":        color,
+            "linetype":     linetype if linetype else None,
+            "lineweight":   lineweight,
         }
-        # LINE/ARC 타입은 끝점(start, end)을 보존 — 파이프 위상 분석(단선 감지)에 필수
-        if raw_type.upper() in ("LINE", "ARC", "POLYLINE", "LWPOLYLINE"):
-            if item.get("start"):
-                out_el["start"] = item["start"]
-            if item.get("end"):
-                out_el["end"] = item["end"]
+
+        # ── 타입별 추가 필드 ──────────────────────────────────────────────────
+        raw_upper = raw_type.upper()
+
+        # LINE / ARC: 끝점 + 길이 + 각도(방향)
+        if raw_upper in ("LINE", "ARC"):
+            if item.get("start"):  out_el["start"] = item["start"]
+            if item.get("end"):    out_el["end"]   = item["end"]
             if item.get("length") is not None:
                 out_el["length"] = item["length"]
-            if item.get("vertices"):
-                out_el["vertices"] = item["vertices"]
+            angle = item.get("angle")
+            if angle is not None:
+                out_el["angle_deg"] = round(float(angle), 2)  # 0°=수평
+
+        # POLYLINE / LWPOLYLINE: 꼭짓점 + 폐합 여부 + 면적
+        elif raw_upper in ("POLYLINE", "LWPOLYLINE"):
+            if item.get("vertices"):   out_el["vertices"] = item["vertices"]
+            if item.get("length") is not None:
+                out_el["length"] = item["length"]
+            is_closed = item.get("is_closed")
+            if is_closed is not None:
+                out_el["is_closed"] = bool(is_closed)
+            area = item.get("area")
+            if area is not None:
+                out_el["area"] = round(float(area), 4)
+
+        # CIRCLE: 중심 + 반지름 (배관 단면)
+        elif raw_upper == "CIRCLE":
+            if item.get("center"): out_el["center"] = item["center"]
+            r_val = self._to_float(item.get("radius", 0))
+            if r_val:  out_el["radius"] = r_val
+
+        # BLOCK / INSERT: 회전 + 스케일
+        elif raw_upper in ("BLOCK", "INSERT"):
+            rotation = item.get("rotation")
+            if rotation is not None:
+                out_el["rotation_deg"] = round(float(rotation), 2)
+            sx = item.get("scale_x"); sy = item.get("scale_y"); sz = item.get("scale_z")
+            if sx is not None or sy is not None:
+                out_el["scale"] = {
+                    "x": round(float(sx or 1.0), 4),
+                    "y": round(float(sy or 1.0), 4),
+                    "z": round(float(sz or 1.0), 4),
+                }
+
+        # SPLINE: 피트포인트 수 (곡선 배관)
+        elif raw_upper == "SPLINE":
+            fps = item.get("fit_points") or []
+            out_el["fit_points_count"] = len(fps)
+            if item.get("vertices"):   out_el["vertices"] = item["vertices"]
+            is_closed = item.get("is_closed")
+            if is_closed is not None:  out_el["is_closed"] = bool(is_closed)
+
+        # MLEADER: 인출선 주석 → TextAttributeExtractor 직접 적용
+        elif raw_upper == "MLEADER":
+            ml_text = str(item.get("text") or item.get("content") or "")
+            if ml_text:
+                out_el["text"] = ml_text
+                extracted = TextAttributeExtractor.extract_from_text(ml_text)
+                if extracted:
+                    TextAttributeExtractor.enrich_element(out_el, extracted)
 
         lr = item.get("layer_role")
         if lr is not None:
             out_el["layer_role"] = lr
         return out_el
 
-    def parse(self, layout_data: str | dict, mapping_table: dict | None = None) -> dict:
+    def parse(
+        self,
+        layout_data: str | dict,
+        mapping_table: dict | None = None,
+        layer_resolved_roles: dict | None = None,
+    ) -> dict:
         """
         원시 도면 데이터를 받아 정규화된 요소 목록을 반환합니다.
 
         입력:
           layout_data  : C# 형식 도면 JSON (str 또는 dict)
-                         {
-                           "entities": [{handle, type, layer, bbox, ...}, ...],
-                           "layers":   ["A-WALL", ...],    # 선택
-                           "blocks":   ["VALVE-GATE", ...] # 선택
-                         }
           mapping_table: MappingAgent 출력 — term_map, style_map, entity_type_map 포함
+          layer_resolved_roles: (신규) 통계 기반 레이어 역할 맵 (L4, L3 등 모든 레이어 대응)
 
         반환:
           {
-            "elements": [
-              {
-                "id":           str,   # TAG_NAME or handle
-                "handle":       str,   # 원본 CAD handle
-                "type":         str,   # 전문 용어 (매핑 후)
-                "raw_type":     str,   # 원본 CAD 엔티티 타입
-                "layer":        str,
-                "position":     {"x": float, "y": float},
-                "diameter_mm":  float,
-                "pressure_mpa": float,
-                "slope_pct":    float,
-                "material":     str,
-                "attributes":   dict,  # BLOCK attributes 등
-              },
-              ...
-            ]
+            "elements": [...],
+            "layers_json": {...},
+            "arch_elements": [...],
+            "layer_role_stats": {...},
+            ...
           }
         """
         try:
@@ -277,7 +475,9 @@ class ParserAgent:
                 or bool(_blk and _DIM_BLOCK_NAME_RE.search(_blk))
             )
 
-            el = self._item_to_parsed_element(item, term_map, entity_type_map)
+            el = self._item_to_parsed_element(
+                item, term_map, entity_type_map, layer_resolved_roles=layer_resolved_roles
+            )
             if el is None:
                 if _is_dim:
                     skipped_dim_or_hatch += 1
@@ -298,7 +498,9 @@ class ParserAgent:
 
         arch_parsed: list[dict] = []
         for item in arch_raw:
-            el = self._item_to_parsed_element(item, term_map, entity_type_map)
+            el = self._item_to_parsed_element(
+                item, term_map, entity_type_map, layer_resolved_roles=layer_resolved_roles
+            )
             if el is not None:
                 arch_parsed.append(el)
 
@@ -324,7 +526,14 @@ class ParserAgent:
                     ak,
                 )
 
+        # ── 도면층 구조화 (extract_layers_json) ─────────────────────────────
+        layers_json: dict[str, Any] = {}
+        if isinstance(data, dict) and data.get("layers"):
+            layers_json = extract_layers_json(data)
+
         out: dict[str, Any] = {"elements": parsed}
+        if layers_json:
+            out["layers_json"] = layers_json
         if arch_parsed:
             out["arch_elements"] = arch_parsed
         if layer_role_stats is not None:
@@ -392,6 +601,102 @@ class ParserAgent:
             layer_bonus_config=_PIPING_LAYER_BONUS,
             ambiguity_threshold=ambiguity_threshold,
         )
+
+    async def map_texts_to_blocks_layer_enhanced(
+        self,
+        text_entities: list[dict],
+        block_entities: list[dict],
+        layers_json: dict[str, Any],
+        elements_by_handle: dict[str, dict],
+        *,
+        ambiguity_threshold: float = 10.0,
+    ) -> dict[str, Any]:
+        """
+        (비동기) 도면층 기반 가중치 스코어링 + TEXT 속성 추론 통합 매핑.
+
+        1. async_map_texts_to_blocks()로 기본 매핑 수행
+        2. LayerBasedScoringEngine으로 도면층 내 점수 보정
+        3. TextAttributeExtractor로 TEXT에서 속성 추출 → 블록 element 보강
+        4. compute_inter_layer_constraints()로 레이어 간 관계 분석
+
+        Returns:
+            {
+              "mappings": [...],                  # 보강된 매핑 목록
+              "inter_layer_constraints": [...],   # 레이어 간 관계
+              "enriched_count": int,              # 속성 보강된 element 수
+            }
+        """
+        _log = logging.getLogger(__name__)
+
+        # [1] 기본 매핑
+        base_mappings: list[dict] = await self.async_map_texts_to_blocks(
+            text_entities,
+            block_entities,
+            ambiguity_threshold=ambiguity_threshold,
+        )
+
+        # 레이어 인덱스 (이름 → layer_info)
+        layer_index: dict[str, dict] = {
+            l["name"]: l for l in (layers_json.get("layers") or [])
+        }
+        scorer = LayerBasedScoringEngine()
+
+        enhanced_mappings: list[dict] = []
+        enriched_count = 0
+
+        for mapping in base_mappings:
+            text_ent  = mapping.get("text_entity") or {}
+            block_ent = mapping.get("block_entity") or {}
+
+            # [2] 도면층 기반 점수 보정
+            text_layer = str(text_ent.get("layer") or "")
+            layer_info = layer_index.get(text_layer, {})
+
+            if layer_info:
+                intra = scorer.compute_intra_layer_mapping_score(
+                    text_ent,
+                    block_ent,
+                    layer_info,
+                    base_score=float(mapping.get("score") or 0.0),
+                )
+                mapping = dict(mapping)
+                mapping["layer_based_score"]  = intra["score"]
+                mapping["layer_score_reason"] = intra["reason"]
+
+            # [3] TEXT 속성 추출 → 블록 element 보강
+            text_str = str(text_ent.get("text") or "")
+            if text_str:
+                extracted = TextAttributeExtractor.extract_from_text(text_str)
+                if extracted:
+                    block_handle = str(block_ent.get("handle") or "")
+                    if block_handle and block_handle in elements_by_handle:
+                        before = dict(elements_by_handle[block_handle])
+                        TextAttributeExtractor.enrich_element(
+                            elements_by_handle[block_handle], extracted
+                        )
+                        if elements_by_handle[block_handle] != before:
+                            enriched_count += 1
+
+            enhanced_mappings.append(mapping)
+
+        # [4] 레이어 간 관계 분석
+        inter_layer_constraints = scorer.compute_inter_layer_constraints(
+            layers_json.get("layers") or [],
+            enhanced_mappings,
+        )
+
+        _log.info(
+            "[ParserAgent] layer_enhanced_mapping mappings=%s enriched=%s inter_constraints=%s",
+            len(enhanced_mappings),
+            enriched_count,
+            len(inter_layer_constraints),
+        )
+
+        return {
+            "mappings":               enhanced_mappings,
+            "inter_layer_constraints": inter_layer_constraints,
+            "enriched_count":         enriched_count,
+        }
 
     # ── 정적 헬퍼 ────────────────────────────────────────────────────────────
 
