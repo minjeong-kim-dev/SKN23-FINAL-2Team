@@ -947,10 +947,16 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
 
         _violation_dict: dict = {
             "id":          fix.get("fix_id") or obj_id,
+            "type":        v.get("violation_type", ""),
+            "violation_type": v.get("violation_type", ""),
+            "source":      v.get("_source", "llm"),
+            "_source":     v.get("_source", "llm"),
             "severity":    _severity(v.get("violation_type", "")),
             "rule":        v.get("legal_reference", ""),
             "description": v.get("reason", ""),
             "suggestion":  v.get("suggestion", ""),
+            "confidence_score": v.get("confidence_score"),
+            "confidence_reason": v.get("confidence_reason"),
             "modification_tier": tier,
             "auto_fix":    af,
         }

@@ -20,6 +20,7 @@ import json
 import logging
 import time
 import uuid
+import hashlib
 from copy import deepcopy
 from typing import Any
 
@@ -380,18 +381,35 @@ async def analyze_cad(
 
         o = (org_id or "unknown").strip() or "unknown"
         d = (device_id or "unknown").strip() or "unknown"
+        revision_hash = hashlib.sha256(
+            json.dumps(drawing_data, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
         s3_uri = await cad_service.save_to_s3(str(session_id), drawing_data, o, d)
         if not s3_uri:
             raise HTTPException(
                 status_code=502,
                 detail="S3에 도면을 저장하지 못했습니다. 자격 증명·버킷·네트워크를 확인하세요.",
             )
-        await cad_service.cache_drawing_path(str(session_id), s3_uri)
+        await cad_service.cache_drawing_path(
+            str(session_id),
+            s3_uri,
+            revision_hash=revision_hash,
+        )
         # 도면이 갱신됐으므로 이전 위치 매핑 캐시 무효화 (수정된 도면에 구 캐시 적용 방지)
+        await cad_service.invalidate_derived_caches(str(session_id))
         try:
-            await cad_service.redis.delete(f"obj_mapping:{session_id}")
-        except Exception:
-            pass
+            await db.execute(
+                sa_text(
+                    "DELETE FROM review_results "
+                    "WHERE session_id = :session_id "
+                    "AND status IN ('PENDING', 'CONFIRMED', 'FAILED')"
+                ),
+                {"session_id": str(session_id)},
+            )
+            await db.commit()
+        except Exception as exc:
+            await db.rollback()
+            logging.warning("[CAD Interop] pending review cache invalidation failed: %s", exc)
         lt = await emit_pipeline_step(
             session_id=sid or None,
             stage="cad_s3_upload",
@@ -422,6 +440,7 @@ async def analyze_cad(
             "context_mode": drawing_data.get("context_mode", CONTEXT_MODE_FULL),
             "unmapped_layers": unmapped_layers,
             "org_id": o,
+            "drawing_revision": revision_hash,
         }
         fe = drawing_data.get("focus_extraction")
         if isinstance(fe, dict):

@@ -34,6 +34,7 @@ namespace CadSllmAgent.Services
         };
 
         private static List<AnnotatedEntity> _pendingEntities = new();
+        private static string _currentReviewSessionId = "";
 
         /// <summary>React 목록/세션 전환 시 — 도면 RevCloud·승인 대기 엔터티 목록을 비운다.</summary>
         public static void ClearAllReviewState()
@@ -162,6 +163,7 @@ namespace CadSllmAgent.Services
                     return;
                 }
 
+                _currentReviewSessionId = result.SessionId ?? "";
                 _pendingEntities = result.AnnotatedEntities ?? new List<AnnotatedEntity>();
                 if (string.Equals(result.ReviewDomain, "pipe", StringComparison.OrdinalIgnoreCase))
                 {
@@ -230,19 +232,25 @@ namespace CadSllmAgent.Services
                         ed?.WriteMessage($"\n[CAD-Agent] 승인 실패: ID '{violationId}'와 일치하는 항목이 없습니다. (대기 id 예: {sample})\n");
                     }
                     CadDebugLog.Warn($"APPROVE_FIX no targets violationId={violationId} pending={_pendingEntities.Count}");
+                    SendFixResult(violationId, false, 0, 0,
+                        "승인 실패: CAD에 반영된 검토 결과가 없거나 ID가 일치하지 않습니다.");
                     return;
                 }
 
                 int success = 0;
-                foreach (var entity in targets)
+                using (DrawingRevisionTracker.SuppressDirtyEvents())
                 {
-                    if (DrawingPatcher.ApplyFix(entity)) success++;
-                    // 승인 = 검토 항목 완료 처리. auto_fix가 없어 도면이 안 바뀌어도 RevCloud·MText는 항상 제거.
-                    // (이전: ApplyFix 실패 시에만 RemoveCloud가 안 돼 구름이 남는 버그)
-                    if (!string.IsNullOrEmpty(entity.Violation?.Id))
-                        RevCloudDrawer.RemoveCloud(entity.Violation.Id);
+                    foreach (var entity in targets)
+                    {
+                        if (DrawingPatcher.ApplyFix(entity)) success++;
+                        // 승인 = 검토 항목 완료 처리. auto_fix가 없어 도면이 안 바뀌어도 RevCloud·MText는 항상 제거.
+                        // (이전: ApplyFix 실패 시에만 RemoveCloud가 안 돼 구름이 남는 버그)
+                        if (!string.IsNullOrEmpty(entity.Violation?.Id))
+                            RevCloudDrawer.RemoveCloud(entity.Violation.Id);
+                    }
                 }
                 CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count}");
+                RemovePendingTargets(violationId, targets);
                 if (success == 0)
                 {
                     ed?.WriteMessage(
@@ -254,21 +262,15 @@ namespace CadSllmAgent.Services
                     ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: 자동 반영 {success}건, RevCloud 제거 완료.\n");
                 }
 
-                // FIX_RESULT: Python relay → React 채팅창 피드백 (fire-and-forget)
-                _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    action  = "FIX_RESULT",
-                    payload = new
-                    {
-                        violation_id  = violationId,
-                        success       = success > 0,
-                        applied_count = success,
-                        total_count   = targets.Count,
-                        message       = success > 0
-                            ? $"수정 승인 완료: {success}건 자동 반영"
-                            : "수정 승인: auto_fix 없음, RevCloud 제거 처리"
-                    }
-                }));
+                SendFixResult(
+                    violationId,
+                    true,
+                    success,
+                    targets.Count,
+                    success > 0
+                        ? $"수정 승인 완료: {success}건 자동 반영"
+                        : "수정 승인: auto_fix 없음, RevCloud 제거 처리"
+                );
             }
             catch (Exception ex)
             {
@@ -287,6 +289,17 @@ namespace CadSllmAgent.Services
                 JsonValueKind.Number => vid.GetRawText().Trim(),
                 _ => vid.ToString()
             };
+        }
+
+        private static string ReadSessionId(JsonElement root, JsonElement payload)
+        {
+            if (payload.TryGetProperty("session_id", out var psid)
+                && psid.ValueKind == JsonValueKind.String)
+                return psid.GetString() ?? "";
+            if (root.TryGetProperty("session_id", out var rsid)
+                && rsid.ValueKind == JsonValueKind.String)
+                return rsid.GetString() ?? "";
+            return "";
         }
 
         /// <summary>
@@ -315,6 +328,7 @@ namespace CadSllmAgent.Services
                     ed?.WriteMessage("\n[CAD-Agent] CAD_ACTION: auto_fix 없음\n");
                     return;
                 }
+                string actionSessionId = ReadSessionId(root, payload);
 
                 var fix = JsonSerializer.Deserialize<AutoFix>(
                     fixEl.GetRawText(), _reviewResultJson);
@@ -336,7 +350,11 @@ namespace CadSllmAgent.Services
                 if (isCreateMode)
                 {
                     // ── 모드 A: 신규 객체 생성 ────────────────────────────────
-                    bool success = DrawingPatcher.CreateEntity(fix);
+                    bool success;
+                    using (DrawingRevisionTracker.SuppressDirtyEvents())
+                    {
+                        success = DrawingPatcher.CreateEntity(fix);
+                    }
                     string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
 
                     if (success)
@@ -351,8 +369,10 @@ namespace CadSllmAgent.Services
                     _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
                     {
                         action = "CREATE_RESULT",
+                        session_id = actionSessionId,
                         payload = new
                         {
+                            session_id = actionSessionId,
                             success = success,
                             type    = fix.Type ?? "CREATE_ENTITY",
                             layer   = resultLayer,
@@ -379,7 +399,11 @@ namespace CadSllmAgent.Services
                         }
                     };
 
-                    bool success = DrawingPatcher.ApplyFix(entity);
+                    bool success;
+                    using (DrawingRevisionTracker.SuppressDirtyEvents())
+                    {
+                        success = DrawingPatcher.ApplyFix(entity);
+                    }
 
                     if (success)
                         ed?.WriteMessage(
@@ -394,8 +418,10 @@ namespace CadSllmAgent.Services
                     _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
                     {
                         action = "FIX_RESULT",
+                        session_id = actionSessionId,
                         payload = new
                         {
+                            session_id      = actionSessionId,
                             success        = success,
                             violation_id   = $"chat-{handleStr}",
                             applied_count  = success ? 1 : 0,
@@ -425,6 +451,8 @@ namespace CadSllmAgent.Services
             "MOVE"        => "위치 이동",
             "ROTATE"      => "회전",
             "SCALE"       => "크기 조정",
+            "RECTANGLE_RESIZE" => "사각형 크기 조정",
+            "STRETCH_RECT" => "사각형 크기 조정",
             "TEXT_CONTENT"=> "텍스트 내용 변경",
             "TEXT_HEIGHT" => "글자 크기 변경",
             "ATTRIBUTE"   => "블록 속성 변경",
@@ -446,6 +474,8 @@ namespace CadSllmAgent.Services
 
                 double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
                 bool bboxFound = false;
+                Autodesk.AutoCAD.DatabaseServices.ObjectId targetObjectId =
+                    Autodesk.AutoCAD.DatabaseServices.ObjectId.Null;
 
                 // 1. 실시간 핸들 추적 (우선순위)
                 if (!string.IsNullOrEmpty(handle))
@@ -463,6 +493,7 @@ namespace CadSllmAgent.Services
                                 var ent = tr.GetObject(objId, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead) as Autodesk.AutoCAD.DatabaseServices.Entity;
                                 if (ent != null)
                                 {
+                                    targetObjectId = objId;
                                     var ext = ent.GeometricExtents;
                                     x1 = ext.MinPoint.X;
                                     y1 = ext.MinPoint.Y;
@@ -496,6 +527,8 @@ namespace CadSllmAgent.Services
 
                 if (!bboxFound) return;
 
+                SelectZoomTarget(ed, targetObjectId);
+
                 const double pad = 500.0;
                 double w = System.Math.Max(x2 - x1, 1.0);
                 double h = System.Math.Max(y2 - y1, 1.0);
@@ -505,11 +538,113 @@ namespace CadSllmAgent.Services
                 view.Height = h + pad * 2;
                 view.Width  = w + pad * 2;
                 ed.SetCurrentView(view);
+
+                // 줌 위치에 임시 구름 하이라이트 표시
+                DrawZoomHighlight(ed, x1, y1, x2, y2);
             }
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleZoomToEntity", ex);
                 ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message} (CADAGENTLOG)\n");
+            }
+        }
+
+        private static void SelectZoomTarget(
+            Editor ed,
+            Autodesk.AutoCAD.DatabaseServices.ObjectId targetObjectId)
+        {
+            try
+            {
+                ed.SetImpliedSelection(Array.Empty<Autodesk.AutoCAD.DatabaseServices.ObjectId>());
+                if (targetObjectId != Autodesk.AutoCAD.DatabaseServices.ObjectId.Null)
+                {
+                    ed.SetImpliedSelection(new[] { targetObjectId });
+                }
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("SelectZoomTarget", ex);
+            }
+        }
+
+        private static void RemovePendingTargets(string violationId, List<AnnotatedEntity> targets)
+        {
+            if (string.Equals(violationId, "ALL", StringComparison.OrdinalIgnoreCase))
+            {
+                _pendingEntities.Clear();
+                return;
+            }
+            var ids = new HashSet<string>(
+                targets.Select(t => t.Violation?.Id ?? "").Where(x => !string.IsNullOrWhiteSpace(x)),
+                StringComparer.OrdinalIgnoreCase);
+            _pendingEntities = _pendingEntities
+                .Where(e => !ids.Contains(e.Violation?.Id ?? ""))
+                .ToList();
+        }
+
+        private static void SendFixResult(
+            string violationId,
+            bool success,
+            int appliedCount,
+            int totalCount,
+            string message)
+        {
+            _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+            {
+                action = "FIX_RESULT",
+                session_id = _currentReviewSessionId,
+                payload = new
+                {
+                    session_id = _currentReviewSessionId,
+                    violation_id = violationId,
+                    success,
+                    applied_count = appliedCount,
+                    total_count = totalCount,
+                    message,
+                }
+            }));
+        }
+
+        private const string ZoomHighlightLayer = "AI_ZOOM_HIGHLIGHT";
+
+        private static void DrawZoomHighlight(Editor ed, double x1, double y1, double x2, double y2)
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+            try
+            {
+                using var tr = doc.TransactionManager.StartTransaction();
+                var db = doc.Database;
+                var bt  = (Autodesk.AutoCAD.DatabaseServices.BlockTable)tr.GetObject(db.BlockTableId, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                var btr = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)tr.GetObject(bt[Autodesk.AutoCAD.DatabaseServices.BlockTableRecord.ModelSpace], Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite);
+
+                // 이전 하이라이트 삭제
+                var toErase = new List<Autodesk.AutoCAD.DatabaseServices.ObjectId>();
+                foreach (Autodesk.AutoCAD.DatabaseServices.ObjectId oid in btr)
+                {
+                    var obj = tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                    if (obj is Autodesk.AutoCAD.DatabaseServices.Entity ent && ent.Layer == ZoomHighlightLayer)
+                        toErase.Add(oid);
+                }
+                foreach (var oid in toErase)
+                    tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite).Erase();
+
+                // 레이어 생성 및 구름 마크 그리기
+                CadSllmAgent.Review.RevCloudDrawer.EnsureLayer(db, tr, ZoomHighlightLayer);
+                double margin = System.Math.Max((x2 - x1 + y2 - y1) * 0.05, 50.0);
+                var cloud = CadSllmAgent.Review.RevCloudDrawer.BuildCloudPolyline(
+                    x1 - margin, y1 - margin, x2 + margin, y2 + margin);
+                cloud.Layer = ZoomHighlightLayer;
+                cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 2); // 노란색(2=yellow)
+                cloud.ConstantWidth = System.Math.Clamp((x2 - x1 + y2 - y1) * 0.003, 3.0, 20.0);
+                btr.AppendEntity(cloud);
+                tr.AddNewlyCreatedDBObject(cloud, true);
+                tr.Commit();
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("DrawZoomHighlight", ex);
             }
         }
 
@@ -531,12 +666,16 @@ namespace CadSllmAgent.Services
                             n++;
                         }
                     }
+                    _pendingEntities.Clear();
                     CadDebugLog.Info($"REJECT_FIX ALL n={n}");
                     ed?.WriteMessage($"\n[CAD-Agent] {n}건 RevCloud 제거(전체 무시)\n");
                 }
                 else
                 {
                     RevCloudDrawer.RemoveCloud(violationId);
+                    _pendingEntities = _pendingEntities
+                        .Where(e => !string.Equals(e.Violation?.Id, violationId, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
                     CadDebugLog.Info($"REJECT_FIX id={violationId}");
                     ed?.WriteMessage($"\n[CAD-Agent] 위반 {violationId} 거절 — RevCloud 제거 완료\n");
                 }

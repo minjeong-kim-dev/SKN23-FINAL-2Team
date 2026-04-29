@@ -132,6 +132,7 @@ class ApiUsageLog(Base):
 class ChatSession(Base):
     __tablename__ = "chat_sessions"
     id = Column(PGUUID, primary_key=True, default=lambda: str(uuid.uuid4()), index=True)
+    org_id = Column(PGUUID, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
     device_id = Column(PGUUID, ForeignKey("devices.id", ondelete="CASCADE"), nullable=True)
     domain_type = Column(String(20), nullable=False)
     session_title = Column(String(200), nullable=True)
@@ -274,6 +275,7 @@ class FixStatus(str, enum.Enum):
     PENDING = "PENDING"
     CONFIRMED = "CONFIRMED"
     APPLIED = "APPLIED"
+    FAILED = "FAILED"
     REJECTED = "REJECTED"
 
 

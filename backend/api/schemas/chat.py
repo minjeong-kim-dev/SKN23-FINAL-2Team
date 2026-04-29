@@ -19,17 +19,38 @@ Modification History :
 
 from __future__ import annotations
 
-from typing import Literal, Optional
-from pydantic import BaseModel, Field
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AutoFix(BaseModel):
     """자동 수정 정보 — auto_fix.type에 따라 C#이 도면 직접 수정"""
-    type: Literal["ATTRIBUTE", "LAYER", "TEXT"]
+    model_config = ConfigDict(extra="allow")
+
+    type: str
     # ATTRIBUTE 타입일 때 수정할 블록 속성 태그명
     attribute_tag: Optional[str] = None
     # 수정할 새 값
-    new_value: str
+    new_value: Optional[str] = None
+    new_layer: Optional[str] = None
+    new_text: Optional[str] = None
+    new_height: Optional[float] = None
+    new_color: Optional[int] = None
+    new_linetype: Optional[str] = None
+    new_lineweight: Optional[float] = None
+    delta_x: Optional[float] = None
+    delta_y: Optional[float] = None
+    base_x: Optional[float] = None
+    base_y: Optional[float] = None
+    stretch_side: Optional[str] = None
+    new_width: Optional[float] = None
+    new_start: Optional[dict[str, Any]] = None
+    new_end: Optional[dict[str, Any]] = None
+    new_center: Optional[dict[str, Any]] = None
+    new_radius: Optional[float] = None
+    new_block_name: Optional[str] = None
+    new_vertices: Optional[list[dict[str, Any]]] = None
+    modification_tier: Optional[int] = None
 
 
 class ViolationInfo(BaseModel):

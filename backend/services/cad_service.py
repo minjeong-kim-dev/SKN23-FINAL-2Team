@@ -12,6 +12,7 @@ Modification History :
 import json
 import logging
 import sys
+from datetime import datetime, timezone
 from typing import Any
 
 from backend.core.redis_client import get_redis_client
@@ -49,13 +50,36 @@ class CadDataService:
         self.redis = get_redis_client()
         self.s3_manager = S3Manager()
 
-    async def cache_drawing_path(self, session_id: str, s3_path: str) -> None:
+    def _s3_key_from_uri(self, s3_uri: str) -> str:
+        if not s3_uri:
+            return ""
+        prefix = f"s3://{self.s3_manager.bucket_name}/"
+        return s3_uri[len(prefix):] if s3_uri.startswith(prefix) else s3_uri
+
+    async def cache_drawing_path(
+        self,
+        session_id: str,
+        s3_path: str,
+        *,
+        revision_hash: str | None = None,
+    ) -> None:
         """
         Redis: drawing_path:{session_id} → S3 object key 또는 s3://bucket/key 문자열.
         대용량 JSON은 넣지 않음.
         """
         if s3_path:
             await self.redis.setex(f"drawing_path:{session_id}", self.PATH_TTL, s3_path)
+            meta = {
+                "s3_path": s3_path,
+                "revision_hash": revision_hash or "",
+                "cached_at": datetime.now(timezone.utc).isoformat(),
+                "dirty": False,
+            }
+            await self.redis.setex(
+                f"drawing_meta:{session_id}",
+                self.PATH_TTL,
+                safe_json_dumps(meta),
+            )
 
     async def save_to_s3(self, session_id: str, drawing_data: dict, org_id: str = "unknown", device_id: str = "unknown") -> str:
         """도면 원본을 S3에 업로드하고 s3:// URI를 반환합니다."""
@@ -133,6 +157,67 @@ class CadDataService:
             await self.redis.delete(f"drawing_focus:{session_id}")
         except Exception as e:
             logger.warning("[CadDataService] focus 키 삭제 실패 session=%s: %s", session_id, e)
+
+    async def invalidate_derived_caches(self, session_id: str) -> None:
+        """
+        CAD 도면이 수정되거나 재추출될 때 이전 분석/매핑 파생 캐시를 무효화합니다.
+        원본 drawing_path는 새 도면 업로드 전까지 마지막 스냅샷으로 남겨둡니다.
+        """
+        if not session_id:
+            return
+        keys = [
+            f"obj_mapping:{session_id}",
+            f"drawing_focus:{session_id}",
+            f"cad_extraction_staging:{session_id}",
+            f"cad_extraction_entities:{session_id}",
+            f"cad_extraction_entities:{session_id}_focus",
+        ]
+        try:
+            async for key in self.redis.scan_iter(match=f"obj_mapping:{session_id}:*"):
+                keys.append(key)
+            await self.redis.delete(*keys)
+            logger.info("[CadDataService] derived caches invalidated session=%s keys=%d", session_id, len(keys))
+        except Exception as e:
+            logger.warning("[CadDataService] derived cache invalidation failed session=%s: %s", session_id, e)
+
+    async def delete_drawing_cache(self, session_id: str, *, delete_s3: bool = False) -> dict[str, Any]:
+        """
+        사용자가 CAD를 직접 수정한 경우 이전 도면 스냅샷과 파생 분석 캐시를 폐기합니다.
+        delete_s3=True이면 Redis drawing_path가 가리키던 S3 원본도 함께 삭제합니다.
+        """
+        if not session_id:
+            return {"deleted_keys": 0, "deleted_s3": False}
+
+        s3_uri = None
+        deleted_s3 = False
+        try:
+            raw = await self.redis.get(f"drawing_path:{session_id}")
+            s3_uri = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
+        except Exception as exc:
+            logger.warning("[CadDataService] drawing_path read failed session=%s: %s", session_id, exc)
+
+        await self.invalidate_derived_caches(session_id)
+        keys: list[Any] = [
+            f"drawing_path:{session_id}",
+            f"drawing_meta:{session_id}",
+        ]
+        try:
+            async for key in self.redis.scan_iter(match=f"agent_cache:{session_id}:*"):
+                keys.append(key)
+            deleted_count = await self.redis.delete(*keys)
+        except Exception as exc:
+            deleted_count = 0
+            logger.warning("[CadDataService] drawing cache delete failed session=%s: %s", session_id, exc)
+
+        if delete_s3 and s3_uri:
+            try:
+                s3_key = self._s3_key_from_uri(str(s3_uri))
+                await self.s3_manager.delete_object_async(s3_key)
+                deleted_s3 = True
+            except Exception as exc:
+                logger.warning("[CadDataService] S3 stale drawing delete failed session=%s: %s", session_id, exc)
+
+        return {"deleted_keys": int(deleted_count or 0), "deleted_s3": deleted_s3}
 
     async def set_extraction_staging(self, session_id: str, data: dict[str, Any]) -> None:
         """

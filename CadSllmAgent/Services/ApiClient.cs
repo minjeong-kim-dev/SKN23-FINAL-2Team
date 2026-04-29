@@ -241,6 +241,7 @@ namespace CadSllmAgent.Services
 
             try
             {
+                DrawingRevisionTracker.MarkSnapshotCached(sessionId);
                 var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = sessionId };
                 AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
             }
@@ -296,6 +297,7 @@ namespace CadSllmAgent.Services
 
                 if (response.IsSuccessStatusCode)
                 {
+                    DrawingRevisionTracker.MarkSnapshotCached(cacheSessionId);
                     CadDebugLog.Info(
                         $"SendCadDataAsync OK session={cacheSessionId} full={fullDrawing.EntityCount} " +
                         $"focus={(focusDrawing?.EntityCount ?? 0)} active={activeIds.Count} compare={dwgCompareMode}"

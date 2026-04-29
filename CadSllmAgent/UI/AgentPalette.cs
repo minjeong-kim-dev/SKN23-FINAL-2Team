@@ -102,7 +102,11 @@ namespace CadSllmAgent.UI
 
                     _webView.CoreWebView2InitializationCompleted += (s, e) =>
                     {
-                        if (!e.IsSuccess) return;
+                        if (!e.IsSuccess)
+                        {
+                            Log($"[WebView2 초기화 실패]: {e.InitializationException?.Message}");
+                            return;
+                        }
 
                         // React → C# 메시지 수신 (REACT_READY 등)
                         _webView.CoreWebView2.WebMessageReceived += (sender, args) =>
@@ -172,11 +176,19 @@ namespace CadSllmAgent.UI
                         };
 
                         _webView.Source = new Uri(AgentConfig.FrontendBaseUrl);
+                        Log($"[CAD-Agent] WebView2 Navigate → {AgentConfig.FrontendBaseUrl}");
 
                         // 테마 동기화. 에이전트 전환(OPEN_AGENT)은 REACT_READY 수신 후 전송.
                         _webView.NavigationCompleted += (sender, args) =>
                         {
-                            if (args.IsSuccess) SyncTheme();
+                            if (args.IsSuccess)
+                            {
+                                SyncTheme();
+                            }
+                            else
+                            {
+                                Log($"[WebView2 Navigation 실패]: {args.WebErrorStatus} / {AgentConfig.FrontendBaseUrl}");
+                            }
                         };
                     };
 
@@ -318,6 +330,7 @@ namespace CadSllmAgent.UI
                 string folder = Path.Combine(Path.GetTempPath(), "CadSllmAgent_WebView2");
                 var env = await CoreWebView2Environment.CreateAsync(null, folder, null);
                 await _webView!.EnsureCoreWebView2Async(env);
+                _webView.Source = new Uri(AgentConfig.FrontendBaseUrl);
             }
             catch (System.Exception ex)
             {

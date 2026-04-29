@@ -29,7 +29,7 @@ async def reset_daily_tokens():
             await db.execute(
                 text(
                     "UPDATE organizations SET remaining_daily_tokens = daily_token_limit "
-                    "WHERE daily_token_limit IS NOT NULL"
+                    "WHERE daily_token_limit IS NOT NULL AND is_active = true"
                 )
             )
             await db.commit()
@@ -42,7 +42,9 @@ def setup_scheduler():
     scheduler.add_job(
         cleanup_expired_s3_objects,
         IntervalTrigger(hours=1),
-        id="cleanup_temp_specs",
+        id="cleanup_expired_cad_s3",
+        coalesce=True,
+        max_instances=1,
         replace_existing=True,
     )
 
@@ -50,6 +52,9 @@ def setup_scheduler():
         reset_daily_tokens,
         CronTrigger(hour=0, minute=0, timezone="Asia/Seoul"),
         id="reset_daily_tokens_at_midnight",
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
         replace_existing=True,
     )
 
@@ -57,6 +62,9 @@ def setup_scheduler():
         _cleanup_expired_temp_docs,
         CronTrigger(hour=1, minute=0, timezone="Asia/Seoul"),
         id="cleanup_expired_temp_docs",
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=3600,
         replace_existing=True,
     )
 

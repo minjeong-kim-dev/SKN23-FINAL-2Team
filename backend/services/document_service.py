@@ -16,6 +16,31 @@ Modification History :
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List
+import logging
+
+from backend.utils.s3_manager import S3Manager
+
+logger = logging.getLogger(__name__)
+
+
+def _s3_key_from_url(storage_url: str | None) -> str:
+    if not storage_url:
+        return ""
+    s3 = S3Manager()
+    prefix = f"s3://{s3.bucket_name}/"
+    return storage_url[len(prefix):] if storage_url.startswith(prefix) else storage_url
+
+
+async def _delete_s3_url(storage_url: str | None) -> bool:
+    s3_key = _s3_key_from_url(storage_url)
+    if not s3_key:
+        return False
+    try:
+        await S3Manager().delete_object_async(s3_key)
+        return True
+    except Exception as exc:
+        logger.warning("[DocumentService] temp spec S3 delete failed key=%s: %s", s3_key, exc)
+        return False
 
 
 async def create_temp_document(
@@ -162,6 +187,12 @@ async def list_temp_document_chunks_export(
 
 async def delete_temp_document(db: AsyncSession, doc_id: str):
     """임시 문서 삭제 (CASCADE로 chunks도 함께 삭제)"""
+    row = await db.execute(
+        text("SELECT temp_s3_url FROM temp_documents WHERE id = :id"),
+        {"id": doc_id},
+    )
+    storage_url = row.scalar_one_or_none()
+    await _delete_s3_url(storage_url)
     await db.execute(text("DELETE FROM temp_documents WHERE id = :id"), {"id": doc_id})
     await db.commit()
 
@@ -177,6 +208,13 @@ async def extend_document_retention(db: AsyncSession, doc_id: str, extra_months:
 
 async def delete_expired_documents(db: AsyncSession) -> int:
     """만료된 임시 문서 일괄 삭제 (크론용). CASCADE로 chunks 자동 삭제. 삭제 건수 반환."""
+    rows = await db.execute(
+        text("SELECT id, temp_s3_url FROM temp_documents WHERE expires_at < NOW()")
+    )
+    expired = rows.mappings().all()
+    for row in expired:
+        await _delete_s3_url(row.get("temp_s3_url"))
+
     result = await db.execute(text("DELETE FROM temp_documents WHERE expires_at < NOW()"))
     await db.commit()
     return result.rowcount or 0

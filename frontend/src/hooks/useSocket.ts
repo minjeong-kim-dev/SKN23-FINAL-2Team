@@ -356,7 +356,20 @@ export const useSocket = () => {
 
   const sendMessage = useCallback((action: string, payload: unknown) => {
     if (ws.current && ws.current.readyState === WebSocket.OPEN) {
-      ws.current.send(JSON.stringify({ action, payload }));
+      const sessionId =
+        payload &&
+        typeof payload === "object" &&
+        "session_id" in payload &&
+        typeof (payload as { session_id?: unknown }).session_id === "string"
+          ? (payload as { session_id: string }).session_id
+          : undefined;
+      ws.current.send(
+        JSON.stringify({
+          action,
+          payload,
+          ...(sessionId ? { session_id: sessionId } : {}),
+        }),
+      );
     } else {
       console.error("[React] 소켓 미연결 (readyState:", ws.current?.readyState, ")");
     }

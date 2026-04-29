@@ -293,6 +293,10 @@ namespace CadSllmAgent.Review
                 case "GEOMETRY":
                     return ApplyGeometry(dbObj, fix);
 
+                case "RECTANGLE_RESIZE":
+                case "STRETCH_RECT":
+                    return ApplyRectangleResize(dbObj, fix);
+
                 case "BLOCK_REPLACE":
                     return ApplyBlockReplace(tr, dbObj, fix);
 
@@ -336,6 +340,15 @@ namespace CadSllmAgent.Review
                     newEnt = new Line(new Point3d(fix.NewStart.X, fix.NewStart.Y, 0), new Point3d(fix.NewEnd.X, fix.NewEnd.Y, 0));
                 }
                 // 4. 모형(Block) 추가
+                else if (!string.IsNullOrWhiteSpace(fix.NewText))
+                {
+                    newEnt = new DBText
+                    {
+                        Position = new Point3d(fix.BaseX ?? 0, fix.BaseY ?? 0, 0),
+                        TextString = fix.NewText ?? "",
+                        Height = fix.NewHeight ?? 150.0,
+                    };
+                }
                 else if (!string.IsNullOrWhiteSpace(fix.NewBlockName))
                 {
                     var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
@@ -727,6 +740,87 @@ namespace CadSllmAgent.Review
             }
 
             return false;
+        }
+
+        private static bool ApplyRectangleResize(DBObject obj, AutoFix fix)
+        {
+            if (obj is not Polyline pl || pl.NumberOfVertices < 4) return false;
+
+            var xs = new List<double>();
+            var ys = new List<double>();
+            for (int i = 0; i < pl.NumberOfVertices; i++)
+            {
+                Point2d p = pl.GetPoint2dAt(i);
+                xs.Add(p.X);
+                ys.Add(p.Y);
+            }
+
+            double minX = xs.Min();
+            double maxX = xs.Max();
+            double minY = ys.Min();
+            double maxY = ys.Max();
+            double oldW = maxX - minX;
+            double oldH = maxY - minY;
+            if (oldW <= 0 || oldH <= 0) return false;
+
+            string side = (fix.StretchSide ?? "right").Trim().ToLowerInvariant();
+            double targetMinX = minX;
+            double targetMaxX = maxX;
+            double targetMinY = minY;
+            double targetMaxY = maxY;
+
+            if (fix.NewWidth.HasValue && fix.NewWidth.Value > 0)
+            {
+                if (side == "left")
+                    targetMinX = maxX - fix.NewWidth.Value;
+                else
+                    targetMaxX = minX + fix.NewWidth.Value;
+            }
+            else if (fix.DeltaX.HasValue && Math.Abs(fix.DeltaX.Value) > 0)
+            {
+                if (side == "left")
+                    targetMinX = minX + fix.DeltaX.Value;
+                else
+                    targetMaxX = maxX + fix.DeltaX.Value;
+            }
+
+            if (fix.NewHeight.HasValue && fix.NewHeight.Value > 0)
+            {
+                if (side == "bottom")
+                    targetMinY = maxY - fix.NewHeight.Value;
+                else
+                    targetMaxY = minY + fix.NewHeight.Value;
+            }
+            else if (fix.DeltaY.HasValue && Math.Abs(fix.DeltaY.Value) > 0)
+            {
+                if (side == "bottom")
+                    targetMinY = minY + fix.DeltaY.Value;
+                else
+                    targetMaxY = maxY + fix.DeltaY.Value;
+            }
+
+            bool changed = Math.Abs(targetMinX - minX) > 1e-9
+                        || Math.Abs(targetMaxX - maxX) > 1e-9
+                        || Math.Abs(targetMinY - minY) > 1e-9
+                        || Math.Abs(targetMaxY - maxY) > 1e-9;
+            if (!changed) return false;
+
+            for (int i = 0; i < pl.NumberOfVertices; i++)
+            {
+                Point2d p = pl.GetPoint2dAt(i);
+                double x = p.X;
+                double y = p.Y;
+
+                if (Math.Abs(p.X - minX) <= 1e-6) x = targetMinX;
+                else if (Math.Abs(p.X - maxX) <= 1e-6) x = targetMaxX;
+
+                if (Math.Abs(p.Y - minY) <= 1e-6) y = targetMinY;
+                else if (Math.Abs(p.Y - maxY) <= 1e-6) y = targetMaxY;
+
+                pl.SetPointAt(i, new Point2d(x, y));
+            }
+
+            return true;
         }
 
         private static bool ApplyGeometry(DBObject obj, AutoFix fix)

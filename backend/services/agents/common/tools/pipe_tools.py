@@ -73,7 +73,8 @@ PIPE_SUB_AGENT_TOOLS = [
             "name": "call_action_agent",
             "description": (
                 "리뷰 리포트의 수정 좌표·대안을 C# 클라이언트 제어 명령 JSON으로 직렬화합니다. "
-                "pending_fixes 목록이 있을 때만 호출하세요."
+                "pending_fixes 목록이 있거나, 사용자가 특정 객체의 이동·삭제·레이어 변경·색상 변경·"
+                "블록 교체·텍스트 변경 등 직접적인 CAD 수정 실행을 지시했을 때 호출하세요."
             ),
             "parameters": {
                 "type": "object",

@@ -86,6 +86,15 @@ export default function ChatApp() {
       !resolved.has(String(v.violation.id)),
   ).length;
   const selectedObjectCount = activeObjectIds?.length || 0;
+  const domainMismatchConfidence =
+    domainMismatch
+      ? domainMismatch.probabilities?.[domainMismatch.predicted_domain]
+      : undefined;
+  const domainMismatchPercent =
+    typeof domainMismatchConfidence === "number" &&
+    Number.isFinite(domainMismatchConfidence)
+      ? ` (${(domainMismatchConfidence * 100).toFixed(1)}%)`
+      : "";
 
   const isApiRegistered = () => localStorage.getItem("skn23_api_key_registered") === "true";
 
@@ -579,7 +588,7 @@ export default function ChatApp() {
       if (vid === "ALL" && dbFixIds.length > 0) {
         await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: dbFixIds });
       }
-      sendMessage("APPROVE_FIX", { violation_id: String(vid) });
+      sendMessage("APPROVE_FIX", { session_id: sessionId, violation_id: String(vid) });
 
       if (vid === "ALL") {
         setResolved(new Set(targetIds));
@@ -598,7 +607,7 @@ export default function ChatApp() {
         await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: [] });
       }
 
-      sendMessage("REJECT_FIX", { violation_id: String(vid) });
+      sendMessage("REJECT_FIX", { session_id: sessionId, violation_id: String(vid) });
       if (vid === "ALL") {
         setResolved(
           new Set(
@@ -611,8 +620,8 @@ export default function ChatApp() {
         setResolved((p) => new Set([...p, String(vid)]));
       }
     } catch (error) {
-      console.error("?곸슜 ?쒖븞 臾댁떆 以??ㅻ쪟 諛쒖깮:", error);
-      alert("?쒕쾭??寃곌낵瑜???ν븯??以?臾몄젣媛 諛쒖깮?덉뒿?덈떎.");
+      console.error("수정 제안 무시 중 오류 발생:", error);
+      alert("서버에 결과를 저장하는 중 문제가 발생했습니다.");
     }
   };
 
@@ -817,7 +826,7 @@ export default function ChatApp() {
                   </p>
                   <p className="text-xs text-slate-400">
                     현재: <span className="text-white font-medium">{domainMismatch.original_domain_kr}</span>{" "}
-                    → AI 추천: <span className="text-yellow-300 font-bold">{domainMismatch.predicted_domain_kr} ({(domainMismatch.probabilities[domainMismatch.predicted_domain] * 100).toFixed(1)}%)</span>
+                    → AI 추천: <span className="text-yellow-300 font-bold">{domainMismatch.predicted_domain_kr}{domainMismatchPercent}</span>
                   </p>
                   <div className="flex gap-2 pt-1">
                     <button type="button" onClick={handleDomainReselect} className="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-medium transition-colors border border-slate-700">재선택</button>
@@ -834,7 +843,15 @@ export default function ChatApp() {
                 resolved={resolved}
                 onApprove={approve}
                 onReject={reject}
-                onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
+                onZoom={(e: any) =>
+                  sendMessage("ZOOM_TO_ENTITY", {
+                    session_id: sessionId,
+                    handle: e.handle,
+                    layer: e.layer,
+                    type: e.type,
+                    bbox: e.bbox,
+                  })
+                }
                 onApproveAll={() => approve("ALL")}
                 onRejectAll={() => reject("ALL")}
               />
@@ -851,7 +868,7 @@ export default function ChatApp() {
                         else startReview();
                       }}
                       disabled={!isConnected}
-                      className="flex h-7 w-min20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
+                      className="flex h-7 w-20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
                     >
                       {reviewing || buttonReviewing
                         ? `분석중${selectedObjectCount > 0 ? `(${selectedObjectCount}개)` : ""}${loadingDots}`
@@ -914,7 +931,7 @@ export default function ChatApp() {
                 onKey={onKey}
                 onSend={() => send(input)}
                 onStop={cancelChatGeneration}
-                placeholder={isConnected ? "메세지를 입력하세요..." : "서버 연결 중..."}
+                placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."}
                 disabled={!isConnected}
                 loading={chatGenerating}
               />

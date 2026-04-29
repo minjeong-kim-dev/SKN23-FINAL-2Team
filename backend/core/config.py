@@ -82,6 +82,10 @@ class Settings(BaseSettings):
     # 도면 JSON 파싱·규정 LLM JSON 응답 디버그 (true 시 INFO 로그에 키/샘플 출력)
     CAD_JSON_DEBUG: bool = False
 
+    # DEV ONLY: 개발 중에는 라이선스/API Key/조직 소유권 검사를 우회한다.
+    # 운영 배포 전 반드시 .env에서 AUTH_SECURITY_ENABLED=true 로 되돌릴 것.
+    AUTH_SECURITY_ENABLED: bool = False
+
     # Qwen3-Reranker-0.6B — 비어 있으면 프로젝트 루트 models/Qwen__Qwen3-Reranker-0.6B 를 시도 후 HF id
     QWEN3_RERANKER_LOCAL_PATH: str | None = None
     # True: 캐시/로컬 폴만(기본). False: 허브에서 내려받기 허용(로컬 테스트·첫 셋업)

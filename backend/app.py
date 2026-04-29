@@ -36,11 +36,14 @@ async def _run_migrations():
     """앱 시작 시 필요한 DB 스키마 패치를 적용합니다."""
     schema_migrations = [
         "ALTER TABLE chat_sessions ALTER COLUMN device_id DROP NOT NULL",
+        "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS org_id UUID REFERENCES organizations(id) ON DELETE CASCADE",
+        "CREATE INDEX IF NOT EXISTS idx_chat_sessions_org_id ON chat_sessions(org_id)",
         "ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW()",
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ",
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS hostname TEXT",
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS os_user TEXT",
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS display_name TEXT",
+        "ALTER TYPE fixstatus ADD VALUE IF NOT EXISTS 'FAILED'",
     ]
     # skn23 시드: api_key='1234' → org(skn23) + license 보장
     # device는 API 등록 시 machine_id 기반 자동 생성

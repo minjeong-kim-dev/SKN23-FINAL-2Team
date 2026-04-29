@@ -382,6 +382,9 @@ async def _classify_batch_with_llm(names: list[str], domain: str) -> dict[str, s
     items_str = "\n".join(f"- {n}" for n in names)
     system_prompt = (
         "당신은 CAD 도면 레이어·블록 명칭을 한국어 표준 설비명으로 변환하는 분류기입니다.\n"
+        "레이어명·색상·약어 규칙은 사용자/프로젝트마다 다를 수 있습니다. "
+        "도메인 힌트는 참고만 하고, 명칭 자체가 치수·주석·건축·전기·소방·심볼로 보이면 "
+        "배관/해당 도메인 설비로 억지 분류하지 마십시오.\n"
         "오직 JSON만 반환하고, 설명·부가 텍스트는 절대 포함하지 마십시오."
     )
     user_prompt = (

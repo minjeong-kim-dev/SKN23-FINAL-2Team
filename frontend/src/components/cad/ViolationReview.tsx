@@ -275,6 +275,10 @@ export function ViolationPane({
     critical: list.filter((x: any) => x.ent.violation?.severity === "Critical").length,
     major: list.filter((x: any) => x.ent.violation?.severity === "Major").length,
     minor: list.filter((x: any) => x.ent.violation?.severity === "Minor").length,
+    qa: list.filter((x: any) => {
+      const source = x.ent.violation?._source || x.ent.violation?.source;
+      return source === "drawing_qa";
+    }).length,
   };
   const resolvedCount = completed.length;
 
@@ -330,7 +334,16 @@ export function ViolationPane({
             />
             <SummaryRow
               icon={<Check className="h-4 w-4" />}
-              title="경미/처리 완료"
+              title={summary.qa > 0 ? "경미/QA 이슈" : "경미 위반"}
+              desc={summary.qa > 0 ? `도면 품질검사 ${summary.qa}건 포함` : "확인 후 처리할 경미 항목입니다."}
+              value={`${summary.minor}건`}
+              color="#eab308"
+              active={reviewListMode === "pending"}
+              onClick={() => setReviewListMode("pending")}
+            />
+            <SummaryRow
+              icon={<Check className="h-4 w-4" />}
+              title="처리 완료"
               desc="승인 또는 무시 처리된 항목입니다."
               value={`${resolvedCount}건`}
               color="#22d3ee"

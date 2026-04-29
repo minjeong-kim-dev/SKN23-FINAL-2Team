@@ -241,15 +241,16 @@ namespace CadSllmAgent.Review
             double cloudW = x2 - x1;
             double cloudH = y2 - y1;
 
-            var mtext = BuildClusterAnnotation(db, x1, y1, cluster, colorIdx, cloudW, cloudH);
-            btr.AppendEntity(mtext);
-            tr.AddNewlyCreatedDBObject(mtext, true);
-            mtext.Width  = Math.Min(Math.Max(cloudW * 1.5, 300.0), 1500.0);
-            mtext.Layer  = targetLayer;
-            mtext.XData  = MakeXData(ids);
+            // 텍스트 기능 삭제 요청에 의해 주석 생성 및 추가 로직 주석 처리
+            // var mtext = BuildClusterAnnotation(db, x1, y2, cluster, colorIdx, cloudW, cloudH);
+            // btr.AppendEntity(mtext);
+            // tr.AddNewlyCreatedDBObject(mtext, true);
+            // mtext.Width  = Math.Min(Math.Max(cloudW * 0.95, 300.0), 1500.0);
+            // mtext.Layer  = targetLayer;
+            // mtext.XData  = MakeXData(ids);
         }
 
-        private static Polyline BuildCloudPolyline(double x1, double y1, double x2, double y2)
+        internal static Polyline BuildCloudPolyline(double x1, double y1, double x2, double y2)
         {
             double w = x2 - x1, h = y2 - y1;
             double arcStep = Math.Max(Math.Min(w, h) / 4.0, 1.0);
@@ -277,37 +278,53 @@ namespace CadSllmAgent.Review
             return pline;
         }
 
+        // x=구름x1, y=구름y2 (상단) — 내부 상단에 배치하여 인접 구름과 겹치지 않도록 함
         private static MText BuildClusterAnnotation(Database db, double x, double y, List<AnnotatedEntity> cluster, short colorIdx, double cloudW, double cloudH)
         {
-            // 글자 크기를 구름마크에 너무 의존하지 않고, 읽기 편한 수준으로 최적화 (최소 2.0, 최대 100.0 사이에서 조절)
             double textH = Math.Clamp(Math.Min(cloudW, cloudH) * 0.05, 2.5, 80.0);
-            double offsetY = textH * 2.0;
-            double textWidth = Math.Min(Math.Max(cloudW, 200.0), 800.0); // 너비 제한으로 줄바꿈 유도
+            double padding = textH * 1.5;   // 구름 내부 여백
+            double textWidth = Math.Min(Math.Max(cloudW * 0.9, 200.0), 800.0);
 
             var sb = new StringBuilder();
             if (cluster.Count == 1)
             {
                 var v = cluster[0].Violation!;
-                string ruleName = v.Rule.Length > 20 ? v.Rule.Substring(0, 18) + ".." : v.Rule;
-                sb.Append($"{{\\H1.1x;\\b1;[위반] {ruleName}}}\\P");
-                sb.Append($"{{\\C252;{v.Description.Split('\n')[0]}}}\\P"); // 첫 줄만 표시
-                sb.Append("{\\C251;(웹에서 상세 모달 확인)}");
+                // 룰 이름: em대시(—) 앞까지만 추출 (설명 부분 제외)
+                string rawRule = v.Rule.Contains('—') ? v.Rule.Split('—')[0].Trim() : v.Rule;
+                string ruleName = rawRule.Length > 30 ? rawRule.Substring(0, 28) + ".." : rawRule;
+                // \H1.1x = 1.1배 크기, \C7 = 흰색/검정 (기본색)
+                sb.Append($"{{\\H1.1x;[위반] {ruleName}}}\\P");
+                string desc = v.Description.Split('\n')[0];
+                if (desc.Length > 45) desc = desc.Substring(0, 43) + "..";
+                sb.Append($"{{\\C252;{desc}}}\\P");
+                sb.Append("{\\C251;(웹 상세 확인)}");
             }
             else
             {
-                sb.Append($"{{\\H1.2x;\\b1;복합 위반 ({cluster.Count}건)}}\\P\\P");
-                for (int i = 0; i < cluster.Count; i++)
+                sb.Append($"{{\\H1.2x;[복합 위반] {cluster.Count}건}}\\P");
+                // 중복 룰명 → 통일 (횟수 표시)
+                var ruleGroups = cluster
+                    .Select(e => e.Violation!.Rule)
+                    .GroupBy(r => r)
+                    .OrderByDescending(g => g.Count())
+                    .ToList();
+                int lineIdx = 0;
+                foreach (var grp in ruleGroups)
                 {
-                    var v = cluster[i].Violation!;
-                    string ruleName = v.Rule.Length > 25 ? v.Rule.Substring(0, 23) + ".." : v.Rule;
-                    sb.Append($"{i + 1}. {ruleName}\\P");
-                    if (i >= 4) { sb.Append("... (외 상세 목록 참조)"); break; } // 최대 5개까지만
+                    // 룰 이름: em대시 앞까지만 추출
+                    string rawRule = grp.Key.Contains('—') ? grp.Key.Split('—')[0].Trim() : grp.Key;
+                    string ruleName = rawRule.Length > 28 ? rawRule.Substring(0, 26) + ".." : rawRule;
+                    string countSuffix = grp.Count() > 1 ? $"  x{grp.Count()}" : "";
+                    sb.Append($"{lineIdx + 1}. {ruleName}{countSuffix}\\P");
+                    lineIdx++;
+                    if (lineIdx >= 5) { sb.Append("{\\C251;+ 상세는 웹에서 확인}"); break; }
                 }
             }
 
+            // 구름 내부 상단 좌측 — y는 y2(구름 상단), TopLeft 기준으로 padding만큼 내려서 배치
             return new MText
             {
-                Location = new Point3d(x, y - offsetY, 0),
+                Location = new Point3d(x + padding, y - padding, 0),
                 TextHeight = textH,
                 Width = textWidth,
                 Contents = sb.ToString(),
@@ -327,7 +344,7 @@ namespace CadSllmAgent.Review
             return rb;
         }
 
-        private static void EnsureLayer(Database db, Transaction tr, string layerName)
+        internal static void EnsureLayer(Database db, Transaction tr, string layerName)
         {
             var lt = (LayerTable)tr.GetObject(db.LayerTableId, OpenMode.ForRead);
             if (lt.Has(layerName)) return;

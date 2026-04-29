@@ -64,7 +64,7 @@ namespace CadSllmAgent.UI
                 await _webView.EnsureCoreWebView2Async(env);
 
                 // ★ 전달받은 viewType에 따라 URL 동적 결정
-                _webView.CoreWebView2.Navigate($"http://localhost:5173/?view={_viewType}");
+                _webView.CoreWebView2.Navigate($"{AgentConfig.FrontendBaseUrl}?view={_viewType}");
 
                 // 리액트에서 전송되는 신호 처리
                 _webView.CoreWebView2.WebMessageReceived += (s, args) =>

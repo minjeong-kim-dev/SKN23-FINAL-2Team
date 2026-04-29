@@ -61,11 +61,15 @@ _AUTO_FIX_SCHEMA = """\
   SCALE        : {"type": "SCALE",         "scale_x": 배율, "base_x": X, "base_y": Y}
   DELETE       : {"type": "DELETE"}
   GEOMETRY     : {"type": "GEOMETRY",      ...} ← 좌표가 확실할 때만 사용
+  RECTANGLE_RESIZE:
+    {"type":"RECTANGLE_RESIZE","stretch_side":"right|left|top|bottom","new_width":가로mm,"new_height":세로mm}
+    ※닫힌 사각형 polyline 전용. 독립 LINE 4개로 폭/높이를 바꾸려면 각 선의 GEOMETRY를 별도 수정해야 함.
   CREATE_ENTITY: 새 도형/선 추가 (기존 객체 수정 아님! 완전히 새 객체 생성)
     원(Circle)    : {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":반지름,"new_layer":"레이어명"}
     선(Line)      : {"type":"CREATE_ENTITY","new_start":{"x":X1,"y":Y1},"new_end":{"x":X2,"y":Y2},"new_layer":"레이어명"}
     폴리선/사각형  : {"type":"CREATE_ENTITY","new_vertices":[{"x":X,"y":Y,"bulge":0},...(4점)],"new_layer":"레이어명"}
-    블록 삽입     : {"type":"CREATE_ENTITY","new_block_name":"블록명","base_x":X,"base_y":Y,"new_layer":"레이어명"}"""
+    블록 삽입     : {"type":"CREATE_ENTITY","new_block_name":"블록명","base_x":X,"base_y":Y,"new_layer":"레이어명"}
+  CREATE_TEXT   : {"type":"CREATE_TEXT","new_text":"표기","base_x":X,"base_y":Y,"new_height":글자높이,"new_layer":"레이어명"}"""
 
 
 class ActionAgent:
@@ -260,11 +264,13 @@ _COMMAND_PARSE_SYSTEM = """\
   "direction":   "right | left | up | down | upper_right | upper_left | lower_right | lower_left | none",
   "distance_mm": <기준 객체 중심에서 새 도형까지 오프셋(mm). 모르면 500>,
   "size_mm":     <원=반지름, 선=길이, 사각형=한 변(mm). 모르면 200>,
+  "width_mm":    <rectangle 가로 길이(mm). 없으면 size_mm>,
+  "height_mm":   <rectangle 세로 길이(mm). 없으면 size_mm>,
   "block_name":  "<블록 삽입 시 블록 정의명. 해당 없으면 null>",
   "draw_layer":  "<신규 도형의 레이어명. 없으면 AI_PROPOSAL>",
 
   // ── [command_type == "modify"] 기존 객체 속성 수정 ───────────────────
-  "action_type": "LAYER | LINEWEIGHT | COLOR | LINETYPE | DELETE | MOVE | ROTATE | SCALE | TEXT_CONTENT | TEXT_HEIGHT | ATTRIBUTE",
+  "action_type": "LAYER | LINEWEIGHT | COLOR | LINETYPE | DELETE | MOVE | ROTATE | SCALE | TEXT_CONTENT | TEXT_HEIGHT | ATTRIBUTE | RECTANGLE_RESIZE",
   "new_layer":   "<LAYER 타입 시 변경할 레이어명. 예: GAS, P-PIPE, Cable_2.5SQ>",
   "new_lineweight": <LINEWEIGHT 타입 시 mm 단위 소수점. 예: 0.25 | 0.35 | 0.50 | 0.70>,
   "new_color":   <COLOR 타입 시 AutoCAD ACI 정수. 1=빨강 2=노랑 3=초록 4=청록 5=파랑 6=보라 7=흰색>,
@@ -273,8 +279,10 @@ _COMMAND_PARSE_SYSTEM = """\
   "delta_y":     <MOVE 타입 시 Y 방향 이동량(mm). 위=양수>,
   "angle":       <ROTATE 타입 시 회전 각도(도). 반시계=양수>,
   "scale_factor":<SCALE 타입 시 배율. 2.0 = 2배 확대>,
+  "stretch_side":"<RECTANGLE_RESIZE 대상 변: right | left | top | bottom. 모르면 right>",
+  "new_width":   <RECTANGLE_RESIZE 목표 가로 길이(mm). 가로 변경 요청일 때 사용>,
   "new_text":    "<TEXT_CONTENT 타입 시 변경할 텍스트 내용>",
-  "new_height":  <TEXT_HEIGHT 타입 시 새 글자 크기(mm)>,
+  "new_height":  <TEXT_HEIGHT 타입 시 새 글자 크기(mm), RECTANGLE_RESIZE 타입 시 목표 세로 길이(mm)>,
   "attribute_tag":"<ATTRIBUTE 타입 시 블록 속성 태그명>",
   "attribute_value":"<ATTRIBUTE 타입 시 새 속성값>"
 }
@@ -283,6 +291,8 @@ _COMMAND_PARSE_SYSTEM = """\
 1. "그려줘 / 추가해줘 / 만들어줘 / 삽입해줘" → command_type = "draw"
 2. 레이어·색상·굵기·두께·선종류·이동·회전·삭제·크기 변경 → command_type = "modify"
 3. 그 외 (질문·검토 요청 등) → command_type = "none"
+4. "직사각형/사각형/네모의 가로를 N으로", "오른쪽 변을 N만큼 늘려"처럼 연결된 사각형의 한 변을 움직이는 요청은
+   command_type = "modify", action_type = "RECTANGLE_RESIZE"로 판단한다.
 
 ════════ LINEWEIGHT 변환 가이드 ════════
   "얇게" / "가늘게"  → 0.18
@@ -365,6 +375,21 @@ def _build_modify_auto_fix(parsed: dict) -> dict | None:
     if action_type == "SCALE":
         sf = _safe_float(parsed.get("scale_factor", 1.0))
         return {"type": "SCALE", "scale_x": sf, "base_x": 0.0, "base_y": 0.0}
+
+    if action_type in ("RECTANGLE_RESIZE", "STRETCH_RECT"):
+        out = {
+            "type": "RECTANGLE_RESIZE",
+            "stretch_side": str(parsed.get("stretch_side") or "right").lower(),
+        }
+        if parsed.get("new_width") is not None:
+            out["new_width"] = _safe_float(parsed.get("new_width"))
+        if parsed.get("new_height") is not None:
+            out["new_height"] = _safe_float(parsed.get("new_height"))
+        if parsed.get("delta_x") is not None:
+            out["delta_x"] = _safe_float(parsed.get("delta_x"))
+        if parsed.get("delta_y") is not None:
+            out["delta_y"] = _safe_float(parsed.get("delta_y"))
+        return out
 
     if action_type == "TEXT_CONTENT":
         new_text = parsed.get("new_text") or ""
@@ -513,6 +538,8 @@ class DrawCommandParser:
             direction  = str(parsed.get("direction", "right")).lower()
             distance   = _safe_float(parsed.get("distance_mm", 500))
             size       = _safe_float(parsed.get("size_mm", 200))
+            width      = _safe_float(parsed.get("width_mm", size)) or size
+            height     = _safe_float(parsed.get("height_mm", size)) or size
             layer      = str(parsed.get("draw_layer") or "AI_PROPOSAL")
             block_name = parsed.get("block_name")
 
@@ -537,13 +564,14 @@ class DrawCommandParser:
                         "new_layer": layer}
 
             if shape in ("rectangle", "polyline"):
-                half = size / 2.0
+                half_w = width / 2.0
+                half_h = height / 2.0
                 return {"type": "CREATE_ENTITY",
                         "new_vertices": [
-                            {"x": cx - half, "y": cy - half, "bulge": 0},
-                            {"x": cx + half, "y": cy - half, "bulge": 0},
-                            {"x": cx + half, "y": cy + half, "bulge": 0},
-                            {"x": cx - half, "y": cy + half, "bulge": 0},
+                            {"x": cx - half_w, "y": cy - half_h, "bulge": 0},
+                            {"x": cx + half_w, "y": cy - half_h, "bulge": 0},
+                            {"x": cx + half_w, "y": cy + half_h, "bulge": 0},
+                            {"x": cx - half_w, "y": cy + half_h, "bulge": 0},
                         ],
                         "new_layer": layer}
 

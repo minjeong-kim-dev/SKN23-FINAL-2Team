@@ -93,6 +93,8 @@ namespace CadSllmAgent.Models
     public class ViolationInfo
     {
         [JsonPropertyName("id")]          public string      Id          { get; set; } = "";
+        [JsonPropertyName("type")]        public string?     Type        { get; set; }
+        [JsonPropertyName("source")]      public string?     Source      { get; set; }
         [JsonPropertyName("severity")]    public string      Severity    { get; set; } = "Minor"; // Critical|Major|Minor
         [JsonPropertyName("rule")]        public string      Rule        { get; set; } = "";
         [JsonPropertyName("description")] public string      Description { get; set; } = "";
@@ -184,6 +186,11 @@ namespace CadSllmAgent.Models
         /// <summary>Y 방향 배율 (SCALE 타입. 생략 시 scale_x와 동일)</summary>
         [JsonPropertyName("scale_y")] public double? ScaleY { get; set; }
 
+        // RECTANGLE_RESIZE / STRETCH_RECT
+        /// <summary>움직일 사각형 변: right, left, top, bottom</summary>
+        [JsonPropertyName("stretch_side")] public string? StretchSide { get; set; }
+        /// <summary>사각형 목표 가로 길이. 닫힌 Polyline에서 반대쪽 변은 고정한다.</summary>
+        [JsonPropertyName("new_width")] public double? NewWidth { get; set; }
         // ── GEOMETRY — LINE ───────────────────────────────────────────
         /// <summary>LINE 새 시작점 (GEOMETRY 타입)</summary>
         [JsonPropertyName("new_start")] public FixPoint? NewStart { get; set; }
