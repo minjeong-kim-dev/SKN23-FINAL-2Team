@@ -675,7 +675,31 @@ export default function ChatApp() {
             onForceOpenHandled={() => setShowDomainDropdown(false)}
             onClearSelection={handleClearSelection}
           />
-          <TabBar activeTab={activeTab} onTabChange={setActiveTab} reviewPendingCount={pendingFixCount} />
+          <TabBar 
+            activeTab={activeTab} 
+            onTabChange={setActiveTab} 
+            reviewPendingCount={pendingFixCount} 
+            rightContent={
+              activeTab === "violations" && pendingFixCount > 0 ? (
+                <>
+                  <button 
+                    onClick={() => reject("ALL")} 
+                    className="text-[10px] px-2 py-1 rounded hover:bg-red-900/30 transition-colors" 
+                    style={{ color: "#fca5a5", border: "1px solid rgba(248,113,113,0.3)" }}
+                  >
+                    전체 무시
+                  </button>
+                  <button 
+                    onClick={() => approve("ALL")} 
+                    className="text-[10px] font-bold px-2.5 py-1 rounded transition-transform active:scale-95" 
+                    style={{ background: C.accent, color: "#fff" }}
+                  >
+                    모두 승인
+                  </button>
+                </>
+              ) : null
+            }
+          />
           <div ref={chatScrollRef} className="flex-1 overflow-y-auto min-h-0">
             {activeTab === "chat" ? (
               <div className="flex flex-col gap-3 px-4 py-3 max-w-2xl w-full mx-auto">

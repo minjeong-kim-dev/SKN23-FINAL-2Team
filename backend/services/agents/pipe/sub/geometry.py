@@ -11,9 +11,14 @@ Description : arch 레이어 없이 MEP 엔티티만으로 공간 분석을 수�
 
 출력:
   proxy_walls    : [{handle, layer, bbox, _wall_length}, ...]
-  mep_clearances : [{handle_a, handle_b, layer_a, layer_b, separation_drawing, overlapping}, ...]
-  wall_clearances: [{mep_handle, wall_handle, separation_drawing, wall_length, note}, ...]
-  summary        : {proxy_walls, mep_blocks, mep_lines}
+  mep_clearances : [{handle_a, handle_b, layer_a, layer_b,
+                     separation_drawing, separation_mm, overlapping}, ...]
+  wall_clearances: [{mep_handle, wall_handle, separation_drawing, separation_mm,
+                     wall_length, note}, ...]
+  summary        : {proxy_walls, mep_blocks, mep_lines, unit_factor}
+
+Modification History :
+    - 2026-04-29 (송주엽) : unit_factor 지원 추가 (separation_mm 필드 출력)
 """
 from __future__ import annotations
 
@@ -93,12 +98,25 @@ class GeometryPreprocessor:
     """
     arch 레이어 없이 MEP 엔티티만으로 공간 분석을 수행합니다.
     proxy_wall 결과를 compliance의 arch_elements 대용으로 주입하세요.
+
+    Args:
+        unit_factor: 도면 좌표 단위 → mm 변환 계수 (mm=1.0, inch=25.4, m=1000.0)
+                     workflow_handler에서 drawing_data["unit_to_mm_factor"] 를 주입하세요.
     """
 
-    def __init__(self, max_pairs: int = _MAX_PAIRS):
-        self.max_pairs = max_pairs
+    def __init__(self, max_pairs: int = _MAX_PAIRS, unit_factor: float = 1.0):
+        self.max_pairs   = max_pairs
+        self.unit_factor = unit_factor
 
-    def process(self, elements: list[dict]) -> dict[str, Any]:
+    def process(self, elements: list[dict], unit_factor: float | None = None) -> dict[str, Any]:
+        """
+        Args:
+            unit_factor: process() 호출 시 덮어쓸 단위 계수 (None이면 __init__ 값 사용)
+        """
+        if unit_factor is not None:
+            self.unit_factor = unit_factor
+        uf = self.unit_factor
+
         blocks = [
             e for e in elements
             if str(e.get("raw_type") or "").upper() in _BLOCK_RAW and e.get("handle")
@@ -134,12 +152,13 @@ class GeometryPreprocessor:
                     break
                 s = _sep(bba, bbb)
                 mep_clearances.append({
-                    "handle_a":          ba["handle"],
-                    "handle_b":          bb2["handle"],
-                    "layer_a":           ba.get("layer", ""),
-                    "layer_b":           bb2.get("layer", ""),
+                    "handle_a":           ba["handle"],
+                    "handle_b":           bb2["handle"],
+                    "layer_a":            ba.get("layer", ""),
+                    "layer_b":            bb2.get("layer", ""),
                     "separation_drawing": round(s, 2),
-                    "overlapping":       s == 0.0,
+                    "separation_mm":      round(s * uf, 2),  # mm 정규화
+                    "overlapping":        s == 0.0,
                 })
 
         # ── 3. proxy_wall ↔ MEP 블록 이격 ────────────────────────────
@@ -162,22 +181,24 @@ class GeometryPreprocessor:
                     "mep_handle":         b["handle"],
                     "wall_handle":        closest_wall["handle"],
                     "separation_drawing": round(closest_sep, 2),
+                    "separation_mm":      round(closest_sep * uf, 2),  # mm 정규화
                     "wall_length":        closest_wall.get("_wall_length", 0),
                     "note":               "proxy_wall (arch 미분리 도면 — 긴 축방향 선분 추정)",
                 })
 
         _log.info(
-            "[GeoPreprocess] proxy_walls=%d mep_blocks=%d mep_clearances=%d wall_clearances=%d",
-            len(proxy_walls), len(blocks), len(mep_clearances), len(wall_clearances),
+            "[GeoPreprocess] proxy_walls=%d mep_blocks=%d mep_clearances=%d wall_clearances=%d unit_factor=%.4f",
+            len(proxy_walls), len(blocks), len(mep_clearances), len(wall_clearances), uf,
         )
         return {
-            "proxy_walls":    proxy_walls,
-            "mep_clearances": mep_clearances,
+            "proxy_walls":     proxy_walls,
+            "mep_clearances":  mep_clearances,
             "wall_clearances": wall_clearances,
             "summary": {
                 "proxy_walls": len(proxy_walls),
                 "mep_blocks":  len(blocks),
                 "mep_lines":   len(lines),
+                "unit_factor": uf,
             },
         }
 

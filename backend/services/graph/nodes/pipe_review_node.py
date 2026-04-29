@@ -299,6 +299,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         context["entity_type_map"] = mapping_result.get("entity_type_map", {})
         context["is_mapped"]       = True
         context["object_mapping"]  = obj_mappings
+        context["layer_resolved_roles"] = split.get("layer_resolved_roles") or {}
         lap_t = _lap("3+4b. 이름/위치 매핑 병렬", lap_t)
 
         auto_cnt = sum(1 for m in obj_mappings if m.get("method") == "auto")

@@ -88,7 +88,7 @@ namespace CadSllmAgent.Extraction
             new(@"^(A-|S-)", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
         private static readonly System.Text.RegularExpressions.Regex _mepHintRe =
-            new(@"(^L\d+|GAS|PIPE|PIPING|MEP|HVAC|SPRINK|CWS|HWS|CWR|HWR|DRAIN|VAV|CHW|HOT|COLD|FW|RISER|VALVE|MANHOLE|DUCT|PUMP|PFW|HFG|FIRE|FM-|FP-|ELEC-F)",
+            new(@"(GAS|PIPE|PIPING|MEP|HVAC|SPRINK|CWS|HWS|CWR|HWR|DRAIN|VAV|TEX$|DUAL|CHW|HOT|COLD|FW|RISER|VALVE|MANHOLE|DUCT|PUMP|PFW|HFG|FIRE|FM-|FP-|ELEC-F)",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Compiled);
 
         private static int GetExtractionPriority(string entityType, string layerName)
@@ -297,7 +297,7 @@ namespace CadSllmAgent.Extraction
         }
 
         /// <param name="maxEntityCount">null이면 모델스페이스 엔티티를 전수 수집(HTTP 분할은 ApiClient).지정 시 면적 큰 순으로 상한 적용(기본 1500).</param>
-        public static CadDrawingData Extract(int? maxEntityCount = 1500)
+        public static CadDrawingData Extract(int? maxEntityCount = 5000)
         {
             var sw = Stopwatch.StartNew();
             var doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -849,7 +849,7 @@ namespace CadSllmAgent.Extraction
         }
 
         private static CadPoint Pt(Point3d p) =>
-            new() { X = Math.Round(p.X, 4), Y = Math.Round(p.Y, 4) };
+            new() { X = Math.Round(p.X, 4), Y = Math.Round(p.Y, 4), Z = Math.Round(p.Z, 4) };
 
         private static string GetTypeName(Entity ent) => ent switch
         {

@@ -231,8 +231,6 @@ _DIM_LAYER_PRE_RE = re.compile(
 # 도메인 태깅을 위한 구조: { "약어": ("표준명", "domain_tag") }
 _QUICK_EXACT_MAP_WITH_DOMAIN: dict[str, tuple[str, str]] = {
     # ── 배관 (pipe) ────────────────────────────────────────────────────────
-    "L1": ("배관-1", "pipe"), "L2": ("배관-2", "pipe"), "L3": ("배관-3", "pipe"),
-    "L4": ("배관-4", "pipe"), "L5": ("배관-5", "pipe"), "L6": ("배관-6", "pipe"),
     "GAS": ("가스배관", "pipe"), "CW": ("냉수배관", "pipe"), "HW": ("온수배관", "pipe"),
     "SWR": ("오수배관", "pipe"), "DW": ("음용수배관", "pipe"), "FW": ("소방수배관", "pipe"),
     "V": ("밸브", "pipe"), "VLV": ("밸브", "pipe"), "P": ("펌프", "pipe"),

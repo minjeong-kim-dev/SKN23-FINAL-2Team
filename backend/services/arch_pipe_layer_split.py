@@ -24,18 +24,41 @@ from backend.services.agents.pipe.sub.mapping import _is_ignored_layer
 
 LayerRole = Literal["arch", "mep", "aux", "unknown"]
 
-_ARCH_PREFIX_RE = re.compile(r"^(A-|S-)", re.IGNORECASE)
+_ARCH_PREFIX_RE = re.compile(r"^(A-|S-|AR-|ST-|C-|L-)", re.IGNORECASE)
 _NCS_MEP_PREFIX_RE = re.compile(r"^(M-|P-)", re.IGNORECASE)
 # 배관·기계/위생 추정 키워드
 _MEP_HINT_RE = re.compile(
-    r"(^L\d+|GAS|PIPE|PIPING|MEP|HVAC|SPRINK|CWS|HWS|CWR|HWR|"
+    r"(GAS|PIPE|PIPING|MEP|HVAC|SPRINK|CWS|HWS|CWR|HWR|"
     r"DRAIN|VAV|TEX$|DUAL|CHW|HOT|COLD|FW|RISER|VALVE|MANHOLE|DUCT|PUMP|"
     r"PFW|HFG|FIRE|FM-|FP-|ELEC-F|"
     r"가스|배관|급수|배수|소화|위생|기계|냉난방|덕트|펌프|밸브|배기|급기|환기)",
     re.IGNORECASE,
 )
+# 건축/구조 추정 키워드 (접두어가 없는 경우 대비)
+_ARCH_HINT_RE = re.compile(
+    r"(WALL|SLAB|COL|BEAM|DOOR|WINDOW|ROOM|STAIR|CEIL|FINISH|FURN|BASE|ELEV|SITE|CIVIL|"
+    r"벽체|슬라브|기둥|보|문|창문|실명|계단|천장|마감|가구|부지|토목)",
+    re.IGNORECASE,
+)
+
+# 표제란/도면 정보 추정 키워드 (배관 검토에서 제외)
+_TITLE_HINT_RE = re.compile(
+    r"(TITLE|FRAME|BORDER|표제|도면명|SCALE|DWG|NO|NAME|DATE|PROJECT|설계|축척|시행|도면번호)",
+    re.IGNORECASE,
+)
 
 _VALID_ROLES: frozenset[str] = frozenset({"arch", "mep", "aux"})
+
+_MEP_KEYWORDS = frozenset({
+    "PIPE", "VALVE", "PUMP", "TANK", "FILTER", "STRAINER", "TRAP", "CHECK",
+    "GATE", "BALL", "GLOBE", "BUTTERFLY", "RELIEF", "REGULATOR",
+    "GAS", "가스", "배관", "밸브", "펌프", "수조", "탱크",
+})
+
+# 텍스트 내용 중 표제란임을 시사하는 키워드
+_TITLE_CONTENT_KEYWORDS = frozenset({
+    "평면도", "계통도", "단면도", "전개도", "SCALE", "DATE", "도면번호", "DWG NO", "PROJECT"
+})
 
 
 def classify_layer_role(
@@ -52,19 +75,37 @@ def classify_layer_role(
     if not n:
         return "unknown"
 
+    # 1. DB 매핑 규칙 최우선
     if db_role_map:
         db_role = db_role_map.get(n) or db_role_map.get(n.upper())
         if db_role in _VALID_ROLES:
             return db_role  # type: ignore[return-value]
 
+    # 1.4. TEX 레이어는 배관 주석의 핵심이므로 mep로 확정
+    if n.upper() == "TEX":
+        return "mep"
+
+    # 1.5. 표제란/도면 정보 레이어는 건축으로 분류
+    if bool(_TITLE_HINT_RE.search(n)):
+        return "arch"
+
+    # 2. 접두어 기반 (A-, S-, M-, P- 등)
     if _ARCH_PREFIX_RE.match(n):
         return "arch"
     if ncs_mep_prefix and _NCS_MEP_PREFIX_RE.match(n):
         return "mep"
+
+    # 3. 키워드 기반 (배관/기계 힌트가 있으면 MEP 우선)
+    if _MEP_HINT_RE.search(n):
+        return "mep"
+    
+    # 4. 키워드 기반 (건축 힌트)
+    if _ARCH_HINT_RE.search(n):
+        return "arch"
+
     if _is_ignored_layer(n):
         return "aux"
-    if _MEP_HINT_RE.search(n) or re.match(r"^L\d", n, re.IGNORECASE):
-        return "mep"
+
     return "unknown"
 
 
@@ -87,24 +128,142 @@ def split_entities_by_layer_role(
     entities: list[dict],
     db_role_map: dict[str, str] | None = None,
     *,
+    drawing_data: dict | None = None,
     include_unknown_in_review: bool = True,
     ncs_mep_prefix: bool = True,
-) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+) -> tuple[list[dict], list[dict], list[dict], list[dict], dict[str, LayerRole]]:
     """
     (arch, mep[±unknown] 검토, aux, unknown만 통계용).
-
-    include_unknown_in_review=False 이면 role==unknown 은 review 에 넣지 않고 unknown 목록에만 둡니다.
+    
+    [Content-based Analysis 추가]
+    이름만으로 판별이 어려운 레이어(unknown)에 대해 내부 엔티티 구성을 분석하여
+    건축 배경(많은 선분, 적은 텍스트/블록)인지 판단하는 2차 분류를 수행합니다.
     """
+    # 1단계: 레이어별 통계 수집
+    layer_stats: dict[str, dict[str, Any]] = {}
+    for e in entities or []:
+        ln = _entity_layer(e)
+        if not ln: continue
+        if ln not in layer_stats:
+            layer_stats[ln] = {"total": 0, "lines": 0, "blocks": 0, "texts": 0}
+        
+        layer_stats[ln]["total"] += 1
+        t = str(e.get("raw_type") or e.get("type") or "").upper()
+        if t in ("LINE", "POLYLINE", "LWPOLYLINE", "ARC"):
+            layer_stats[ln]["lines"] += 1
+        elif t in ("INSERT", "BLOCK"):
+            layer_stats[ln]["blocks"] += 1
+        elif t in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+            layer_stats[ln]["texts"] += 1
+            # 텍스트/지시선 내용에 배관 키워드가 포함되어 있으면 해당 레이어는 배관으로 간주
+            txt = str(e.get("text") or e.get("content") or "").upper()
+            if any(kw in txt for kw in _MEP_KEYWORDS):
+                layer_stats[ln]["has_mep_keyword"] = True
+            
+            # [표제란 방어] 텍스트 내용에 도면 제목 키워드(평면도 등)가 있으면 표제란으로 간주
+            if any(kw in txt for kw in _TITLE_CONTENT_KEYWORDS):
+                layer_stats[ln]["is_title_layer"] = True
+
+    # 1.5단계: 도면 전체의 전역 배관 증거(Global MEP Evidence) 수집
+    # 도면 전체에 어떤 배관 키워드가 존재하는지 먼저 파악하여 이후 가중치에 반영합니다.
+    global_has_mep_keyword = False
+    for ln, stats in layer_stats.items():
+        # 레이어명에 키워드가 있거나
+        if bool(_MEP_HINT_RE.search(ln)):
+            global_has_mep_keyword = True
+            break
+        # 레이어 내부에 배관 키워드를 가진 텍스트/블록이 있다면
+        if stats.get("has_mep_keyword"):
+            global_has_mep_keyword = True
+            break
+
+    # 2단계: 레이어별 역할 확정
+    layer_resolved_roles: dict[str, LayerRole] = {}
+    
+    # 레이어 메타데이터(색상 등) 미리 맵핑
+    layer_color_map: dict[str, str] = {}
+    if drawing_data:
+        for l_info in (drawing_data.get("layers") or []):
+            if isinstance(l_info, dict) and l_info.get("name"):
+                layer_color_map[l_info["name"]] = str(l_info.get("color") or "")
+
+    # ACI 건축 배경색 (회색 계열)
+    _ARCH_ACI_COLORS = {"8", "9", "250", "251", "252", "253", "254", "255"}
+
+    for ln, stats in layer_stats.items():
+        # 기본 이름 기반 분류
+        role = classify_layer_role(ln, db_role_map, ncs_mep_prefix=ncs_mep_prefix)
+        
+        # 이름이 unknown인 경우 내용 및 색상 분석 (Heuristic)
+        if role == "unknown":
+            total = stats["total"]
+            line_ratio  = stats["lines"] / total if total > 0 else 0
+            
+            l_color = layer_color_map.get(ln, "").split("(")[0]
+            
+            # [A] 색상 힌트: 회색 계열이면 건축 배경일 확률 매우 높음
+            if l_color in _ARCH_ACI_COLORS:
+                role = "arch"
+            elif total > 0:
+                # [B] 배관 증거(MEP Evidence) 확인
+                # 레이어명에 배관 키워드가 포함되어 있는지 체크 (대소문자 무시)
+                up_n = ln.upper()
+                has_mep_keyword = any(kw in up_n for kw in _MEP_KEYWORDS)
+                
+                # [특수 규칙] L1, L2... 처럼 L로 시작하는 레이어는 배관 키워드가 없으면 건축일 확률이 높음
+                is_l_layer = bool(re.match(r"^L\d", ln, re.IGNORECASE))
+                
+                # [색상 기반 보호] 회색이 아닌 유색(녹색, 붉은색 등) 레이어는 선분이 많아도 건축물보다는 배관일 확률이 높음
+                is_vivid_color = l_color not in _ARCH_ACI_COLORS and l_color != "" and l_color != "7" # 7은 흰색/검은색
+                
+                # [다중 요소 가중치 판정]
+                # 0. 표제란(is_title_layer)으로 판단되면 무조건 건축
+                if stats.get("is_title_layer"):
+                    role = "arch"
+                # 1. 도면 전체에 배관 증거가 있고(global_has_mep_keyword) 색상이 유색이면 강력 보호
+                elif has_mep_keyword or (global_has_mep_keyword and is_vivid_color):
+                    # 이 경우 배관 후보(unknown)로 남겨두어 검토 대상에 포함시킴
+                    pass
+                elif not is_vivid_color and (line_ratio > 0.60 or is_l_layer):
+                    # 키워드도 없고 색상도 무채색인데 선분만 많으면 건축으로 확정
+                    # 단, 블록(blocks)이 하나라도 있다면 설비 심볼일 수 있으므로 제외
+                    if stats.get("blocks", 0) == 0:
+                        role = "arch"
+                    else:
+                        # 블록이 있다면 unknown으로 남겨서 검토 받게 함
+                        pass
+                elif line_ratio > 0.95 and not is_vivid_color:
+                    # 선분이 압도적이고 무채색이면 건축
+                    role = "arch"
+            else:
+                has_mep_keyword = False
+        
+        layer_resolved_roles[ln] = role
+        
+        # 각 레이어에 포함된 타입 요약 (디버깅용)
+        type_counts = {k: v for k, v in stats.items() if k in ("lines", "blocks", "texts")}
+        
+        # [DEBUG LOG] 레이어별 판별 근거 출력
+        msg = f"[LayerSplit Debug] Layer: {ln} | Stats: {type_counts} | Total: {stats['total']} | LineRatio: {(stats['lines'] / stats['total'] if stats['total'] > 0 else 0):.2f} | FinalRole: {layer_resolved_roles[ln]}"
+        logging.info(msg)
+        
+        # L 계열이거나 건축인 경우 상세 정보 콘솔 출력
+        is_l_layer = bool(re.match(r"^L\d", ln, re.IGNORECASE))
+        if is_l_layer or layer_resolved_roles[ln] == "arch":
+            print(msg)
+
+    # 3단계: 엔티티 분리
     arch: list[dict] = []
     aux: list[dict] = []
     review: list[dict] = []
     unknown: list[dict] = []
+    
     for e in entities or []:
         if not isinstance(e, dict):
             continue
-        role = entity_layer_role(
-            e, db_role_map=db_role_map, ncs_mep_prefix=ncs_mep_prefix
-        )
+        ln = _entity_layer(e)
+        role = layer_resolved_roles.get(ln, "unknown")
+        
         if role == "arch":
             arch.append(e)
         elif role == "aux":
@@ -121,7 +280,7 @@ def split_entities_by_layer_role(
             "[LayerSplit] unknown 레이어 %d건 — DB 오버라이드 없음(휴리스틱). mapping_rules.layer_role 권장.",
             len(unknown),
         )
-    return arch, review, aux, unknown
+    return arch, review, aux, unknown, layer_resolved_roles
 
 
 def _filter_by_handles(entities: list[dict], handles: set[str]) -> list[dict]:
@@ -333,9 +492,10 @@ def build_pipe_review_layout(
     raw = drawing_data.get("entities") or drawing_data.get("elements") or []
     entities: list[dict] = [e for e in raw if isinstance(e, dict)]
 
-    arch_all, mep_all, aux_list, unknown_only = split_entities_by_layer_role(
+    arch_all, mep_all, aux_list, unknown_only, layer_resolved_roles = split_entities_by_layer_role(
         entities,
         db_role_map=db_role_map,
+        drawing_data=drawing_data,
         include_unknown_in_review=include_unknown_in_review,
         ncs_mep_prefix=ncs_mep_prefix,
     )
@@ -367,7 +527,8 @@ def build_pipe_review_layout(
     arch_annot = [_attach_role(e, "arch") for e in arch_all]
     mep_annot = []
     for e in target_mep:
-        r = entity_layer_role(e, db_role_map, ncs_mep_prefix=ncs_mep_prefix)
+        ln = _entity_layer(e)
+        r = layer_resolved_roles.get(ln, "unknown")
         mep_annot.append(_attach_role(e, r))
     sp = compute_arch_mep_spatial_hints(arch_annot, mep_annot, max_pairs=sp_max)
 

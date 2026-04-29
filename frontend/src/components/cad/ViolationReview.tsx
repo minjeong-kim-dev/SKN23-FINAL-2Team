@@ -126,15 +126,8 @@ export function ViolationPane({ violations, resolved, onApprove, onReject, onZoo
     <>
       {detailEnt && <ViolationDetailModal ent={detailEnt} onClose={() => setDetailEnt(null)} onZoom={onZoom} onApprove={onApprove} onReject={onReject} resolved={resolved} />}
       <div className="p-3 space-y-2">
-        <p className="text-[11px] px-0.5 leading-relaxed" style={{ color: C.textSub }}>아래에서 <strong style={{ color: C.textPrimary }}>수정 승인</strong>을 누르면 AutoCAD에 반영됩니다.</p>
-        <div className="flex items-center justify-between px-0.5">
-          <span className="text-[11px]" style={{ color: C.textSub }}>총 <strong style={{ color: C.textPrimary }}>{violations.length}건</strong> · 미처리 <strong style={{ color: "#fbbf24" }}>{pending.length}건</strong></span>
-          {pending.length > 0 && (
-            <div className="flex items-center gap-1.5">
-              <button type="button" onClick={onRejectAll} className="text-[11px] font-medium px-2.5 py-1 rounded" style={{ background: "rgba(248,113,113,0.2)", color: "#fca5a5", border: "1px solid rgba(248,113,113,0.4)" }}>전체 무시 ({pending.length})</button>
-              <button type="button" onClick={onApproveAll} className="text-[11px] font-medium px-2.5 py-1 rounded" style={{ background: C.accent, color: "#fff" }}>모두 승인 ({pending.length})</button>
-            </div>
-          )}
+        <div className="flex items-center justify-between px-0.5 pb-1">
+          <p className="text-[11px] leading-relaxed" style={{ color: C.textSub }}>아래 위반 사항을 <strong style={{ color: C.textPrimary }}>수정 승인</strong>하면 AutoCAD에 즉시 반영됩니다.</p>
         </div>
 
         {groups.map(([gKey, items], gi) => {
@@ -145,12 +138,21 @@ export function ViolationPane({ violations, resolved, onApprove, onReject, onZoo
           const ruleText = v0?.rule || v0?.description || `항목 ${first.ent.handle ?? first.idx + 1}`;
 
           return (
-            <div key={`g-${gKey.slice(0, 80)}-${gi}`} className="rounded-lg overflow-hidden" style={{ border: `1px solid ${groupResolved ? C.borderSubtle : C.border}`, background: C.card, opacity: groupResolved ? 0.45 : 1 }}>
-              <div className="px-3 py-2" style={{ borderBottom: `1px solid ${C.borderSubtle}`, background: "rgba(255,255,255,0.02)" }}>
-                <div className="flex items-start gap-1.5 min-w-0">
-                  {severityBadge(v0?.severity)}
-                  <span className="text-[12px] font-semibold leading-snug flex-1 min-w-0" style={{ color: C.textPrimary }}>{ruleText.length > 80 ? ruleText.slice(0, 80) + "…" : ruleText}</span>
-                  {n > 1 && <span className="shrink-0 text-[9px] px-1.5 py-0.5 rounded-full font-medium" style={{ background: "rgba(251,191,36,0.15)", color: "#fbbf24" }}>×{n}</span>}
+            <div 
+              key={`g-${gKey.slice(0, 80)}-${gi}`} 
+              className="rounded-lg overflow-hidden cursor-pointer transition-all hover:ring-1 hover:ring-blue-500/50" 
+              style={{ border: `1px solid ${groupResolved ? C.borderSubtle : C.border}`, background: C.card, opacity: groupResolved ? 0.45 : 1 }}
+              onClick={() => setDetailEnt(first.ent)}
+            >
+              <div className="px-3 py-2.5" style={{ borderBottom: `1px solid ${C.borderSubtle}`, background: "rgba(255,255,255,0.02)" }}>
+                <div className="flex items-start justify-between gap-1.5 min-w-0">
+                  <div className="flex items-start gap-1.5 min-w-0">
+                    {severityBadge(v0?.severity)}
+                    <span className="font-bold text-[11px] leading-tight" style={{ color: C.textPrimary }}>
+                      {ruleText} {n > 1 && <span className="ml-1 text-blue-400">×{n}</span>}
+                    </span>
+                  </div>
+                  <button className="shrink-0 text-[10px] text-blue-400 hover:underline">상세보기</button>
                 </div>
                 {v0?.description && v0.description !== ruleText && <p className="text-[11px] mt-1 leading-snug line-clamp-2" style={{ color: C.textSub }}>{v0.description}</p>}
               </div>

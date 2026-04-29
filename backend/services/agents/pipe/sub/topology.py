@@ -9,16 +9,20 @@ Description : CAD LINE 끝점 근접으로 배관 경로(pipe_run)를 구성하�
 출력 스키마:
   pipe_runs: [
     {
-      run_id      : int,
-      handles     : [str, ...],          # 구성 LINE handle
-      total_length: float,               # 경로 총 길이 (도면 단위)
-      connected_blocks: [str, ...],      # 끝점 근처 BLOCK handle
-      material    : str,                 # 구성 엔티티에서 추론 (GAS 등)
-      diameter_mm : float,
+      run_id         : int,
+      handles        : [str, ...],          # 구성 LINE handle
+      total_length   : float,               # 경로 총 길이 (도면 단위)
+      total_length_mm: float,               # 경로 총 길이 (mm 정규화)
+      connected_blocks: [str, ...],         # 끝점 근체 BLOCK handle
+      material       : str,                 # 구성 엔티티에서 추론 (GAS 등)
+      diameter_mm    : float,
     }, ...
   ]
   equipment_graph : {block_handle: [연결된 block_handle, ...]}
-  summary : {run_count, total_lines, unconnected_lines, block_count}
+  summary : {run_count, total_lines, unconnected_lines, block_count, unit_factor}
+
+Modification History :
+    - 2026-04-29 (송주엽) : unit_factor 파라미터 추가, total_length_mm 출력
 """
 from __future__ import annotations
 
@@ -125,7 +129,12 @@ class PipeTopologyBuilder:
     def __init__(self, tolerance: float = _CONN_TOL):
         self.tol = tolerance
 
-    def build(self, elements: list[dict]) -> dict[str, Any]:
+    def build(self, elements: list[dict], unit_factor: float = 1.0) -> dict[str, Any]:
+        """
+        Args:
+            unit_factor: drawing_unit -> mm 변환 계수 (workflow_handler에서 주입)
+                         total_length_mm = total_length * unit_factor
+        """
         lines  = [e for e in elements if str(e.get("raw_type") or "").upper() in _LINE_RAW  and e.get("handle")]
         blocks = [e for e in elements if str(e.get("raw_type") or "").upper() in _BLOCK_RAW and e.get("handle")]
 
@@ -188,12 +197,13 @@ class PipeTopologyBuilder:
                 0.0,
             )
             pipe_runs.append({
-                "run_id":          run_id,
-                "handles":         members,
-                "total_length":    round(total_len, 2),
+                "run_id":           run_id,
+                "handles":          members,
+                "total_length":     round(total_len, 2),
+                "total_length_mm":  round(total_len * unit_factor, 2),  # mm 정규화
                 "connected_blocks": [],
-                "material":        mat,
-                "diameter_mm":     dia,
+                "material":         mat,
+                "diameter_mm":      dia,
             })
 
         # 블록-run 연결: 블록 insert_point와 LINE 끝점 근접
@@ -227,12 +237,13 @@ class PipeTopologyBuilder:
             len(pipe_runs), len(lines), unconn, len(blocks),
         )
         return {
-            "pipe_runs":      pipe_runs,
+            "pipe_runs":       pipe_runs,
             "equipment_graph": eq_graph,
             "summary": {
-                "run_count":        len(pipe_runs),
-                "total_lines":      len(lines),
+                "run_count":         len(pipe_runs),
+                "total_lines":       len(lines),
                 "unconnected_lines": unconn,
-                "block_count":      len(blocks),
+                "block_count":       len(blocks),
+                "unit_factor":       unit_factor,
             },
         }
