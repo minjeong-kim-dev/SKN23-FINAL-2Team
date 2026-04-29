@@ -8,6 +8,7 @@
  */
 using System;
 using System.Net.WebSockets;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -21,6 +22,8 @@ namespace CadSllmAgent.Services
     {
         private static ClientWebSocket _ws = new ClientWebSocket();
         private static readonly string _wsUri = AgentConfig.WebSocketUri;
+        private static readonly ConcurrentQueue<string> _pendingSends = new();
+        private const int MaxPendingSends = 100;
 
         // 재연결 제어
         private static volatile bool _stopped = false;
@@ -32,10 +35,31 @@ namespace CadSllmAgent.Services
         /// <summary>WebSocket에 JSON 텍스트를 전송합니다.</summary>
         public static async Task SendAsync(string json)
         {
-            if (_ws.State != WebSocketState.Open) return;
+            if (_ws.State != WebSocketState.Open)
+            {
+                EnqueuePending(json);
+                CadDebugLog.Warn($"WebSocket not open; queued outbound message. pending={_pendingSends.Count}");
+                return;
+            }
             var bytes = Encoding.UTF8.GetBytes(json);
             await _ws.SendAsync(new ArraySegment<byte>(bytes),
                 WebSocketMessageType.Text, true, CancellationToken.None);
+        }
+
+        private static void EnqueuePending(string json)
+        {
+            while (_pendingSends.Count >= MaxPendingSends && _pendingSends.TryDequeue(out _)) { }
+            _pendingSends.Enqueue(json);
+        }
+
+        private static async Task FlushPendingAsync()
+        {
+            while (_ws.State == WebSocketState.Open && _pendingSends.TryDequeue(out var msg))
+            {
+                var bytes = Encoding.UTF8.GetBytes(msg);
+                await _ws.SendAsync(new ArraySegment<byte>(bytes),
+                    WebSocketMessageType.Text, true, CancellationToken.None);
+            }
         }
 
         public static bool IsConnected => _ws.State == WebSocketState.Open;
@@ -76,6 +100,7 @@ namespace CadSllmAgent.Services
                     _retryDelay = _retryDelayMin; // 성공 시 딜레이 초기화
                     CadDebugLog.Info($"WebSocket connected: {_wsUri}");
                     ed?.WriteMessage("\n[CAD-Agent] Python AI 서버에 연결되었습니다.\n");
+                    await FlushPendingAsync();
 
                     // 연결 유지 — 끊길 때까지 블로킹
                     await ReceiveLoopAsync(ed);

@@ -10,6 +10,7 @@
  *   1. USE_LOCAL_STORAGE = false 로 변경
  *   2. API_BASE를 실제 백엔드 URL로 설정
  */
+import { getAgentApiHeaders } from "../utils/documentApiAuth";
 
 // ── 설정 ─────────────────────────────────────────────────────────────
 const USE_LOCAL_STORAGE = false; // true = 데모 모드 (localStorage), false = 백엔드 API
@@ -112,7 +113,9 @@ export async function fetchSessionList(
   const params = new URLSearchParams({ agent_type: domain });
   if (deviceId) params.set("device_id", deviceId);
 
-  const res = await fetch(`${API_BASE}/sessions?${params}`);
+  const res = await fetch(`${API_BASE}/sessions?${params}`, {
+    headers: { ...getAgentApiHeaders() },
+  });
   if (!res.ok) throw new Error(`세션 목록 조회 실패: ${res.status}`);
   return res.json();
 }
@@ -127,7 +130,9 @@ export async function fetchSessionMessages(
     return session?.messages ?? [];
   }
 
-  const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`);
+  const res = await fetch(`${API_BASE}/sessions/${sessionId}/messages`, {
+    headers: { ...getAgentApiHeaders() },
+  });
   if (!res.ok) {
     if (res.status === 404) return [];
     throw new Error(`메시지 조회 실패: ${res.status}`);
@@ -169,7 +174,7 @@ export async function createSession(
   const deviceId = localStorage.getItem("skn23_device_id") ?? "";
   const res = await fetch(`${API_BASE}/sessions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...getAgentApiHeaders() },
     body: JSON.stringify({
       agent_type: domain,
       dwg_filename: dwgFilename,
@@ -223,7 +228,10 @@ export async function deleteSession(sessionId: string): Promise<void> {
 
   // 백엔드 DB에서도 삭제 시도 (세션이 없으면 404 무시)
   try {
-    await fetch(`${API_BASE}/sessions/${sessionId}`, { method: "DELETE" });
+    await fetch(`${API_BASE}/sessions/${sessionId}`, {
+      method: "DELETE",
+      headers: { ...getAgentApiHeaders() },
+    });
   } catch {
     // 네트워크 오류는 무시 (로컬 삭제는 이미 완료)
   }

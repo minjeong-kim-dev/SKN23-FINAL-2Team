@@ -60,6 +60,23 @@ _TITLE_CONTENT_KEYWORDS = frozenset({
     "평면도", "계통도", "단면도", "전개도", "SCALE", "DATE", "도면번호", "DWG NO", "PROJECT"
 })
 
+_TITLE_TEXT_RE = re.compile(
+    r"평면도|계통도|단면도|전개도|SCALE|DATE|도면번호|DWG\s*NO|PROJECT|도면명|축척",
+    re.IGNORECASE,
+)
+_PIPE_ANNOTATION_TEXT_RE = re.compile(
+    r"가스|GAS|LPG|LNG|배관|누설|경보기|차단기|콕|후크콕|레듀샤|밸브|VALVE|"
+    r"\bDN\s*\d+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\s*A\b|\bG\b",
+    re.IGNORECASE,
+)
+_ROOM_LABEL_TEXT_RE = re.compile(
+    r"거실|방\d*|침실|안방|주방|식당|욕실|화장실|현관|복도|계단|발코니|베란다|"
+    r"다용도실|보일러실|세탁실|창고|드레스룸|팬트리|홀|로비|사무실|회의실|기계실|전기실",
+    re.IGNORECASE,
+)
+_TITLE_GRAPHIC_NEAR_TOL = 120.0
+_PIPE_ANNOTATION_GRAPHIC_NEAR_TOL = 260.0
+
 
 def classify_layer_role(
     name: str,
@@ -85,9 +102,9 @@ def classify_layer_role(
     if n.upper() == "TEX":
         return "mep"
 
-    # 1.5. 표제란/도면 정보 레이어는 건축으로 분류
+    # 1.5. 표제란/도면 정보 레이어는 건축이 아니라 검토 제외 메타(aux)입니다.
     if bool(_TITLE_HINT_RE.search(n)):
-        return "arch"
+        return "aux"
 
     # 2. 접두어 기반 (A-, S-, M-, P- 등)
     if _ARCH_PREFIX_RE.match(n):
@@ -109,6 +126,48 @@ def classify_layer_role(
     return "unknown"
 
 
+def _is_grey_color(color: str) -> bool:
+    """회색 ACI 색상 판정."""
+    _ARCH_ACI_COLORS = {"8", "9", "250", "251", "252", "253", "254", "255"}
+    return color in _ARCH_ACI_COLORS
+
+
+def _score_entity_for_mep_in_l_layer(entity: dict) -> tuple[float, str]:
+    """
+    L-layer 내 엔티티의 MEP 특성 스코어 계산.
+
+    반환: (mep_score: 0-1, indicator_reason: str)
+    - 0.8+: 블록명/텍스트에 MEP 키워드
+    - 0.7+: 텍스트에 배관 키워드
+    - 0.5+: 유색(회색 아닌) 색상
+    - 0.0: MEP 지표 없음
+    """
+    entity_type = str(entity.get("raw_type") or entity.get("type") or "").upper()
+
+    # 1. 블록/심볼 분석
+    if entity_type in ("INSERT", "BLOCK"):
+        block_name = str(entity.get("name") or "").upper()
+        if any(kw in block_name for kw in _MEP_KEYWORDS):
+            return 0.8, f"block_name:{block_name}"
+
+    # 2. 텍스트 내용 분석
+    if entity_type in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+        txt = str(entity.get("text") or entity.get("content") or "").upper()
+        mep_kw_count = sum(1 for kw in _MEP_KEYWORDS if kw in txt)
+        if mep_kw_count >= 1:
+            base_score = 0.7
+            score = base_score + (0.1 * min(mep_kw_count, 3))
+            return min(score, 1.0), f"text_keywords:{mep_kw_count}"
+
+    # 3. 색상은 사용자/프로젝트별 표준 차이가 커서 단독 승격 근거로 쓰지 않는다.
+    #    아래 점수는 debug/보조 힌트일 뿐, review 승격 조건으로 사용하지 않는다.
+    color = str(entity.get("color") or "")
+    if color and not _is_grey_color(color) and color not in ("7", ""):  # 7=흰색/검은색
+        return 0.1, f"vivid_color_weak_hint:{color}"
+
+    return 0.0, ""
+
+
 def _entity_layer(e: dict) -> str:
     return str(e.get("layer") or "")
 
@@ -122,6 +181,89 @@ def entity_layer_role(
     return classify_layer_role(
         _entity_layer(e), db_role_map=db_role_map, ncs_mep_prefix=ncs_mep_prefix
     )
+
+
+def _entity_text(e: dict) -> str:
+    return str(e.get("text") or e.get("content") or "").strip()
+
+
+def _is_title_text_entity(e: dict) -> bool:
+    t = str(e.get("raw_type") or e.get("type") or "").upper()
+    if t not in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+        return False
+    return bool(_TITLE_TEXT_RE.search(_entity_text(e)))
+
+
+def _is_pipe_annotation_text_entity(e: dict) -> bool:
+    t = str(e.get("raw_type") or e.get("type") or "").upper()
+    if t not in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+        return False
+    return bool(_PIPE_ANNOTATION_TEXT_RE.search(_entity_text(e)))
+
+
+def _is_room_label_text_entity(e: dict) -> bool:
+    t = str(e.get("raw_type") or e.get("type") or "").upper()
+    if t not in ("TEXT", "MTEXT"):
+        return False
+    text = _entity_text(e)
+    if not text or _is_pipe_annotation_text_entity(e) or _is_title_text_entity(e):
+        return False
+    return bool(_ROOM_LABEL_TEXT_RE.search(text))
+
+
+def _entity_title_extents(e: dict) -> tuple[float, float, float, float] | None:
+    b = e.get("bbox")
+    if isinstance(b, dict):
+        try:
+            if "x1" in b:
+                return float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"])
+            if "min_x" in b:
+                return float(b["min_x"]), float(b["min_y"]), float(b["max_x"]), float(b["max_y"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    p = e.get("position") or e.get("insert_point") or e.get("center")
+    if isinstance(p, dict) and "x" in p and "y" in p:
+        try:
+            x = float(p["x"])
+            y = float(p["y"])
+            return x, y, x, y
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _extents_near(
+    a: tuple[float, float, float, float] | None,
+    b: tuple[float, float, float, float] | None,
+    tol: float = _TITLE_GRAPHIC_NEAR_TOL,
+) -> bool:
+    if not a or not b:
+        return False
+    ax1, ay1, ax2, ay2 = min(a[0], a[2]), min(a[1], a[3]), max(a[0], a[2]), max(a[1], a[3])
+    bx1, by1, bx2, by2 = min(b[0], b[2]), min(b[1], b[3]), max(b[0], b[2]), max(b[1], b[3])
+    return not (
+        ax2 + tol < bx1
+        or bx2 + tol < ax1
+        or ay2 + tol < by1
+        or by2 + tol < ay1
+    )
+
+
+def _is_title_graphic_entity(e: dict, title_extents: list[tuple[float, float, float, float]]) -> bool:
+    t = str(e.get("raw_type") or e.get("type") or "").upper()
+    if t not in ("LINE", "POLYLINE", "LWPOLYLINE", "ARC", "SPLINE"):
+        return False
+    e_ext = _entity_title_extents(e)
+    return any(_extents_near(e_ext, title_ext) for title_ext in title_extents)
+
+
+def _is_near_pipe_annotation(e: dict, pipe_extents: list[tuple[float, float, float, float]]) -> bool:
+    t = str(e.get("raw_type") or e.get("type") or "").upper()
+    if t not in ("LINE", "POLYLINE", "LWPOLYLINE", "ARC", "SPLINE", "INSERT", "BLOCK"):
+        return False
+    e_ext = _entity_title_extents(e)
+    return any(_extents_near(e_ext, pipe_ext, _PIPE_ANNOTATION_GRAPHIC_NEAR_TOL) for pipe_ext in pipe_extents)
 
 
 def split_entities_by_layer_role(
@@ -211,17 +353,15 @@ def split_entities_by_layer_role(
                 has_mep_keyword = any(kw in up_n for kw in _MEP_KEYWORDS)
                 
                 # [특수 규칙] L1, L2... 처럼 L로 시작하는 레이어는 배관 키워드가 없으면 건축일 확률이 높음
-                is_l_layer = bool(re.match(r"^L\d", ln, re.IGNORECASE))
+                is_l_layer = bool(re.match(r"^L(?:\d|[-_])", ln, re.IGNORECASE))
                 
                 # [색상 기반 보호] 회색이 아닌 유색(녹색, 붉은색 등) 레이어는 선분이 많아도 건축물보다는 배관일 확률이 높음
                 is_vivid_color = l_color not in _ARCH_ACI_COLORS and l_color != "" and l_color != "7" # 7은 흰색/검은색
                 
                 # [다중 요소 가중치 판정]
-                # 0. 표제란(is_title_layer)으로 판단되면 무조건 건축
-                if stats.get("is_title_layer"):
-                    role = "arch"
-                # 1. 도면 전체에 배관 증거가 있고(global_has_mep_keyword) 색상이 유색이면 강력 보호
-                elif has_mep_keyword or (global_has_mep_keyword and is_vivid_color):
+                # 표제 텍스트가 있다고 해서 레이어 전체를 arch로 바꾸지 않습니다.
+                # 표제 객체 자체와 주변 그래픽만 아래 엔티티 분리 단계에서 aux로 제외합니다.
+                if has_mep_keyword or (global_has_mep_keyword and is_vivid_color):
                     # 이 경우 배관 후보(unknown)로 남겨두어 검토 대상에 포함시킴
                     pass
                 elif not is_vivid_color and (line_ratio > 0.60 or is_l_layer):
@@ -234,7 +374,9 @@ def split_entities_by_layer_role(
                         pass
                 elif line_ratio > 0.95 and not is_vivid_color:
                     # 선분이 압도적이고 무채색이면 건축
-                    role = "arch"
+                    # 단, blocks나 texts가 있으면 TEX처럼 별도 분류된 심볼/주석이 있을 수 있으므로 unknown 유지
+                    if stats.get("blocks", 0) == 0 and stats.get("texts", 0) == 0:
+                        role = "arch"
             else:
                 has_mep_keyword = False
         
@@ -248,7 +390,7 @@ def split_entities_by_layer_role(
         logging.info(msg)
         
         # L 계열이거나 건축인 경우 상세 정보 콘솔 출력
-        is_l_layer = bool(re.match(r"^L\d", ln, re.IGNORECASE))
+        is_l_layer = bool(re.match(r"^L(?:\d|[-_])", ln, re.IGNORECASE))
         if is_l_layer or layer_resolved_roles[ln] == "arch":
             print(msg)
 
@@ -257,13 +399,85 @@ def split_entities_by_layer_role(
     aux: list[dict] = []
     review: list[dict] = []
     unknown: list[dict] = []
-    
+    title_extents = [
+        ext
+        for e in entities
+        if isinstance(e, dict) and _is_title_text_entity(e)
+        for ext in [_entity_title_extents(e)]
+        if ext is not None
+    ]
+    pipe_annotation_extents = [
+        ext
+        for e in entities
+        if isinstance(e, dict) and _is_pipe_annotation_text_entity(e)
+        for ext in [_entity_title_extents(e)]
+        if ext is not None
+    ]
+
     for e in entities or []:
         if not isinstance(e, dict):
             continue
         ln = _entity_layer(e)
         role = layer_resolved_roles.get(ln, "unknown")
-        
+
+        if _is_title_text_entity(e) or _is_title_graphic_entity(e, title_extents):
+            aux.append({**e, "layer_role": "aux", "metadata_role": "title_block"})
+            continue
+
+        if _is_room_label_text_entity(e):
+            arch.append({**e, "layer_role": "arch", "metadata_role": "space_label"})
+            continue
+
+        e_type = str(e.get("raw_type") or e.get("type") or "").upper()
+        if e_type in ("TEXT", "MTEXT", "MLEADER", "LEADER") and not _is_pipe_annotation_text_entity(e):
+            aux.append({**e, "layer_role": "aux", "metadata_role": "general_text"})
+            continue
+
+        # [L-layer 내 엔티티 타입 분리]
+        # L4처럼 한 레이어에 건축 배경과 배관 주석/선이 섞이는 도면이 있다.
+        # L3처럼 레이어 전체가 unknown인 경우도 초록/빨강 등 유색 배관선이 섞인다.
+        # 레이어 전체가 arch이면 LINE은 건축 기준선으로만 남긴다. 같은 L-layer 안의 BLOCK/TEXT만
+        # 배관 문맥 후보로 승격하여 벽체/문선이 검토 박스로 잡히는 오탐을 막는다.
+        if role in ("arch", "unknown") and re.match(r"^L(?:\d|[-_])", ln, re.IGNORECASE):
+            is_line_type = e_type in ("LINE", "POLYLINE", "LWPOLYLINE", "ARC", "SPLINE")
+            is_block_text = e_type in ("INSERT", "BLOCK", "TEXT", "MTEXT", "MLEADER", "LEADER")
+
+            if is_block_text:
+                # BLOCK/TEXT는 MEP 점수 계산 후 review로 이동
+                mep_score, indicator = _score_entity_for_mep_in_l_layer(e)
+                near_pipe_annotation = _is_near_pipe_annotation(e, pipe_annotation_extents)
+                if mep_score >= 0.7 or near_pipe_annotation:
+                    e = {**e,
+                         "entity_mep_score": mep_score,
+                         "entity_mep_indicator": indicator or ("near_pipe_annotation" if near_pipe_annotation else ""),
+                         "flag_for_piping_agent": True,
+                         "source_layer_role": role,
+                         "layer_role": "mep"}
+                    logging.debug(
+                        "[LayerSplit] L-layer block/text → review: Layer=%s, Type=%s, Entity=%s, Score=%.2f, NearAnn=%s",
+                        ln, e_type, e.get("name", e.get("text", "?")), mep_score, near_pipe_annotation,
+                    )
+                    review.append(e)
+                    continue
+            if is_line_type and role != "arch":
+                mep_score, indicator = _score_entity_for_mep_in_l_layer(e)
+                near_pipe_annotation = _is_near_pipe_annotation(e, pipe_annotation_extents)
+                # 색상 단독 판정 금지. unknown L-layer 선도 배관 주석/명시 근거 주변일 때만 살린다.
+                if near_pipe_annotation:
+                    e = {**e,
+                         "entity_mep_score": mep_score,
+                         "entity_mep_indicator": indicator or "near_pipe_annotation",
+                         "flag_for_piping_agent": True,
+                         "source_layer_role": role,
+                         "layer_role": "mep"}
+                    logging.debug(
+                        "[LayerSplit] L-layer line near pipe annotation → review: Layer=%s, Type=%s, Handle=%s, Score=%.2f, Indicator=%s",
+                        ln, e_type, e.get("handle", "?"), mep_score, indicator or "near_pipe_annotation",
+                    )
+                    review.append(e)
+                    continue
+            # arch L-layer LINE 계열은 아래 arch로 그대로 낙하
+
         if role == "arch":
             arch.append(e)
         elif role == "aux":
@@ -360,6 +574,11 @@ def compute_arch_mep_spatial_hints(
         ext = _bbox_extents(b if isinstance(b, dict) else None)
         if ext:
             arch_ext.append((e, ext))
+    room_ext: list[tuple[dict, tuple[float, float, float, float]]] = [
+        (e, ext)
+        for e, ext in arch_ext
+        if str(e.get("metadata_role") or "") == "space_label" or _is_room_label_text_entity(e)
+    ]
 
     if not arch_ext:
         return {
@@ -387,17 +606,30 @@ def compute_arch_mep_spatial_hints(
             continue
         c_m = _center(me)
         c_a = _center(best_arch_ext)
+        nearest_room: dict | None = None
+        nearest_room_dist = math.inf
+        for room, room_bbox in room_ext:
+            c_r = _center(room_bbox)
+            d_r = math.hypot(c_m[0] - c_r[0], c_m[1] - c_r[1])
+            if d_r < nearest_room_dist:
+                nearest_room_dist = d_r
+                nearest_room = room
         dist_c = math.hypot(c_m[0] - c_a[0], c_m[1] - c_a[1])
-        out.append(
-            {
-                "mep_handle": str(mep.get("handle", "")),
-                "mep_layer": str(mep.get("layer", "")),
-                "nearest_arch_handle": str(best_a.get("handle", "")),
-                "nearest_arch_layer": str(best_a.get("layer", "")),
-                "edge_separation_drawing": round(best_d, 4),
-                "center_distance_drawing": round(dist_c, 4),
-            }
-        )
+        pair = {
+            "mep_handle": str(mep.get("handle", "")),
+            "mep_layer": str(mep.get("layer", "")),
+            "nearest_arch_handle": str(best_a.get("handle", "")),
+            "nearest_arch_layer": str(best_a.get("layer", "")),
+            "edge_separation_drawing": round(best_d, 4),
+            "center_distance_drawing": round(dist_c, 4),
+        }
+        if nearest_room is not None:
+            pair.update({
+                "nearest_space_label": _entity_text(nearest_room),
+                "nearest_space_label_handle": str(nearest_room.get("handle", "")),
+                "space_label_distance_drawing": round(nearest_room_dist, 4),
+            })
+        out.append(pair)
     return {
         "description": "건축 기준(arch) geometry와 MEP의 근접. 규정 이격 판정은 LLM+룰",
         "pairs": out,
@@ -509,6 +741,26 @@ def build_pipe_review_layout(
         )
         == "mep"
     )
+    text_role_counts_by_layer: dict[str, dict[str, int]] = {}
+
+    def _bump_text_role(e: dict, role_name: str) -> None:
+        t = str(e.get("raw_type") or e.get("type") or "").upper()
+        if t not in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+            return
+        ln = _entity_layer(e) or "(no layer)"
+        row = text_role_counts_by_layer.setdefault(ln, {})
+        row[role_name] = row.get(role_name, 0) + 1
+
+    for e in arch_all:
+        if str(e.get("metadata_role") or "") == "space_label":
+            _bump_text_role(e, "space_label")
+    for e in aux_list:
+        meta = str(e.get("metadata_role") or "")
+        if meta in ("general_text", "title_block"):
+            _bump_text_role(e, meta)
+    for e in mep_all:
+        if _is_pipe_annotation_text_entity(e):
+            _bump_text_role(e, "pipe_annotation")
 
     target_mep = list(mep_all)
     if focus_entities:
@@ -528,7 +780,10 @@ def build_pipe_review_layout(
     mep_annot = []
     for e in target_mep:
         ln = _entity_layer(e)
-        r = layer_resolved_roles.get(ln, "unknown")
+        if e.get("flag_for_piping_agent") and str(e.get("layer_role") or "") == "mep":
+            r = "mep"
+        else:
+            r = layer_resolved_roles.get(ln, "unknown")
         mep_annot.append(_attach_role(e, r))
     sp = compute_arch_mep_spatial_hints(arch_annot, mep_annot, max_pairs=sp_max)
 
@@ -544,6 +799,16 @@ def build_pipe_review_layout(
             "unknown_merged_into_review": n_unknown if include_unknown_in_review else 0,
             "include_unknown_in_review": include_unknown_in_review,
             "db_role_overrides": len(db_role_map) if db_role_map else 0,
+            "text_role_counts_by_layer": text_role_counts_by_layer,
+            "space_label_entities": sum(
+                (row.get("space_label") or 0) for row in text_role_counts_by_layer.values()
+            ),
+            "pipe_annotation_text_entities": sum(
+                (row.get("pipe_annotation") or 0) for row in text_role_counts_by_layer.values()
+            ),
+            "general_text_skipped": sum(
+                (row.get("general_text") or 0) for row in text_role_counts_by_layer.values()
+            ),
         },
         "layer_roles": layer_name_roles,
         "layers_indexed": layers_indexed,

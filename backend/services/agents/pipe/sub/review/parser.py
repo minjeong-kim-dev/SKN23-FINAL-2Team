@@ -217,6 +217,8 @@ class ParserAgent:
         term_map: dict[str, str],
         entity_type_map: dict[str, str],
         layer_resolved_roles: dict[str, str] | None = None,
+        *,
+        arch_context: bool = False,
     ) -> dict | None:
         if not isinstance(item, dict) or not self._REQUIRED.issubset(item.keys()):
             return None
@@ -224,8 +226,16 @@ class ParserAgent:
         raw_type = str(item["type"])
         layer = str(item.get("layer", ""))
 
+        promoted_for_pipe = bool(item.get("flag_for_piping_agent")) or str(item.get("layer_role") or "").lower() == "mep"
+
         # ⓪ 통계 기반 레이어 역할 필터링 (arch인 경우 즉시 제외)
-        if layer_resolved_roles and layer_resolved_roles.get(layer) == "arch":
+        # 단, L3/L4처럼 레이어 전체는 arch/unknown이어도 유색 배관선·배관 주석으로 승격된 객체는 보존한다.
+        if (
+            not arch_context
+            and layer_resolved_roles
+            and layer_resolved_roles.get(layer) == "arch"
+            and not promoted_for_pipe
+        ):
             if settings.CAD_JSON_DEBUG:
                 logging.info("[Parser Debug] Skip arch layer entity: handle=%s layer=%s", handle, layer)
             return None
@@ -256,7 +266,7 @@ class ParserAgent:
         #
         #    ※ 이 판정은 term_map이 로드된 이후에만 신뢰할 수 있다.
         #      term_map이 비어 있으면 block_name 자체가 없는 경우만 제외(보수적).
-        if raw_type.upper() in {"BLOCK", "INSERT", "POINT"}:
+        if not arch_context and raw_type.upper() in {"BLOCK", "INSERT", "POINT"}:
             has_pipe_attr = bool(
                 attrs.get("TAG_NAME")
                 or attrs.get("SIZE")
@@ -384,6 +394,20 @@ class ParserAgent:
             is_closed = item.get("is_closed")
             if is_closed is not None:  out_el["is_closed"] = bool(is_closed)
 
+        # TEXT / MTEXT: keep annotation content for topology and attribute hints.
+        elif raw_upper in ("TEXT", "MTEXT"):
+            text_value = str(item.get("text") or item.get("content") or "")
+            if text_value:
+                out_el["text"] = text_value
+                extracted = TextAttributeExtractor.extract_from_text(text_value)
+                if extracted:
+                    TextAttributeExtractor.enrich_element(out_el, extracted)
+            if item.get("text_height") is not None:
+                out_el["text_height"] = self._to_float(item.get("text_height"))
+            rotation = item.get("rotation")
+            if rotation is not None:
+                out_el["rotation_deg"] = round(float(rotation), 2)
+
         # MLEADER: 인출선 주석 → TextAttributeExtractor 직접 적용
         elif raw_upper == "MLEADER":
             ml_text = str(item.get("text") or item.get("content") or "")
@@ -396,6 +420,18 @@ class ParserAgent:
         lr = item.get("layer_role")
         if lr is not None:
             out_el["layer_role"] = lr
+        if item.get("flag_for_piping_agent") is not None:
+            out_el["flag_for_piping_agent"] = bool(item.get("flag_for_piping_agent"))
+        if item.get("source_layer_role") is not None:
+            out_el["source_layer_role"] = str(item.get("source_layer_role") or "")
+        if item.get("entity_mep_score") is not None:
+            out_el["entity_mep_score"] = self._to_float(item.get("entity_mep_score"))
+        if item.get("entity_mep_indicator") is not None:
+            out_el["entity_mep_indicator"] = str(item.get("entity_mep_indicator") or "")
+        if item.get("metadata_role") is not None:
+            out_el["metadata_role"] = str(item.get("metadata_role") or "")
+        if arch_context:
+            out_el["layer_role"] = "arch"
         return out_el
 
     def parse(
@@ -499,7 +535,11 @@ class ParserAgent:
         arch_parsed: list[dict] = []
         for item in arch_raw:
             el = self._item_to_parsed_element(
-                item, term_map, entity_type_map, layer_resolved_roles=layer_resolved_roles
+                item,
+                term_map,
+                entity_type_map,
+                layer_resolved_roles=layer_resolved_roles,
+                arch_context=True,
             )
             if el is not None:
                 arch_parsed.append(el)

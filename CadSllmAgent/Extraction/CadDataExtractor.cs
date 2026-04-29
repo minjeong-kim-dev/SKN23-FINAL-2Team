@@ -166,6 +166,41 @@ namespace CadSllmAgent.Extraction
                     foreach (ObjectId id in res.Value.GetObjectIds())
                         broadcast.Add(id.Handle.ToString());
 
+                    // ✨ [추가] 구름마크 클릭 감지: 단일 선택이고 AI_REVIEW 레이어인 경우
+                    if (res.Value.Count == 1)
+                    {
+                        ObjectId firstId = res.Value.GetObjectIds()[0];
+                        using (var tr = doc.Database.TransactionManager.StartTransaction())
+                        {
+                            var ent = tr.GetObject(firstId, OpenMode.ForRead) as Entity;
+                            if (ent != null && (ent.Layer == "AI_REVIEW" || ent.Layer == "AI_REVIEW_LOW"))
+                            {
+                                // XData에서 violation_id 추출
+                                var xdata = ent.GetXDataForApplication("CADSLLM");
+                                if (xdata != null)
+                                {
+                                    var vids = new List<string>();
+                                    foreach (TypedValue tv in xdata)
+                                    {
+                                        if (tv.TypeCode == (int)DxfCode.ExtendedDataAsciiString)
+                                            vids.Add(tv.Value?.ToString() ?? "");
+                                    }
+                                    if (vids.Count > 0)
+                                    {
+                                        // React에 상세 모달 요청 (첫 번째 ID 기준)
+                                        var modalMsg = JsonSerializer.Serialize(new
+                                        {
+                                            action = "SHOW_VIOLATION_DETAIL",
+                                            payload = new { violation_id = vids[0] }
+                                        });
+                                        CadSllmAgent.UI.AgentPalette.PostMessage(modalMsg);
+                                    }
+                                }
+                            }
+                            tr.Commit();
+                        }
+                    }
+
                     // 직전과 동일한 선택이면 불필요한 HTTP POST 생략
                     if (broadcast.Count == _lastBroadcastedHandles.Count &&
                         broadcast.All(h => _lastBroadcastedHandles.Contains(h)))

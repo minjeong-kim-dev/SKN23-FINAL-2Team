@@ -34,9 +34,11 @@ from backend.services.agents.pipe.sub.action import ActionAgent
 from backend.services.agents.pipe.sub.topology import PipeTopologyBuilder
 from backend.services.agents.pipe.sub.geometry import GeometryPreprocessor
 from backend.services.agents.pipe.sub.deterministic_checker import run_deterministic_checks
+from backend.services.agents.pipe.sub.drawing_qa_checker import run_drawing_qa_checks
+from backend.services.cad_progress import emit_pipeline_step
 
 
-_GAS_LAYER_RE = _re.compile(r"GAS|가스|L4", _re.IGNORECASE)
+_GAS_LAYER_RE = _re.compile(r"GAS|가스", _re.IGNORECASE)
 
 
 def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -> None:
@@ -75,38 +77,114 @@ _DOMAIN_RAG: dict[str, str] = {
     "HVAC":  "냉난방 공조 덕트 배관 이격거리 설치 기준 규정",
 }
 _DOMAIN_LAYER_RE = _re.compile(
-    r"GAS|가스|L4|FIRE|소화|SPRINK|CWS|HWS|급수|급탕|HVAC|냉난방", _re.IGNORECASE
+    r"GAS|가스|FIRE|소화|SPRINK|CWS|HWS|급수|급탕|HVAC|냉난방", _re.IGNORECASE
 )
-
 
 _FIRE_LAYER_WH_RE = _re.compile(r"FIRE|SP[-_]|소화|SPRINK", _re.IGNORECASE)
 _WATER_LAYER_WH_RE = _re.compile(r"CWS|HWS|급수|급탕|WATER", _re.IGNORECASE)
 _HVAC_LAYER_WH_RE  = _re.compile(r"HVAC|냉난방|공조|DUCT", _re.IGNORECASE)
 
+# drawing_title 키워드 → 도메인 매핑
+_TITLE_DOMAIN_MAP: list[tuple[_re.Pattern, str]] = [
+    (_re.compile(r"가스|GAS",            _re.IGNORECASE), "GAS"),
+    (_re.compile(r"소화|스프링클러|FIRE|SPRINK", _re.IGNORECASE), "FIRE"),
+    (_re.compile(r"급수|급탕|WATER|CWS|HWS",   _re.IGNORECASE), "WATER"),
+    (_re.compile(r"냉난방|공조|HVAC|덕트|DUCT",  _re.IGNORECASE), "HVAC"),
+]
+
+
+def _domain_from_title(drawing_title: str | None) -> str | None:
+    """도면 제목(사용자 입력)에서 도메인 코드 추출."""
+    if not drawing_title:
+        return None
+    for pattern, domain in _TITLE_DOMAIN_MAP:
+        if pattern.search(drawing_title):
+            return domain
+    return None
+
+
+def _extract_tex_keywords(elements: list[dict]) -> list[str]:
+    """TEX 레이어 TEXT 엔티티에서 장비명·규격 키워드 추출 (상위 8개)."""
+    seen: set[str] = set()
+    keywords: list[str] = []
+    for e in elements:
+        if str(e.get("layer") or "").upper() != "TEX":
+            continue
+        text = str(e.get("text") or e.get("content") or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            keywords.append(text)
+            if len(keywords) >= 8:
+                break
+    return keywords
+
 # confidence 임계값 — violations 분리 기준
 _CONFIDENCE_THRESHOLD = 0.7
+
+
+async def _emit_review_progress(context: dict, stage: str, message: str) -> None:
+    """Send sub-step progress for the pipe review workflow when timing context exists."""
+    session_id = str(context.get("progress_session_id") or "")
+    t0_monotonic = context.get("progress_t0_monotonic")
+    wall_start_ts = context.get("progress_wall_start_ts")
+    last_t = context.get("progress_last_t")
+    if not session_id or t0_monotonic is None or wall_start_ts is None or last_t is None:
+        return
+    try:
+        context["progress_last_t"] = await emit_pipeline_step(
+            session_id=session_id,
+            stage=stage,
+            message=message,
+            t0_monotonic=float(t0_monotonic),
+            wall_start_ts=float(wall_start_ts),
+            last_t=float(last_t),
+        )
+    except Exception:
+        logging.debug("[WorkflowHandler] progress emit skipped", exc_info=True)
 
 
 def _build_domain_rag_queries(
     elements: list[dict],
     domain_hint: str | None = None,
+    drawing_title: str | None = None,
+    tex_keywords: list[str] | None = None,
 ) -> list[str]:
-    """#4 멀티쿼리: elements + domain_hint에서 감지된 모든 도메인의 RAG 쿼리를 병렬 실행용으로 수집.
+    """멀티쿼리: domain_hint + drawing_title + TEX 키워드 + elements 레이어/재질로 도메인 감지.
 
-    domain_hint(타이틀 블록 자동 추출)를 1순위로 사용하여 RAG 정확도를 향상시킵니다.
+    우선순위:
+    1. domain_hint (타이틀 블록 자동 추출)
+    2. drawing_title (사용자 입력 도면명)
+    3. TEX 레이어 장비명·규격 키워드
+    4. elements material / layer 패턴
     """
     queries: list[str] = []
     seen: set[str] = set()
 
     def _add(q: str) -> None:
-        if q not in seen:
+        if q and q not in seen:
             seen.add(q)
             queries.append(q)
 
-    # domain_hint 우선 (타이틀 블록에서 자동 추출된 도메인)
+    # 1순위: domain_hint (타이틀 블록 자동 추출)
     if domain_hint and domain_hint.upper() in _DOMAIN_RAG:
         _add(_DOMAIN_RAG[domain_hint.upper()])
 
+    # 2순위: drawing_title (사용자 입력 도면명 — "1층 가스 배관 평면도" 등)
+    title_domain = _domain_from_title(drawing_title)
+    if title_domain:
+        _add(_DOMAIN_RAG[title_domain])
+
+    # 3순위: TEX 레이어 장비명·규격 → 도메인 특화 쿼리 보강
+    if tex_keywords:
+        tex_str = " ".join(tex_keywords[:5])
+        # TEX 텍스트 자체도 도메인 판별에 활용
+        for pattern, domain in _TITLE_DOMAIN_MAP:
+            if pattern.search(tex_str):
+                _add(_DOMAIN_RAG[domain])
+        # TEX 키워드를 쿼리에 직접 포함 (구체적인 장비 규정 검색)
+        _add(f"배관 설비 법규 설치기준 규정 {tex_str}")
+
+    # 4순위: elements material / layer 패턴
     materials = {str(e.get("material") or "").upper() for e in elements}
     layers    = [str(e.get("layer") or "") for e in elements]
     layer_str = " ".join(layers)
@@ -206,8 +284,8 @@ class PipeWorkflowHandler:
                     raw_ents = raw_json.get("entities") or raw_json.get("elements") or []
                     all_raw_layers = {str(e.get("layer") or "0") for e in raw_ents if isinstance(e, dict)}
                     logging.info("[Workflow Raw Debug] ALL layers sent from CAD: %s", sorted(list(all_raw_layers)))
-                except:
-                    pass
+                except Exception as exc:
+                    logging.debug("[Workflow Raw Debug] raw layer logging skipped: %s", exc)
 
                 # 1. 도면 파싱 (C# 엔티티 형식 → 정규화)
                 t0 = time.time()
@@ -218,6 +296,11 @@ class PipeWorkflowHandler:
                 )
                 elements = parsed.get("elements", [])
                 _enrich_with_object_mapping(elements, context.get("object_mapping") or [])
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_parse",
+                    f"도면 요소 파싱 완료 — 검토 대상 {len(elements)}개",
+                )
                 
                 # [DEBUG LOG] 검증기로 넘어가기 전 최종 데이터 상태
                 final_layers = {e.get("layer") for e in elements}
@@ -236,14 +319,34 @@ class PipeWorkflowHandler:
                 # 1b+1c+RAG — topology(CPU)·geometry(CPU)·RAG(I/O) 동시 실행
                 effective_target = target_id
                 _drawing_data = context.get("drawing_data") or {}
-                _unit_factor  = float(_drawing_data.get("unit_to_mm_factor") or 1.0)
+                _raw_unit = _drawing_data.get("unit_to_mm_factor")
+                if _raw_unit is None:
+                    logging.warning(
+                        "[WorkflowHandler] unit_to_mm_factor 없음 — 기본값 1.0 적용 (mm 단위 가정). "
+                        "도면 단위가 인치/feet라면 치수 검사 결과가 부정확할 수 있습니다."
+                    )
+                _unit_factor = float(_raw_unit or 1.0)
 
-                # #4 멀티쿼리: 도메인별 쿼리 수집
-                domain_hint = _drawing_data.get("domain_hint") or None
-                rag_queries = _build_domain_rag_queries(elements, domain_hint=domain_hint)
+                # #4 멀티쿼리: domain_hint + drawing_title + TEX 키워드 통합
+                domain_hint    = _drawing_data.get("domain_hint") or None
+                drawing_title  = _drawing_data.get("drawing_title") or None
+                tex_keywords   = _extract_tex_keywords(elements)
+                if tex_keywords:
+                    logging.info("[WorkflowHandler] TEX keywords for RAG: %s", tex_keywords)
+                rag_queries = _build_domain_rag_queries(
+                    elements,
+                    domain_hint=domain_hint,
+                    drawing_title=drawing_title,
+                    tex_keywords=tex_keywords,
+                )
                 logging.info(
                     "[WorkflowHandler] RAG queries (multi-domain, %d): %s",
                     len(rag_queries), rag_queries,
+                )
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_rag_topology",
+                    f"Topology/Geometry/RAG 병렬 처리 시작 — RAG 쿼리 {len(rag_queries)}개",
                 )
 
                 t0_parallel = time.time()
@@ -290,12 +393,27 @@ class PipeWorkflowHandler:
                 _seen_rag: set[str] = set()
                 rag_results: list[dict] = []
                 for _rag_batch in parallel_results[2:]:
+                    if isinstance(_rag_batch, Exception):
+                        logging.warning("[WorkflowHandler] RAG query failed: %s", _rag_batch)
+                        continue
                     for _r in (_rag_batch or []):
+                        if not isinstance(_r, dict):
+                            continue
                         _key = str(_r.get("content") or "")[:120]
                         if _key not in _seen_rag:
                             _seen_rag.add(_key)
                             rag_results.append(_r)
                 t_parallel = time.time() - t0_parallel
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_rag_topology",
+                    (
+                        "Topology/Geometry/RAG 병렬 처리 완료 "
+                        f"(runs={topology['summary'].get('run_count', 0)}, "
+                        f"unconnected={topology['summary'].get('unconnected_lines', 0)}, "
+                        f"RAG={len(rag_results)}건)"
+                    ),
+                )
 
                 # topology 결과 주입
                 parsed["pipe_topology"] = topology
@@ -349,6 +467,11 @@ class PipeWorkflowHandler:
                     )
                     llm_violations = []
                 t_compliance = time.time() - t0
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_compliance",
+                    f"시방·규정 검증 완료 — LLM 후보 {len(llm_violations)}건",
+                )
 
                 # #1 확정적 위반 검출 (LLM 없이 코드 기반)
                 t0_det = time.time()
@@ -356,17 +479,36 @@ class PipeWorkflowHandler:
                     elements, topology, geo, unit_factor=_unit_factor,
                 )
                 t_det = time.time() - t0_det
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_deterministic",
+                    f"확정 규칙 검사 완료 — {len(det_violations)}건",
+                )
 
-                # LLM + 확정적 violations 병합 (handle+type 중복 제거)
+                # 도면 품질검사(QA): 법규 위반과 별도로 drafting issue를 산출하되
+                # report/fixes 흐름에 보이도록 violation-like schema로 함께 병합한다.
+                t0_qa = time.time()
+                qa_issues = run_drawing_qa_checks(
+                    elements, topology, geo, unit_factor=_unit_factor,
+                )
+                t_qa = time.time() - t0_qa
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_qa",
+                    f"도면 품질검사 완료 — 품질 이슈 {len(qa_issues)}건",
+                )
+
+                # LLM + 확정적 violations + QA issues 병합 (handle+type 중복 제거)
                 _seen_viol: set[tuple] = {
                     (str(v.get("equipment_id") or ""), str(v.get("violation_type") or ""))
                     for v in llm_violations
                 }
                 merged_violations = list(llm_violations)
-                for dv in det_violations:
+                for dv in [*det_violations, *qa_issues]:
                     key = (str(dv.get("equipment_id") or ""), str(dv.get("violation_type") or ""))
                     if key not in _seen_viol:
                         merged_violations.append(dv)
+                        _seen_viol.add(key)
 
                 # #5 confidence 기준 분리
                 high_conf = [
@@ -378,8 +520,8 @@ class PipeWorkflowHandler:
                     if float(v.get("confidence_score") or 1.0) < _CONFIDENCE_THRESHOLD
                 ]
                 logging.info(
-                    "[WorkflowHandler] violations total=%d (high=%d low=%d det=%d)",
-                    len(merged_violations), len(high_conf), len(low_conf), len(det_violations),
+                    "[WorkflowHandler] violations total=%d (high=%d low=%d det=%d qa=%d)",
+                    len(merged_violations), len(high_conf), len(low_conf), len(det_violations), len(qa_issues),
                 )
 
                 # 5. 리포트 생성 (high confidence 기준)
@@ -391,6 +533,11 @@ class PipeWorkflowHandler:
                 )
                 report = self.report_agent.generate(high_conf, drawing_id=drawing_id)
                 t_report = time.time() - t0
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_report",
+                    f"검토 리포트 생성 완료 — 표시 항목 {len((report or {}).get('items') or [])}건",
+                )
 
                 # 6. 수정 대안 계산
                 t0 = time.time()
@@ -400,11 +547,16 @@ class PipeWorkflowHandler:
                 }
                 fixes = self.revision_agent.calculate_fix(high_conf, current_layout)
                 t_revision = time.time() - t0
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_revision",
+                    f"수정안 계산 완료 — 수정 후보 {len(fixes)}건",
+                )
 
                 t_total = time.time() - t_start
                 logging.info(
-                    "[PipingTracker] Parser=%.2fs Parallel=%.2fs Compliance=%.2fs Det=%.2fs Report=%.2fs Revision=%.2fs | Total=%.2fs",
-                    t_parser, t_parallel, t_compliance, t_det, t_report, t_revision, t_total,
+                    "[PipingTracker] Parser=%.2fs Parallel=%.2fs Compliance=%.2fs Det=%.2fs QA=%.2fs Report=%.2fs Revision=%.2fs | Total=%.2fs",
+                    t_parser, t_parallel, t_compliance, t_det, t_qa, t_report, t_revision, t_total,
                 )
                 logging.info(
                     "[PipingDebug] call_review_agent report_items=%s fixes=%s low_conf=%s",
@@ -422,6 +574,8 @@ class PipeWorkflowHandler:
                         "low_confidence_violations": low_conf,
                         # #1 확정적 위반 — 별도 표시용
                         "deterministic_violations": det_violations,
+                        # 도면 품질검사 — 법규/시방과 별도 표시용
+                        "drawing_quality_issues": qa_issues,
                         "meta": {
                             "unit_factor":        _unit_factor,
                             "rag_domain_count":   len(rag_queries),
@@ -429,6 +583,7 @@ class PipeWorkflowHandler:
                             "high_conf_count":    len(high_conf),
                             "low_conf_count":     len(low_conf),
                             "deterministic_count": len(det_violations),
+                            "drawing_quality_count": len(qa_issues),
                         },
                     },
                 })

@@ -17,11 +17,17 @@ import json
 import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from backend.core.socket_manager import manager
+from backend.core.database import SessionLocal
 from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 from backend.services.agents.common.ws_message import make_ws_message
 from backend.services.agents.elec.sub.action import DrawCommandParser
 from backend.services.review_cancel import mark_review_cancelled
+from backend.services.state_service import (
+    confirm_pending_fixes,
+    mark_fix_result,
+    reject_single_fix,
+)
 
 _draw_command_parser = DrawCommandParser()
 
@@ -41,6 +47,84 @@ TRANSLATORS = {
     "arch": ArchActionAgent,
     "fire": FireActionAgent
 }
+
+
+def _message_payload(data: dict) -> dict:
+    payload = data.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def _message_session_id(data: dict) -> str:
+    payload = _message_payload(data)
+    return str(payload.get("session_id") or data.get("session_id") or "").strip()
+
+
+def _message_violation_id(data: dict) -> str:
+    payload = _message_payload(data)
+    return str(payload.get("violation_id") or data.get("violation_id") or "").strip()
+
+
+async def _persist_reject_fix_result(data: dict) -> None:
+    session_id = _message_session_id(data)
+    violation_id = _message_violation_id(data)
+    if not session_id or not violation_id:
+        return
+
+    try:
+        async with SessionLocal() as db:
+            if violation_id.upper() == "ALL":
+                await confirm_pending_fixes(db, session_id, [])
+            else:
+                await reject_single_fix(db, session_id, violation_id)
+    except ValueError:
+        logging.debug(
+            "[WebSocket] REJECT_FIX DB update skipped: non-db violation_id=%r session=%s",
+            violation_id,
+            session_id,
+        )
+    except Exception:
+        logging.exception(
+            "[WebSocket] REJECT_FIX DB update failed: violation_id=%r session=%s",
+            violation_id,
+            session_id,
+        )
+
+
+async def _persist_cad_fix_result(data: dict) -> None:
+    session_id = _message_session_id(data)
+    violation_id = _message_violation_id(data)
+    payload = _message_payload(data)
+    if not session_id or not violation_id:
+        return
+
+    try:
+        async with SessionLocal() as db:
+            updated = await mark_fix_result(
+                db,
+                session_id,
+                violation_id,
+                success=bool(payload.get("success")),
+            )
+        logging.info(
+            "[WebSocket] FIX_RESULT DB update session=%s violation_id=%s success=%s rows=%s",
+            session_id,
+            violation_id,
+            bool(payload.get("success")),
+            updated,
+        )
+    except ValueError:
+        logging.debug(
+            "[WebSocket] FIX_RESULT DB update skipped: non-db violation_id=%r session=%s",
+            violation_id,
+            session_id,
+        )
+    except Exception:
+        logging.exception(
+            "[WebSocket] FIX_RESULT DB update failed: violation_id=%r session=%s",
+            violation_id,
+            session_id,
+        )
+
 
 @router.websocket("/ws/{client_type}")
 async def websocket_endpoint(websocket: WebSocket, client_type: str):
@@ -204,11 +288,15 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
             elif client_type == "ui" and action in (
                 "APPROVE_FIX", "REJECT_FIX", "ZOOM_TO_ENTITY", "CAD_ACTION"
             ):
+                if action == "REJECT_FIX":
+                    await _persist_reject_fix_result(data)
                 await manager.send_to_group(data, "cad")
 
             elif client_type == "cad" and action in (
                 "CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT", "CREATE_RESULT"
             ):
+                if action == "FIX_RESULT":
+                    await _persist_cad_fix_result(data)
                 await manager.send_to_group(data, "ui")
 
     except WebSocketDisconnect:

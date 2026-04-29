@@ -4,8 +4,11 @@
  */
 
 import axios from "axios";
+import { getAgentApiHeaders } from "../utils/documentApiAuth";
 
-const CAD_BASE = "http://localhost:8000/api/v1/cad";
+const CAD_BASE =
+  ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
+    "http://localhost:8000") + "/api/v1/cad";
 
 export type StandardTermRow = {
   id: string;
@@ -18,7 +21,10 @@ export async function fetchPipingStandardTerms(): Promise<{ terms: StandardTermR
   const { data } = await axios.get<{
     terms: StandardTermRow[];
     total: number;
-  }>(`${CAD_BASE}/debug/standard-terms`, { params: { domain: "piping" } });
+  }>(`${CAD_BASE}/debug/standard-terms`, {
+    params: { domain: "pipe" },
+    headers: { ...getAgentApiHeaders() },
+  });
   return data;
 }
 
@@ -36,7 +42,9 @@ export async function saveLayerMappings(
   if (!mappings.length) return;
   await axios.post(`${CAD_BASE}/mapping-rules/layer-batch`, {
     org_id: orgId,
-    domain: "piping",
+    domain: "pipe",
     mappings,
+  }, {
+    headers: { ...getAgentApiHeaders() },
   });
 }

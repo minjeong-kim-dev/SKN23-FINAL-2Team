@@ -84,6 +84,7 @@ async def create_chat_session(
     session_id: str,
     domain_type: str,
     session_title: str = "",
+    org_id: str = "",
 ) -> None:
     """
     chat_sessions 테이블에 새 세션을 생성합니다.
@@ -92,13 +93,14 @@ async def create_chat_session(
     await db.execute(
         text(
             """
-            INSERT INTO chat_sessions (id, domain_type, session_title, summary_text, recent_chat)
-            VALUES (:id, :domain_type, :session_title, '', '')
+            INSERT INTO chat_sessions (id, org_id, domain_type, session_title, summary_text, recent_chat)
+            VALUES (:id, :org_id, :domain_type, :session_title, '', '')
             ON CONFLICT (id) DO NOTHING
             """
         ),
         {
             "id":            session_id,
+            "org_id":        org_id or None,
             "domain_type":   domain_type,
             "session_title": session_title or f"{domain_type} 검토",
         },
@@ -296,6 +298,60 @@ async def apply_single_fix(db: AsyncSession, session_id: str, fix_id: str) -> No
         {"session_id": session_id, "fix_id": fid},
     )
     await db.commit()
+
+
+async def mark_fix_result(
+    db: AsyncSession,
+    session_id: str,
+    fix_id: str,
+    *,
+    success: bool,
+) -> int:
+    """CAD FIX_RESULT를 DB 상태(APPLIED/FAILED)에 반영합니다."""
+    status = "APPLIED" if success else "FAILED"
+    if str(fix_id).upper() == "ALL":
+        result = await db.execute(
+            text("""
+                UPDATE review_results
+                SET status = :status, updated_at = NOW()
+                WHERE session_id = :session_id
+                  AND status IN ('PENDING', 'CONFIRMED')
+            """),
+            {"session_id": session_id, "status": status},
+        )
+        await db.commit()
+        return result.rowcount or 0
+
+    try:
+        fid = int(str(fix_id).strip())
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"invalid review_results id: {fix_id!r}") from e
+    result = await db.execute(
+        text("""
+            UPDATE review_results
+            SET status = :status, updated_at = NOW()
+            WHERE session_id = :session_id
+              AND id = :fix_id
+              AND status IN ('PENDING', 'CONFIRMED')
+        """),
+        {"session_id": session_id, "fix_id": fid, "status": status},
+    )
+    await db.commit()
+    return result.rowcount or 0
+
+
+async def clear_open_review_results(db: AsyncSession, session_id: str) -> int:
+    """도면 revision이 바뀐 경우 아직 열린 검토 결과를 제거합니다."""
+    result = await db.execute(
+        text("""
+            DELETE FROM review_results
+            WHERE session_id = :session_id
+              AND status IN ('PENDING', 'CONFIRMED', 'FAILED')
+        """),
+        {"session_id": session_id},
+    )
+    await db.commit()
+    return result.rowcount or 0
 
 
 async def apply_all_pending(db: AsyncSession, session_id: str) -> int:

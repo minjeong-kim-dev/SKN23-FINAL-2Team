@@ -143,6 +143,12 @@ class GeometryPreprocessor:
         mep_clearances: list[dict] = []
         bboxes = [(b, _bbox(b)) for b in blocks]
         bboxes = [(b, bb) for b, bb in bboxes if bb is not None]
+        _total_pairs = len(bboxes) * (len(bboxes) - 1) // 2 if len(bboxes) > 1 else 0
+        if _total_pairs > self.max_pairs:
+            _log.warning(
+                "[GeoPreprocess] MEP 블록 이격 쌍 %d개 > 상한 %d → 첫 %d쌍만 계산 (대형 도면)",
+                _total_pairs, self.max_pairs, self.max_pairs,
+            )
 
         for i, (ba, bba) in enumerate(bboxes):
             if len(mep_clearances) >= self.max_pairs:

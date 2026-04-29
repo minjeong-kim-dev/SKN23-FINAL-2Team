@@ -30,11 +30,18 @@ export interface Message {
 
 export interface Violation {
   id: string;
+  type?: string;
+  violation_type?: string;
+  source?: string;
+  _source?: string;
+  confidence_score?: number | null;
+  confidence_reason?: string | null;
   rule?: string;
   severity?: "Critical" | "Major" | "Minor";
   description: string;
   suggestion?: string;
   auto_fix?: any;
+  proposed_action?: any;
   /** 백엔드/C# 내부 분류(필요 시) */
   modification_tier?: number;
 }

@@ -83,6 +83,16 @@ class S3Manager:
             response = self.s3_client.get_object(Bucket=self.bucket_name, Key=s3_key)
             return json.loads(response['Body'].read().decode('utf-8'))
         return await asyncio.to_thread(_download)
+
+    async def delete_object_async(self, s3_key: str) -> None:
+        """S3 객체 1개를 삭제합니다. 없는 객체 삭제는 S3가 성공으로 처리합니다."""
+        if not self.bucket_name or not s3_key:
+            return
+
+        def _delete():
+            self.s3_client.delete_object(Bucket=self.bucket_name, Key=s3_key)
+
+        await asyncio.to_thread(_delete)
     
     def _upload_file_sync(self, s3_key: str, file_obj: UploadFile, use_kms: bool = False) -> str:
         """실제 파일을 S3에 업로드하는 동기 함수 (KMS 지원)"""
