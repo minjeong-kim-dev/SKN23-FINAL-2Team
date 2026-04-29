@@ -102,6 +102,8 @@ AGENT_TYPE_TO_DOMAIN = {
 }
 
 
+import uuid
+
 async def create_session_for_frontend(
     db: AsyncSession,
     agent_type: str,
@@ -111,7 +113,13 @@ async def create_session_for_frontend(
     """프론트엔드 채팅 UI에서 호출하는 세션 생성. device_id가 있으면 기기별 격리."""
     domain_type = AGENT_TYPE_TO_DOMAIN.get(agent_type, agent_type)
     title = "새 대화"
-    safe_device_id = device_id.strip() or None
+    
+    safe_device_id = device_id.strip() if device_id else None
+    if safe_device_id:
+        try:
+            uuid.UUID(safe_device_id)
+        except ValueError:
+            safe_device_id = None
 
     result = await db.execute(
         text(
