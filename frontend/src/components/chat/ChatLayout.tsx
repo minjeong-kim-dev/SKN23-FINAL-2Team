@@ -11,29 +11,17 @@ export function Header({
   onNewChat,
   isConnected,
 }: any) {
-  const domainMap: Record<string, { label: string; className: string }> = {
-    전기: {
-      label: "전기",
-      className: "border-yellow-500/25 bg-yellow-500/10 text-yellow-300",
-      dotClassName: "bg-yellow-300",
-    },
-    배관: {
-      label: "배관",
-      className: "border-blue-500/25 bg-blue-500/10 text-blue-300",
-      dotClassName: "bg-blue-300",
-    },
-    건축: {
-      label: "건축",
-      className: "border-emerald-500/25 bg-emerald-500/10 text-emerald-300",
-      dotClassName: "bg-emerald-300",
-    },
-    소방: {
-      label: "소방",
-      className: "border-red-500/25 bg-red-500/10 text-red-300",
-      dotClassName: "bg-red-300",
-    },
+  const domainMap: Record<string, { label: string }> = {
+    전기: { label: "전기" },
+    배관: { label: "배관" },
+    건축: { label: "건축" },
+    소방: { label: "소방" },
   };
   const domain = typeof agent === "string" ? domainMap[agent] : undefined;
+  const statusClassName = isConnected
+    ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+    : "border-red-500/25 bg-red-500/10 text-red-300";
+  const statusDotClassName = isConnected ? "bg-emerald-300 animate-pulse" : "bg-red-500";
 
   return (
     <header className="relative z-50 flex h-14 items-center justify-between border-b border-slate-800 bg-[#07111f] px-2 backdrop-blur-md">
@@ -56,14 +44,10 @@ export function Header({
       <div className="flex items-center gap-1.5">
         {domain && (
           <span
-            className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-semibold leading-none ${domain.className}`}
+            className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-semibold leading-none ${statusClassName}`}
             title={`현재 도메인: ${domain.label} · ${isConnected ? "연결됨" : "연결 끊김"}`}
           >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                isConnected ? `${domain.dotClassName} animate-pulse` : "bg-red-500"
-              }`}
-            />
+            <span className={`h-1.5 w-1.5 rounded-full ${statusDotClassName}`} />
             {domain.label}
           </span>
         )}

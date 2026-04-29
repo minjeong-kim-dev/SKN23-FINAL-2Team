@@ -104,13 +104,7 @@ interface AgentState {
 }
 
 export const useAgentStore = create<AgentState>((set) => ({
-  messages: [
-    {
-      id: "1",
-      sender: "agent",
-      text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
-    },
-  ],
+  messages: [],
   isAnalyzing: false,
   progressLine: null,
   progressLogs: [],
