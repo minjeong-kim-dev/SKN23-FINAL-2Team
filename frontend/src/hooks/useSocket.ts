@@ -21,7 +21,6 @@ export const useSocket = () => {
   const [isConnected, setIsConnected] = useState(false);
 
   const setAnalyzing       = useAgentStore((state) => state.setAnalyzing);
-  const setProgressMessage = useAgentStore((state) => state.setProgressMessage);
   const setPipelineProgress = useAgentStore((state) => state.setPipelineProgress);
   const setReviewResults   = useAgentStore((state) => state.setReviewResults);
   const addMessage         = useAgentStore((state) => state.addMessage);
@@ -108,7 +107,6 @@ export const useSocket = () => {
         case "CHAT_RESPONSE": {
           setPipelineProgress(null);
           setAnalyzing(false);
-          setProgressMessage(null);
           const t = Date.now();
           const hasSources = Array.isArray(data.sources) && data.sources.length > 0;
           addMessage({
@@ -305,7 +303,6 @@ export const useSocket = () => {
   }, [
     addMessage,
     setAnalyzing,
-    setProgressMessage,
     setPipelineProgress,
     setReviewResults,
     setActiveObjectIds,
