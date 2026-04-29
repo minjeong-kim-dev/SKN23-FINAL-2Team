@@ -96,86 +96,60 @@ def _dedupe_heads_by_position(heads: list[dict]) -> list[dict]:
     return unique
 
 
-def _compute_fire_topology(elements: list) -> dict:
+def _compute_nearest_distances(elements: list, fire_category: str, limit_mm: float) -> dict:
     """
-    sprinkler 카테고리 헤드들의 거리 정보를 계산한다.
-    전체 pairwise 최대값은 서로 다른 구역의 헤드까지 포함하므로 위반 근거로 쓰지 않고,
-    실제 간격 검토는 각 헤드의 최근접 헤드 거리(nearest_sprinkler_distances)를 사용한다.
-    결과는 compliance 프롬프트의 fire_topology 필드로 전달된다.
+    지정 카테고리 설비들의 최근접 거리를 계산한다.
+    각 설비의 가장 가까운 동종 설비 거리만 사용하여 위반 후보를 판정한다.
+    결과는 compliance 프롬프트의 fire_topology.<category> 필드로 전달된다.
     """
-    heads = [
+    targets = [
         el for el in elements
         if isinstance(el, dict)
-        and el.get("fire_category") == "sprinkler"
+        and el.get("fire_category") == fire_category
         and isinstance(el.get("position"), dict)
     ]
-    raw_head_count = len(heads)
-    heads = _dedupe_heads_by_position(heads)
-    if len(heads) < 2:
+    raw_count = len(targets)
+    targets = _dedupe_heads_by_position(targets)
+    if len(targets) < 2:
         return {
-            "sprinkler_spacings": [],
-            "nearest_sprinkler_distances": [],
-            "spacing_violation_candidates": [],
-            "raw_sprinkler_count": raw_head_count,
-            "unique_sprinkler_count": len(heads),
-            "min_spacing_mm": 0.0,
-            "max_spacing_mm": 0.0,
-            "max_nearest_spacing_mm": 0.0,
-            "spacing_limit_mm": 2300.0,
+            "nearest_distances": [],
+            "violation_candidates": [],
+            "unique_count": len(targets),
+            "raw_count": raw_count,
+            "limit_mm": limit_mm,
         }
 
-    spacings: list[dict] = []
-    nearest_by_head: dict[str, dict] = {}
-    for i in range(len(heads)):
-        for j in range(i + 1, len(heads)):
-            pa = heads[i]["position"]
-            pb = heads[j]["position"]
+    nearest_by_id: dict[str, dict] = {}
+    for i in range(len(targets)):
+        for j in range(i + 1, len(targets)):
+            pa = targets[i]["position"]
+            pb = targets[j]["position"]
             dx = float(pa.get("x") or 0) - float(pb.get("x") or 0)
             dy = float(pa.get("y") or 0) - float(pb.get("y") or 0)
-            dist = math.sqrt(dx * dx + dy * dy)
-            head_a = str(heads[i].get("handle") or heads[i].get("id") or "")
-            head_b = str(heads[j].get("handle") or heads[j].get("id") or "")
-            item = {
-                "head_a": head_a,
-                "head_b": head_b,
-                "distance_mm": round(dist, 1),
-            }
-            spacings.append(item)
+            dist = round(math.sqrt(dx * dx + dy * dy), 1)
+            id_a = str(targets[i].get("handle") or targets[i].get("id") or "")
+            id_b = str(targets[j].get("handle") or targets[j].get("id") or "")
+            for eid, nearest_eid in ((id_a, id_b), (id_b, id_a)):
+                current = nearest_by_id.get(eid)
+                if current is None or dist < current["distance_mm"]:
+                    nearest_by_id[eid] = {"head": eid, "nearest_head": nearest_eid, "distance_mm": dist}
 
-            for head, nearest in (
-                (head_a, {"head": head_a, "nearest_head": head_b, "distance_mm": round(dist, 1)}),
-                (head_b, {"head": head_b, "nearest_head": head_a, "distance_mm": round(dist, 1)}),
-            ):
-                current = nearest_by_head.get(head)
-                if current is None or nearest["distance_mm"] < current["distance_mm"]:
-                    nearest_by_head[head] = nearest
-
-    dists = [s["distance_mm"] for s in spacings]
     nearest_distances = sorted(
-        nearest_by_head.values(),
+        nearest_by_id.values(),
         key=lambda x: x["distance_mm"],
         reverse=True,
     )
-    spacing_limit_mm = 2300.0
     violation_candidates = [
-        {
-            **item,
-            "limit_mm": spacing_limit_mm,
-            "reason": "가장 가까운 스프링클러 헤드와의 거리가 기준을 초과하는 후보입니다.",
-        }
+        {**item, "limit_mm": limit_mm}
         for item in nearest_distances
-        if item["distance_mm"] > spacing_limit_mm
+        if item["distance_mm"] > limit_mm
     ]
     return {
-        "sprinkler_spacings": spacings,
-        "nearest_sprinkler_distances": nearest_distances,
-        "spacing_violation_candidates": violation_candidates,
-        "raw_sprinkler_count": raw_head_count,
-        "unique_sprinkler_count": len(heads),
-        "min_spacing_mm": min(dists),
-        "max_spacing_mm": max(dists),
-        "max_nearest_spacing_mm": max((d["distance_mm"] for d in nearest_distances), default=0.0),
-        "spacing_limit_mm": spacing_limit_mm,
+        "nearest_distances": nearest_distances,
+        "violation_candidates": violation_candidates,
+        "unique_count": len(targets),
+        "raw_count": raw_count,
+        "limit_mm": limit_mm,
     }
 
 
@@ -300,7 +274,11 @@ class ParserAgent:
         logging.debug("[FireParserAgent] parse() elements=%d", len(elements))
         return {
             "elements": elements,
-            "fire_topology": _compute_fire_topology(elements),
+            "fire_topology": {
+                "sprinkler": _compute_nearest_distances(elements, "sprinkler", 2300.0),
+                "detector":  _compute_nearest_distances(elements, "detector",  4500.0),
+                "hydrant":   _compute_nearest_distances(elements, "hydrant",  25000.0),
+            },
         }
 
     # ── 레거시 인터페이스 (hasattr 어댑터 호환) ──────────────────────────────
