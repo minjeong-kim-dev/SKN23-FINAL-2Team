@@ -21,6 +21,10 @@ namespace CadSllmAgent.UI
         static WebView2?   _webView = null;
         static bool        _isOn    = false;
         static string      _lastAgent = "";   // 마지막으로 열린 에이전트 ID
+        const int FixedPaletteWidth = 490;
+        const int DefaultPaletteHeight = 800;
+        const int MinimumPaletteHeight = 600;
+        static System.Windows.Forms.Timer? _fixedSizeTimer = null;
 
         // ── 공개 메서드 ───────────────────────────────────────────────
 
@@ -78,15 +82,15 @@ namespace CadSllmAgent.UI
                 if (_ps == null)
                 {
                     _ps = new PaletteSet(
-                        "CAD-SLLM AGENT",
+                        " ",
                         new Guid("F95D460B-B095-55D2-9CD3-2C6AD009E7F7"));
 
                     _ps.Style      = PaletteSetStyles.ShowAutoHideButton |
                                      PaletteSetStyles.ShowCloseButton;
                     _ps.DockEnabled = DockSides.Left | DockSides.Right;
                     _ps.Dock        = DockSides.Right;
-                    _ps.Size        = new System.Drawing.Size(450, 800);
-                    _ps.MinimumSize = new System.Drawing.Size(350, 600);
+                    _ps.Size        = new System.Drawing.Size(FixedPaletteWidth, DefaultPaletteHeight);
+                    _ps.MinimumSize = new System.Drawing.Size(FixedPaletteWidth, MinimumPaletteHeight);
 
                     _ps.StateChanged += (s, e) =>
                     {
@@ -181,11 +185,13 @@ namespace CadSllmAgent.UI
                         Dock  = System.Windows.Forms.DockStyle.Fill,
                         Child = _webView
                     };
-                    _ps.Add("Agent UI", host);
+                    _ps.Add(" ", host);
                 }
 
                 _ps.Visible = true;
                 _ps.Dock    = DockSides.Right;
+                EnforceFixedPaletteWidth();
+                StartFixedSizeGuard();
 
                 if (_webView != null && _webView.CoreWebView2 == null)
                     _ = InitWebViewAsync();
@@ -201,7 +207,43 @@ namespace CadSllmAgent.UI
         private static void ClosePalette()
         {
             if (_ps != null) _ps.Visible = false;
+            StopFixedSizeGuard();
             SetOff();
+        }
+
+        private static void EnforceFixedPaletteWidth()
+        {
+            if (_ps == null) return;
+            var current = _ps.Size;
+            if (current.Width == FixedPaletteWidth) return;
+
+            int height = Math.Max(current.Height, MinimumPaletteHeight);
+            _ps.Size = new System.Drawing.Size(FixedPaletteWidth, height);
+        }
+
+        private static void StartFixedSizeGuard()
+        {
+            if (_fixedSizeTimer != null) return;
+
+            _fixedSizeTimer = new System.Windows.Forms.Timer { Interval = 250 };
+            _fixedSizeTimer.Tick += (s, e) =>
+            {
+                if (_ps == null || !_ps.Visible)
+                {
+                    StopFixedSizeGuard();
+                    return;
+                }
+                EnforceFixedPaletteWidth();
+            };
+            _fixedSizeTimer.Start();
+        }
+
+        private static void StopFixedSizeGuard()
+        {
+            if (_fixedSizeTimer == null) return;
+            _fixedSizeTimer.Stop();
+            _fixedSizeTimer.Dispose();
+            _fixedSizeTimer = null;
         }
 
         // ── 상태 동기화 ───────────────────────────────────────────────

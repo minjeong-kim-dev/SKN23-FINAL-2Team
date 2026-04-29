@@ -164,7 +164,7 @@ export default function ChatApp() {
       // 즉시 채팅창으로 이동하여 체감 속도 향상
       setView("chat");
       setInput("");
-      setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+      setMessages([]);
 
       // 백그라운드에서 세션 로드 및 생성
       try {
@@ -271,14 +271,7 @@ export default function ChatApp() {
             })),
         );
       } else {
-        setMessages([
-          {
-            id: "1",
-            sender: "agent",
-            text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        setMessages([]);
       }
       setView("chat");
     },
@@ -524,12 +517,7 @@ export default function ChatApp() {
     
     setInput("");
     clearReviewUiFully();
-    setMessages([{ 
-      id: Date.now().toString(), 
-      sender: "agent", 
-      text: "새 대화가 시작되었습니다. 분석할 내용을 입력하거나 도면에서 객체를 선택해 주세요.",
-      timestamp: new Date().toISOString()
-    }]);
+    setMessages([]);
     setView("chat");
   };
 
@@ -542,7 +530,7 @@ export default function ChatApp() {
     setSessionId(ns.id);
     setSessions((p) => [ns, ...p]);
     clearReviewUiFully();
-    setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+    setMessages([]);
     setView("chat");
     runDrawReviewExtract();
   };
@@ -565,7 +553,7 @@ export default function ChatApp() {
             }))
         );
       } else {
-        setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+        setMessages([]);
       }
       setView("chat");
     }
@@ -863,7 +851,7 @@ export default function ChatApp() {
                         else startReview();
                       }}
                       disabled={!isConnected}
-                      className="flex h-7 w-20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
+                      className="flex h-7 w-min20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
                     >
                       {reviewing || buttonReviewing
                         ? `분석중${selectedObjectCount > 0 ? `(${selectedObjectCount}개)` : ""}${loadingDots}`
@@ -872,7 +860,7 @@ export default function ChatApp() {
                   )}
 
                   {selectedObjectCount > 0 && (
-                    <div className="flex h-7 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 animate-in fade-in zoom-in-95 duration-200">
+                    <div className="flex h-7 w-auto items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 animate-in fade-in zoom-in-95 duration-200">
                       <span className="text-[11px] text-blue-300 font-semibold">
                         {selectedObjectCount}개 선택됨
                       </span>
@@ -926,7 +914,7 @@ export default function ChatApp() {
                 onKey={onKey}
                 onSend={() => send(input)}
                 onStop={cancelChatGeneration}
-                placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."}
+                placeholder={isConnected ? "메세지를 입력하세요..." : "서버 연결 중..."}
                 disabled={!isConnected}
                 loading={chatGenerating}
               />
