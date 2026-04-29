@@ -12,8 +12,10 @@ export function Header({
   onNewChat,
   isConnected,
 }: any) {
+  const [isMenuOpen, setIsMenuOpen] = React.useState(false);
+
   return (
-    <header className="relative z-30 flex h-16 items-center justify-between border-b border-slate-800 bg-[#07111f] px-4 backdrop-blur-md">
+    <header className="relative z-50 flex h-16 items-center justify-between border-b border-slate-800 bg-[#07111f] px-4 backdrop-blur-md">
       
       {/* LEFT */}
       <div className="flex items-center gap-4">
@@ -30,24 +32,25 @@ export function Header({
           }}
         />
 
-        <div className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border transition-all duration-300 ${
+        <div className={`flex items-center justify-center p-1.5 rounded-full border transition-all duration-300 ${
           isConnected 
-            ? "bg-slate-900/80 border-emerald-500/20 text-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.1)]" 
-            : "bg-slate-900/80 border-red-500/20 text-red-500 shadow-[0_0_10px_rgba(239,68,68,0.1)]"
+            ? "bg-slate-900/80 border-emerald-500/20 shadow-[0_0_10px_rgba(16,185,129,0.1)]" 
+            : "bg-slate-900/80 border-red-500/20 shadow-[0_0_10px_rgba(239,68,68,0.1)]"
         }`}>
           <div className={`h-1.5 w-1.5 rounded-full ${isConnected ? "bg-emerald-500 animate-pulse" : "bg-red-500"}`} />
-          {isConnected ? "연결됨" : "연결 중"}
         </div>
       </div>
 
-      {/* RIGHT */}
-      <div className="flex items-center gap-2">
+      {/* MOBILE HAMBURGER */}
+      <button 
+        onClick={() => setIsMenuOpen(!isMenuOpen)}
+        className="flex md:hidden p-2 rounded-xl border border-slate-700 bg-slate-800/40 text-slate-300 hover:text-white transition-all active:scale-95"
+      >
+        <List className="h-5 w-5" />
+      </button>
 
-
-
-
-
-        {/* 목록 버튼 */}
+      {/* RIGHT (Desktop) */}
+      <div className="hidden md:flex items-center gap-2">
         {onShowList && (
           <button
             onClick={onShowList}
@@ -58,7 +61,6 @@ export function Header({
           </button>
         )}
 
-        {/* 새 채팅 */}
         {onNewChat && (
           <button
             onClick={onNewChat}
@@ -70,9 +72,33 @@ export function Header({
         )}
       </div>
 
+      {/* MOBILE DROPDOWN */}
+      {isMenuOpen && (
+        <div className="absolute inset-x-0 top-full z-40 flex flex-col gap-2 border-b border-slate-800 bg-[#07111f]/95 p-4 backdrop-blur-xl md:hidden animate-in slide-in-from-top-2 duration-200">
+          {onShowList && (
+            <button
+              onClick={() => { onShowList(); setIsMenuOpen(false); }}
+              className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-800/60 py-3 text-sm text-slate-300"
+            >
+              <List className="h-4 w-4" /> 목록 보기
+            </button>
+          )}
+          {onNewChat && (
+            <button
+              onClick={() => { onNewChat(); setIsMenuOpen(false); }}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#0b4a94] py-3 text-sm font-semibold text-white shadow-lg"
+            >
+              <Plus className="h-4 w-4" /> 새 채팅 시작
+            </button>
+          )}
+        </div>
+      )}
+
     </header>
   );
 }
+
+
 
 /* ================= TAB ================= */
 

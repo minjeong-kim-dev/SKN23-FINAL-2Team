@@ -15,11 +15,19 @@ Modification History :
 
 import os
 from pathlib import Path
+from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 프로젝트 루트 경로 계산 (backend/core/config.py 기준 세 단계 위)
+# 프로젝트 루트 경로 계산
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+
+# .env 파일 강제 로드
+if (ROOT_DIR / ".env").exists():
+    load_dotenv(ROOT_DIR / ".env", override=True)
+    print(f" [Config] .env loaded from {ROOT_DIR / '.env'}")
+else:
+    print(f" [Config] .env NOT FOUND at {ROOT_DIR / '.env'}")
 
 class Settings(BaseSettings):
     DB_HOST: str = "localhost"

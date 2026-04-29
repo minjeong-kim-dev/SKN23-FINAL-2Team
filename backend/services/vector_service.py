@@ -45,12 +45,12 @@ def _get_optimal_device() -> str:
 _device = _get_optimal_device()
 logging.info("[vector_service] 디바이스: %s", _device)
 
-# ──────────────────────────────────────────────
-# BGE-M3 임베딩 모델 (Dense 1024차원)
-# ──────────────────────────────────────────────
+# Mac(MPS) 환경에서 fp16 사용 시 mps.add 타입 충돌 에러가 잦으므로 mps일 경우 fp16 비활성화
+_use_fp16 = (_device == "cuda")  # CUDA에서만 fp16 사용, MPS/CPU는 fp32 사용
+
 embedding_model = BGEM3FlagModel(
     "BAAI/bge-m3",
-    use_fp16=(_device != "cpu"),
+    use_fp16=_use_fp16,
     device=_device,
 )
 
@@ -163,11 +163,14 @@ class _Qwen3Reranker:
 def _load_reranker() -> _Qwen3Reranker | None:
     try:
         ref, lfo = _resolve_qwen_reranker_ref()
-        r = _Qwen3Reranker(ref, _device, local_files_only=lfo)
+        # Mac(MPS) 환경에서 데이터 타입 충돌(mps.add f16 vs f32) 에러 방지를 위해 Reranker는 CPU 사용 강제
+        target_device = "cpu" if _device == "mps" else _device
+        r = _Qwen3Reranker(ref, target_device, local_files_only=lfo)
         logging.info(
-            "[vector_service] Qwen3-Reranker 로드 완료 ref=%s local_files_only=%s device=%s",
+            "[vector_service] Qwen3-Reranker 로드 완료 ref=%s local_files_only=%s device=%s (original=%s)",
             ref,
             lfo,
+            target_device,
             _device,
         )
         return r
