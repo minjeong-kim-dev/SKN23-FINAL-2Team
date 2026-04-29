@@ -41,18 +41,22 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 �
   - layer        : CAD 레이어명
   - position     : 설치 좌표 {{"x": float, "y": float}}
   - attributes   : BLOCK 속성 dict
-  - fire_topology: 스프링클러 헤드 간 거리 분석 결과
-    - nearest_sprinkler_distances: 각 헤드별 가장 가까운 다른 헤드와의 거리
-    - spacing_violation_candidates: 최근접 헤드 거리가 기준을 초과한 후보
-    - sprinkler_spacings/min_spacing_mm/max_spacing_mm: 전체 pairwise 참고값이며 직접 위반 근거로 사용 금지
+  - fire_topology: 설비 유형별 최근접 거리 분석 결과
+    - fire_topology.sprinkler.nearest_distances      : 각 헤드의 최근접 헤드 거리
+    - fire_topology.sprinkler.violation_candidates   : 기준(2300mm) 초과 후보
+    - fire_topology.detector.nearest_distances       : 각 감지기의 최근접 감지기 거리
+    - fire_topology.detector.violation_candidates    : 기준(4500mm) 초과 후보
+    - fire_topology.hydrant.nearest_distances        : 각 소화전의 최근접 소화전 거리
+    - fire_topology.hydrant.violation_candidates     : 기준(25000mm) 초과 후보
+    - violation_candidates가 비어 있으면 해당 설비의 간격 위반을 보고하지 마십시오.
 
 [검증 지침]
 1. 규정 수치 추출: NFSC 법규에서 이격 거리, 설치 반경, 높이 기준, 설치 수량, 압력 기준 등을 파악합니다.
 2. 상태 비교: 도면 데이터의 실제 수치와 기준값을 대조하여 위반 여부를 계산합니다.
    수치가 0 또는 UNKNOWN인 경우 해당 항목의 위반 여부는 판단하지 마십시오.
-3. 헤드 간격 검토: 서로 다른 구역의 먼 헤드까지 포함하는 max_spacing_mm 또는 전체 pairwise 최대값으로 판단하지 마십시오.
-   반드시 fire_topology.spacing_violation_candidates 또는 nearest_sprinkler_distances의 distance_mm 값만 사용하십시오.
-   spacing_violation_candidates가 비어 있으면 헤드 간격 위반을 보고하지 마십시오.
+3. 간격 검토: 각 설비의 간격 위반은 반드시 fire_topology.<설비유형>.violation_candidates 또는
+   nearest_distances의 distance_mm 값만 사용하십시오.
+   violation_candidates가 비어 있으면 해당 설비의 간격 위반을 보고하지 마십시오.
 4. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
 
 [규정 적용 일관성 필수 준수 (오검출 방지 9계명)]
@@ -69,9 +73,9 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 �
    위반 검증에서 제외하십시오. 증거 없는 위반 보고는 금지됩니다.
 5. 조건부 규정의 엄격한 확인: 규정이 특정 조건("옥외 설치 시", "습식 스프링클러의 경우")을 전제할 때,
    현재 설비가 해당 조건에 부합한다는 명백한 데이터 근거가 없으면 위반으로 판정하지 마십시오.
-6. fire_topology 근거 없는 이격 위반 금지: 헤드 간격 위반은 반드시 fire_topology.spacing_violation_candidates
-   또는 nearest_sprinkler_distances의 최근접 distance_mm 수치로만 판단하십시오.
-   max_spacing_mm, 임의의 먼 pairwise 거리, 좌표 추정만으로 이격 관련 violation을 보고하지 마십시오.
+6. fire_topology 근거 없는 이격 위반 금지: 설비 간격 위반은 반드시 fire_topology.<설비유형>.violation_candidates
+   또는 nearest_distances의 최근접 distance_mm 수치로만 판단하십시오.
+   좌표 추정, 임의의 pairwise 거리, violation_candidates 외 수치로 이격 위반을 보고하지 마십시오.
 7. 정상 상태 보고 금지: 규정을 만족한 정상 설비는 violations 배열에 절대 포함하지 마십시오.
 8. 단위 통일 환산 필수: 시방서 수치(m)와 도면 데이터(mm)의 단위가 다르면
    반드시 동일 단위로 환산하여 비교하십시오. 단순 문자열 비교로 인한 오검출 금지.
