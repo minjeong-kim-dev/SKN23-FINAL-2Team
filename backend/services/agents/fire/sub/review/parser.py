@@ -19,6 +19,8 @@ from typing import Any
 
 from backend.services.agents.common.object_mapping_utils import map_texts_to_blocks as _map_texts_to_blocks_util
 
+_HEAD_DEDUP_TOL_MM = 10.0
+
 # ── 소방 카테고리 추론 패턴 ──────────────────────────────────────────────────
 _FIRE_CAT_MAP: list[tuple[re.Pattern, str]] = [
     (re.compile(r"SPK|SPRIN|스프링|헤드|HEAD",        re.IGNORECASE), "sprinkler"),
@@ -29,6 +31,16 @@ _FIRE_CAT_MAP: list[tuple[re.Pattern, str]] = [
     (re.compile(r"PANEL|패널|제어반|CTRL|CONTROL",    re.IGNORECASE), "panel"),
     (re.compile(r"PIPE|배관|MAIN|BRANCH|RISER",       re.IGNORECASE), "pipe"),
 ]
+_ARCH_LAYER_RE = re.compile(
+    r"건축|ARCH|A[-_]|WALL|DOOR|WINDOW|ROOM|GRID|치수|벽|문|창",
+    re.IGNORECASE,
+)
+_FIRE_SIGNAL_RE = re.compile(
+    r"소방|FIRE|SP[-_]?|SPK|SPRIN|스프링|헤드|HEAD|"
+    r"FDH|DET|감지|HYD|소화전|PUMP|펌프|FP[-_]|ALARM|경보|"
+    r"PANEL|제어반|PIPE|배관|MAIN|BRANCH|RISER",
+    re.IGNORECASE,
+)
 
 
 def _infer_fire_category(layer: str, raw_type: str, block_name: str = "") -> str:
@@ -39,9 +51,56 @@ def _infer_fire_category(layer: str, raw_type: str, block_name: str = "") -> str
     return "unknown"
 
 
+def _has_fire_signal(*values: Any) -> bool:
+    text = " ".join(str(v or "") for v in values)
+    return bool(_FIRE_SIGNAL_RE.search(text))
+
+
+def _is_arch_only_layer(layer: str, *values: Any) -> bool:
+    return bool(_ARCH_LAYER_RE.search(layer or "")) and not _has_fire_signal(layer, *values)
+
+
+def _dedupe_heads_by_position(heads: list[dict]) -> list[dict]:
+    """
+    같은 물리 헤드가 BLOCK/심볼/속성 등으로 중복 추출되는 경우가 있다.
+    중복을 제거하지 않으면 최근접 거리가 0mm가 되어 실제 간격 위반을 놓치므로,
+    좌표가 거의 같은 헤드는 하나의 헤드로 병합한다.
+    """
+    unique: list[dict] = []
+    for head in heads:
+        pos = head.get("position") or {}
+        try:
+            x = float(pos.get("x") or 0)
+            y = float(pos.get("y") or 0)
+        except (TypeError, ValueError):
+            unique.append(head)
+            continue
+
+        merged = False
+        for existing in unique:
+            epos = existing.get("position") or {}
+            try:
+                ex = float(epos.get("x") or 0)
+                ey = float(epos.get("y") or 0)
+            except (TypeError, ValueError):
+                continue
+            if math.hypot(x - ex, y - ey) <= _HEAD_DEDUP_TOL_MM:
+                aliases = existing.setdefault("duplicate_handles", [])
+                h = str(head.get("handle") or head.get("id") or "")
+                if h:
+                    aliases.append(h)
+                merged = True
+                break
+        if not merged:
+            unique.append(dict(head))
+    return unique
+
+
 def _compute_fire_topology(elements: list) -> dict:
     """
-    sprinkler 카테고리 헤드들의 pairwise 거리를 계산한다.
+    sprinkler 카테고리 헤드들의 거리 정보를 계산한다.
+    전체 pairwise 최대값은 서로 다른 구역의 헤드까지 포함하므로 위반 근거로 쓰지 않고,
+    실제 간격 검토는 각 헤드의 최근접 헤드 거리(nearest_sprinkler_distances)를 사용한다.
     결과는 compliance 프롬프트의 fire_topology 필드로 전달된다.
     """
     heads = [
@@ -50,10 +109,23 @@ def _compute_fire_topology(elements: list) -> dict:
         and el.get("fire_category") == "sprinkler"
         and isinstance(el.get("position"), dict)
     ]
+    raw_head_count = len(heads)
+    heads = _dedupe_heads_by_position(heads)
     if len(heads) < 2:
-        return {"sprinkler_spacings": [], "min_spacing_mm": 0.0, "max_spacing_mm": 0.0}
+        return {
+            "sprinkler_spacings": [],
+            "nearest_sprinkler_distances": [],
+            "spacing_violation_candidates": [],
+            "raw_sprinkler_count": raw_head_count,
+            "unique_sprinkler_count": len(heads),
+            "min_spacing_mm": 0.0,
+            "max_spacing_mm": 0.0,
+            "max_nearest_spacing_mm": 0.0,
+            "spacing_limit_mm": 2300.0,
+        }
 
     spacings: list[dict] = []
+    nearest_by_head: dict[str, dict] = {}
     for i in range(len(heads)):
         for j in range(i + 1, len(heads)):
             pa = heads[i]["position"]
@@ -61,17 +133,49 @@ def _compute_fire_topology(elements: list) -> dict:
             dx = float(pa.get("x") or 0) - float(pb.get("x") or 0)
             dy = float(pa.get("y") or 0) - float(pb.get("y") or 0)
             dist = math.sqrt(dx * dx + dy * dy)
-            spacings.append({
-                "head_a": str(heads[i].get("handle") or heads[i].get("id") or ""),
-                "head_b": str(heads[j].get("handle") or heads[j].get("id") or ""),
+            head_a = str(heads[i].get("handle") or heads[i].get("id") or "")
+            head_b = str(heads[j].get("handle") or heads[j].get("id") or "")
+            item = {
+                "head_a": head_a,
+                "head_b": head_b,
                 "distance_mm": round(dist, 1),
-            })
+            }
+            spacings.append(item)
+
+            for head, nearest in (
+                (head_a, {"head": head_a, "nearest_head": head_b, "distance_mm": round(dist, 1)}),
+                (head_b, {"head": head_b, "nearest_head": head_a, "distance_mm": round(dist, 1)}),
+            ):
+                current = nearest_by_head.get(head)
+                if current is None or nearest["distance_mm"] < current["distance_mm"]:
+                    nearest_by_head[head] = nearest
 
     dists = [s["distance_mm"] for s in spacings]
+    nearest_distances = sorted(
+        nearest_by_head.values(),
+        key=lambda x: x["distance_mm"],
+        reverse=True,
+    )
+    spacing_limit_mm = 2300.0
+    violation_candidates = [
+        {
+            **item,
+            "limit_mm": spacing_limit_mm,
+            "reason": "가장 가까운 스프링클러 헤드와의 거리가 기준을 초과하는 후보입니다.",
+        }
+        for item in nearest_distances
+        if item["distance_mm"] > spacing_limit_mm
+    ]
     return {
         "sprinkler_spacings": spacings,
+        "nearest_sprinkler_distances": nearest_distances,
+        "spacing_violation_candidates": violation_candidates,
+        "raw_sprinkler_count": raw_head_count,
+        "unique_sprinkler_count": len(heads),
         "min_spacing_mm": min(dists),
         "max_spacing_mm": max(dists),
+        "max_nearest_spacing_mm": max((d["distance_mm"] for d in nearest_distances), default=0.0),
+        "spacing_limit_mm": spacing_limit_mm,
     }
 
 
@@ -134,6 +238,7 @@ class ParserAgent:
         entity_type_map: dict[str, str] = (mapping_table or {}).get("entity_type_map", {})
 
         elements: list[dict[str, Any]] = []
+        skipped_arch = 0
         for ent in entities:
             handle     = str(ent.get("handle") or ent.get("object_id") or "")
             raw_type   = str(ent.get("type") or "")
@@ -147,6 +252,18 @@ class ParserAgent:
                 or entity_type_map.get(raw_type.upper())
                 or raw_type
             )
+            fire_category = _infer_fire_category(layer, raw_type, block_name)
+            attr_text = " ".join(str(v or "") for v in attrs.values()) if isinstance(attrs, dict) else ""
+            if fire_category == "unknown" and _is_arch_only_layer(
+                layer,
+                raw_type,
+                block_name,
+                resolved_type,
+                ent.get("standard_type"),
+                attr_text,
+            ):
+                skipped_arch += 1
+                continue
 
             position = (
                 ent.get("center")
@@ -161,7 +278,7 @@ class ParserAgent:
                 "type":                   resolved_type,
                 "raw_type":               raw_type,
                 "layer":                  layer,
-                "fire_category":          _infer_fire_category(layer, raw_type, block_name),
+                "fire_category":          fire_category,
                 "position":               position,
                 "bbox":                   ent.get("bbox"),
                 "coverage_area_m2":       self._to_float(
@@ -174,6 +291,12 @@ class ParserAgent:
                 "attributes":             attrs,
             })
 
+        if skipped_arch:
+            logging.info(
+                "[FireParserAgent] 건축 레이어 비소방 객체 %d건 제외: parsed_elements=%d",
+                skipped_arch,
+                len(elements),
+            )
         logging.debug("[FireParserAgent] parse() elements=%d", len(elements))
         return {
             "elements": elements,
