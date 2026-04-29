@@ -19,6 +19,7 @@ export const useSocket = () => {
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connId = useRef(0);
   const [isConnected, setIsConnected] = useState(false);
+  const analysisStartedAt = useRef<number | null>(null);
 
   const setAnalyzing       = useAgentStore((state) => state.setAnalyzing);
   const setPipelineProgress = useAgentStore((state) => state.setPipelineProgress);
@@ -105,8 +106,13 @@ export const useSocket = () => {
         }
 
         case "CHAT_RESPONSE": {
+          const currentLogs = useAgentStore.getState().progressLogs;
+          const startTime = analysisStartedAt.current || Date.now();
+          const thinkingTime = Math.floor((Date.now() - startTime) / 1000);
+
           setPipelineProgress(null);
           setAnalyzing(false);
+          analysisStartedAt.current = null;
           const t = Date.now();
           const hasSources = Array.isArray(data.sources) && data.sources.length > 0;
           addMessage({
@@ -117,11 +123,14 @@ export const useSocket = () => {
             timestamp: new Date().toISOString(),
             sources: hasSources ? data.sources : undefined,
             streaming: true,
+            thinkingLogs: currentLogs,
+            thinkingTime: thinkingTime > 0 ? thinkingTime : 0,
           });
           break;
         }
 
         case "ANALYSIS_STARTED": {
+          analysisStartedAt.current = Date.now();
           setAnalyzing(true);
           setPipelineProgress({
             message: data.message || "분석 시작 중...",
@@ -180,9 +189,14 @@ export const useSocket = () => {
         }
 
         case "REVIEW_RESULT_UI": {
+          const currentLogs = useAgentStore.getState().progressLogs;
+          const startTime = analysisStartedAt.current || Date.now();
+          const thinkingTime = Math.floor((Date.now() - startTime) / 1000);
+
           const entities = data.payload?.annotated_entities || [];
           setReviewResults(data.payload);
           setAnalyzing(false);
+          analysisStartedAt.current = null;
           const t = Date.now();
           if (entities.length > 0) {
             const n = entities.length;
@@ -196,12 +210,16 @@ export const useSocket = () => {
               id: `r-${t}`, ts: t, sender: "agent",
               text: `${n}건의 검토·수정 항목이 있습니다.${tail}`,
               timestamp: new Date().toISOString(),
+              thinkingLogs: currentLogs,
+              thinkingTime: thinkingTime > 0 ? thinkingTime : 0,
             });
           } else {
             addMessage({
               id: `r-${t}`, ts: t, sender: "agent",
               text: "검토 완료: 대기 항목이 없습니다.",
               timestamp: new Date().toISOString(),
+              thinkingLogs: currentLogs,
+              thinkingTime: thinkingTime > 0 ? thinkingTime : 0,
             });
           }
           break;

@@ -24,6 +24,8 @@ export interface Message {
   timestamp?: string;                  // ISO 8601 — 표시용 시간
   sources?: MessageSource[];           // RAG 출처 (있을 때만 표시)
   streaming?: boolean;                 // true이면 ChatBubble이 타이핑 효과 적용
+  thinkingLogs?: string[];             // 분석 과정 로그 (영구 보관용)
+  thinkingTime?: number;               // 분석에 걸린 시간 (초)
 }
 
 export interface Violation {
@@ -154,8 +156,6 @@ export const useAgentStore = create<AgentState>((set) => ({
     set({
       reviewResults: data.annotated_entities || [],
       isAnalyzing: false,
-      progressMessage: null,
-      progressClockAnchor: null,
       progressLine: null,
       progressLogs: [],
     }),
@@ -188,8 +188,6 @@ export const useAgentStore = create<AgentState>((set) => ({
       activeObjectIds: [],
       domainMismatch: null,
       extractionMode: "full",
-      progressMessage: null,
-      progressClockAnchor: null,
       progressLine: null,
       progressLogs: [],
     }),

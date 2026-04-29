@@ -150,10 +150,18 @@ async def list_sessions_by_domain(
     device_id: str = "",
 ) -> list[dict]:
     """도메인별 세션 목록 조회 (메시지 수 포함). device_id가 있으면 해당 기기 세션만 반환."""
+    # 'CAD-Agent가 준비되었습니다...' 안내 메시지만 있는 세션은 목록에서 제외하는 조건
+    # 1) 메시지 개수가 0개보다 많아야 함
+    # 2) 만약 메시지가 1개라면, 그 내용이 안내 문구와 정확히 일치하거나 포함하면 안 됨
+    filter_condition = """
+        HAVING COUNT(cm.id) > 0
+           AND NOT (COUNT(cm.id) = 1 AND (MAX(cm.content) LIKE 'CAD-Agent가 준비되었습니다%' OR MAX(cm.content) = ''))
+    """
+
     if device_id:
         result = await db.execute(
             text(
-                """
+                f"""
                 SELECT cs.id, cs.domain_type, cs.session_title, cs.created_at,
                        COUNT(cm.id) AS message_count
                 FROM chat_sessions cs
@@ -161,6 +169,7 @@ async def list_sessions_by_domain(
                 WHERE cs.domain_type = :domain_type
                   AND cs.device_id = :device_id
                 GROUP BY cs.id, cs.domain_type, cs.session_title, cs.created_at
+                {filter_condition}
                 ORDER BY cs.created_at DESC
                 """
             ),
@@ -169,13 +178,14 @@ async def list_sessions_by_domain(
     else:
         result = await db.execute(
             text(
-                """
+                f"""
                 SELECT cs.id, cs.domain_type, cs.session_title, cs.created_at,
                        COUNT(cm.id) AS message_count
                 FROM chat_sessions cs
                 LEFT JOIN chat_messages cm ON cm.session_id = cs.id
                 WHERE cs.domain_type = :domain_type
                 GROUP BY cs.id, cs.domain_type, cs.session_title, cs.created_at
+                {filter_condition}
                 ORDER BY cs.created_at DESC
                 """
             ),

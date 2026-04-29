@@ -23,6 +23,16 @@ import UnmappedLayersModal from "./cad/UnmappedLayersModal";
 type View = "idle" | "sessions" | "chat";
 type TabId = "chat" | "violations";
 
+const fmtDate = (iso: string) => {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, "0")}`;
+  } catch {
+    return iso;
+  }
+};
+
 export default function ChatApp() {
   const { sendMessage, isConnected } = useSocket();
   const {
@@ -58,6 +68,7 @@ export default function ChatApp() {
   const [showDomainDropdown, setShowDomainDropdown] = useState(false);
   const [unmappedModalDismissed, setUnmappedModalDismissed] = useState(false);
   const [buttonReviewing, setButtonReviewing] = useState(false);
+  const [loadingDots, setLoadingDots] = useState("");
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const pendingReviewRef = useRef<{
@@ -94,6 +105,18 @@ export default function ChatApp() {
   useEffect(() => {
     setUnmappedModalDismissed(false);
   }, [cadEvent?.sessionId, cadEvent?.ts, (cadEvent?.unmappedLayers ?? []).join("\u0000")]);
+
+  // 분석 중 마침표 애니메이션 로직
+  useEffect(() => {
+    if (!buttonReviewing) {
+      setLoadingDots("");
+      return;
+    }
+    const interval = setInterval(() => {
+      setLoadingDots((prev) => (prev.length >= 3 ? "" : prev + "."));
+    }, 500);
+    return () => clearInterval(interval);
+  }, [buttonReviewing]);
 
   useEffect(() => {
     if (view === "sessions") {
@@ -643,33 +666,51 @@ export default function ChatApp() {
             {sessions.length === 0 && (
               <p className="text-center text-xs mt-10 text-slate-500">이전 대화가 없습니다.</p>
             )}
-            {sessions.map((s) => (
-              <div
-                key={s.id}
-                className="group flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/40 px-4 py-3 hover:border-blue-500/50 transition-all duration-200"
-              >
-                <button
-                  type="button"
-                  onClick={() => void pickSession(s.id)}
-                  className="min-w-0 flex-1 text-left"
+            {sessions.map((s) => {
+              // 도메인별 이름 및 색상 매핑
+              const domainMap: Record<string, { label: string; color: string }> = {
+                elec: { label: "전기", color: "bg-yellow-500/10 text-yellow-500 border-yellow-500/20" },
+                pipe: { label: "배관", color: "bg-blue-500/10 text-blue-500 border-blue-500/20" },
+                arch: { label: "건축", color: "bg-emerald-500/10 text-emerald-500 border-emerald-500/20" },
+                fire: { label: "소방", color: "bg-red-500/10 text-red-500 border-red-500/20" },
+              };
+              const domainInfo = domainMap[s.agent_type] || { label: s.agent_type, color: "bg-slate-500/10 text-slate-500 border-slate-500/20" };
+
+              return (
+                <div
+                  key={s.id}
+                  className="group flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/40 px-4 py-3 hover:border-blue-500/50 transition-all duration-200"
                 >
-                  <div className="text-sm font-medium text-white truncate group-hover:text-blue-400 transition-colors">
-                    {s.title || "새 대화"}
+                  <button
+                    type="button"
+                    onClick={() => void pickSession(s.id)}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="text-sm font-medium text-white truncate group-hover:text-blue-400 transition-colors">
+                      {s.title || "새 대화"}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      {s.dwg_filename ? `${s.dwg_filename} · ` : ""}{fmtDate(s.created_at)}
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-2 shrink-0 ml-2">
+                    {/* 도메인 배지 */}
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${domainInfo.color} transition-all`}>
+                      {domainInfo.label}
+                    </span>
+                    {/* 삭제 버튼 */}
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); setDeleteTarget(s.id); }}
+                      className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-400/10 transition-all"
+                      title="대화 삭제"
+                    >
+                      ✕
+                    </button>
                   </div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">
-                    {s.dwg_filename} · {fmtDate(s.created_at)}
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => { e.stopPropagation(); setDeleteTarget(s.id); }}
-                  className="opacity-0 group-hover:opacity-100 shrink-0 ml-2 p-1.5 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-400/10 transition-all"
-                  title="대화 삭제"
-                >
-                  ✕
-                </button>
-              </div>
-            ))}
+                </div>
+              );
+            })}
           </div>
 
         </div>
@@ -716,7 +757,6 @@ export default function ChatApp() {
               ) : null
             }
           />
-          <div ref={chatScrollRef} className="flex-1 overflow-y-auto min-h-0">
           <div ref={chatScrollRef} className="flex-1 overflow-y-auto min-h-0 relative">
             {/* CHAT TAB */}
             <div className={`flex flex-col gap-5 px-4 py-6 max-w-3xl w-full mx-auto ${activeTab !== "chat" ? "hidden" : ""}`}>
@@ -773,7 +813,6 @@ export default function ChatApp() {
               />
             </div>
           </div>
-          </div>
           {activeTab === "chat" && (
             <div className="shrink-0" style={{ borderTop: `1px solid ${C.border}` }}>
               <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-950/40 backdrop-blur-sm">
@@ -784,7 +823,7 @@ export default function ChatApp() {
                       disabled={reviewing}
                       className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0b4a94] text-white text-sm font-semibold shadow-md hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 transition-all disabled:opacity-50 disabled:pointer-events-none"
                     >
-                      {buttonReviewing ? "AI 분석 중..." : "검토"}
+                      {buttonReviewing ? `분석 중${loadingDots}` : "검토"}
                     </button>
                   )}
 

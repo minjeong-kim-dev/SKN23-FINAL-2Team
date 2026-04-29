@@ -161,7 +161,7 @@ export default function ChatStatusStrip({ agentName }: { agentName: string }) {
         onClick={() => setExpanded(!expanded)}
         className="flex items-center gap-2 text-zinc-400 hover:text-zinc-300 transition-colors w-fit group"
       >
-        <span className="text-[14px] font-semibold">
+        <span className="text-[10px] font-semibold">
           Thinking for {elapsed}s
         </span>
         <svg 
@@ -174,8 +174,8 @@ export default function ChatStatusStrip({ agentName }: { agentName: string }) {
 
       {/* Logs container */}
       {expanded && (
-        <div className="mt-3 pl-4 border-l-2 border-zinc-700/50 py-1">
-          <div className="flex flex-col gap-2 text-[13.5px] leading-relaxed text-zinc-400">
+        <div className="mt-2 pl-3 border-l border-zinc-700/50 py-0.5">
+          <div className="flex flex-col gap-1 text-[11px] leading-relaxed text-zinc-500">
             {thinking.lines.map((text, i) => (
               <div 
                 key={`${text}-${i}`} 
