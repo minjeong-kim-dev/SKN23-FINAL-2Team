@@ -1,3 +1,5 @@
+// 지금 안씀.
+
 export const C = {
   bg: "#1e1e1e",
   panel: "#252526",

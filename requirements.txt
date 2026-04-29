@@ -52,6 +52,7 @@ transformers==4.51.3
 tokenizers==0.21.4
 joblib==1.5.3
 catboost==1.2.10
+xgboost==2.0.3
 
 # ── Reports / DWG 처리 ────────────────────────────────────────────────────
 ezdxf==1.4.3

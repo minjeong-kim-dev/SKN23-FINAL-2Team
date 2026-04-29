@@ -13,8 +13,21 @@ Modification History :
     - 2026-04-23 (김지우) : CAD_JSON_DEBUG — Parser/Compliance JSON 키·샘플 추적
 """
 
+import os
+from pathlib import Path
+from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 프로젝트 루트 경로 계산
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+
+# .env 파일 강제 로드
+if (ROOT_DIR / ".env").exists():
+    load_dotenv(ROOT_DIR / ".env", override=True)
+    print(f" [Config] .env loaded from {ROOT_DIR / '.env'}")
+else:
+    print(f" [Config] .env NOT FOUND at {ROOT_DIR / '.env'}")
 
 class Settings(BaseSettings):
     DB_HOST: str = "localhost"
@@ -93,7 +106,7 @@ class Settings(BaseSettings):
         )
 
     model_config = SettingsConfigDict(
-        env_file=".env", 
+        env_file=str(ROOT_DIR / ".env"),
         env_file_encoding='utf-8', 
         extra="ignore"
     )

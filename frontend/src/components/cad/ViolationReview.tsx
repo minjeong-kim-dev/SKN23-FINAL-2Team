@@ -1,196 +1,519 @@
-import React, { useState, useMemo } from "react";
+import React, { useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronRight,
+  Eye,
+  MousePointerClick,
+  X,
+} from "lucide-react";
 import { C } from "../../constants/theme";
 import { labelForAutoFixType } from "../../utils/cadUtils";
 
-export function ViolationDetailModal({ ent, onClose, onZoom, onApprove, onReject, resolved }: any) {
+export function ViolationDetailModal({
+  ent,
+  onClose,
+  onZoom,
+  onApprove,
+  onReject,
+  resolved,
+}: any) {
   const v = ent?.violation;
   const vid = v?.id != null && v.id !== "" ? String(v.id) : null;
   const isRes = vid ? resolved.has(vid) : true;
   const fixLabel = labelForAutoFixType(ent);
 
-  const severityColors: Record<string, string> = {
+  const severityColor: Record<string, string> = {
     Critical: "#ef4444",
     Major: "#f97316",
     Minor: "#eab308",
   };
-  const sColor = severityColors[v?.severity] || "#9ca3af";
+
+  const color = severityColor[v?.severity] || "#94a3b8";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center" style={{ background: "rgba(0,0,0,0.65)" }} onClick={onClose}>
-      <div className="w-full max-w-sm rounded-t-xl sm:rounded-xl overflow-hidden shadow-2xl flex flex-col" style={{ background: C.card, border: `1px solid ${C.border}`, maxHeight: "80vh" }} onClick={(e) => e.stopPropagation()}>
-        <div className="flex items-center justify-between px-4 py-3 shrink-0" style={{ borderBottom: `1px solid ${C.border}`, background: C.panel }}>
-          <div className="flex items-center gap-2 min-w-0">
-            {v?.severity && <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded" style={{ background: sColor + "22", color: sColor, border: `1px solid ${sColor}55` }}>{v.severity}</span>}
-            <span className="text-[13px] font-semibold truncate" style={{ color: C.textPrimary }}>{v?.rule || v?.description || "위반 항목"}</span>
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center sm:items-center"
+      style={{ background: "rgba(0,0,0,0.68)" }}
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-sm overflow-hidden rounded-t-2xl shadow-2xl sm:rounded-2xl"
+        style={{
+          background: "#07111f",
+          border: `1px solid ${C.border}`,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <header
+          className="flex items-center justify-between px-4 py-3"
+          style={{ borderBottom: `1px solid ${C.borderSubtle}` }}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            {v?.severity && (
+              <span
+                className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                style={{
+                  background: `${color}22`,
+                  color,
+                  border: `1px solid ${color}55`,
+                }}
+              >
+                {v.severity}
+              </span>
+            )}
+            <span
+              className="truncate text-[13px] font-semibold"
+              style={{ color: C.textPrimary }}
+            >
+              {v?.rule || v?.description || "위반 항목"}
+            </span>
           </div>
-          <button onClick={onClose} className="shrink-0 ml-2 text-[16px] leading-none" style={{ color: C.textMuted }}>✕</button>
-        </div>
 
-        <div className="overflow-y-auto px-4 py-3 flex flex-col gap-3 flex-1">
-          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]" style={{ color: C.textSub }}>
-            {ent?.handle && <span>Handle: <code className="text-gray-300">{ent.handle}</code></span>}
-            {ent?.layer && <span>Layer: <code className="text-gray-300">{ent.layer}</code></span>}
-            {ent?.type && <span>Type: <code className="text-gray-300">{ent.type}</code></span>}
+          <button onClick={onClose} style={{ color: C.textMuted }}>
+            <X className="h-4 w-4" />
+          </button>
+        </header>
+
+        <main className="max-h-[60vh] space-y-4 overflow-y-auto px-4 py-4">
+          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+            {ent?.handle && (
+              <span style={{ color: C.textSub }}>
+                Handle: <code className="text-slate-300">{ent.handle}</code>
+              </span>
+            )}
+            {ent?.layer && (
+              <span style={{ color: C.textSub }}>
+                Layer: <code className="text-slate-300">{ent.layer}</code>
+              </span>
+            )}
+            {ent?.type && (
+              <span style={{ color: C.textSub }}>
+                Type: <code className="text-slate-300">{ent.type}</code>
+              </span>
+            )}
           </div>
 
           {v?.description && (
-            <div>
-              <p className="text-[10px] font-medium mb-1" style={{ color: C.textMuted }}>위반 내용</p>
-              <p className="text-[12px] leading-relaxed whitespace-pre-wrap" style={{ color: C.textPrimary }}>{v.description}</p>
-            </div>
+            <section>
+              <p className="mb-1 text-[10px]" style={{ color: C.textMuted }}>
+                위반 내용
+              </p>
+              <p
+                className="whitespace-pre-wrap text-[12px] leading-relaxed"
+                style={{ color: C.textPrimary }}
+              >
+                {v.description}
+              </p>
+            </section>
           )}
 
           {v?.suggestion && (
-            <div className="rounded-md px-3 py-2" style={{ background: "rgba(0,120,212,0.08)", border: `1px solid ${C.accent}44` }}>
-              <p className="text-[10px] font-medium mb-1" style={{ color: C.accent }}>권고 조치</p>
-              <p className="text-[12px] leading-relaxed whitespace-pre-wrap" style={{ color: "#93c5fd" }}>{v.suggestion}</p>
-            </div>
+            <section
+              className="rounded-lg px-3 py-2"
+              style={{
+                background: "rgba(14,165,233,0.08)",
+                border: `1px solid ${C.accent}44`,
+              }}
+            >
+              <p className="mb-1 text-[10px] font-medium" style={{ color: C.accent }}>
+                권고 조치
+              </p>
+              <p className="whitespace-pre-wrap text-[12px] leading-relaxed text-blue-200">
+                {v.suggestion}
+              </p>
+            </section>
           )}
 
           {v?.auto_fix && (
-            <div className="rounded-md px-3 py-2" style={{ background: "rgba(255,255,255,0.03)", border: `1px solid ${C.border}` }}>
-              <p className="text-[10px] font-medium mb-1" style={{ color: C.textMuted }}>자동 수정</p>
+            <section
+              className="rounded-lg px-3 py-2"
+              style={{
+                background: "rgba(255,255,255,0.03)",
+                border: `1px solid ${C.borderSubtle}`,
+              }}
+            >
+              <p className="mb-1 text-[10px]" style={{ color: C.textMuted }}>
+                자동 수정
+              </p>
+
               <div className="flex items-center gap-2">
-                {fixLabel && <span className="text-[11px] px-1.5 py-0.5 rounded border" style={{ border: `1px solid ${C.border}`, color: C.textSub }}>{fixLabel}</span>}
+                {fixLabel && (
+                  <span
+                    className="rounded border px-1.5 py-0.5 text-[11px]"
+                    style={{
+                      borderColor: C.border,
+                      color: C.textSub,
+                    }}
+                  >
+                    {fixLabel}
+                  </span>
+                )}
+
                 <span className="text-[11px]" style={{ color: C.textSub }}>
-                  {v.auto_fix.type === "MOVE" && "이동 미리보기 (원본 유지, 빨간 복사본 생성)"}
-                  {v.auto_fix.type === "ROTATE" && "회전 미리보기 (원본 유지, 빨간 복사본 생성)"}
-                  {v.auto_fix.type === "DELETE" && "삭제 제안 (원본 유지, 확인 후 수동 삭제)"}
-                  {!["MOVE", "ROTATE", "DELETE"].includes(v.auto_fix.type || "") && "승인 시 CAD에 즉시 반영"}
+                  {v.auto_fix.type === "MOVE" && "이동 미리보기"}
+                  {v.auto_fix.type === "ROTATE" && "회전 미리보기"}
+                  {v.auto_fix.type === "DELETE" && "삭제 제안"}
+                  {!["MOVE", "ROTATE", "DELETE"].includes(v.auto_fix.type || "") &&
+                    "승인 시 CAD에 즉시 반영"}
                 </span>
               </div>
-            </div>
+            </section>
           )}
-        </div>
+        </main>
 
-        <div className="shrink-0 px-4 py-3 flex gap-2" style={{ borderTop: `1px solid ${C.border}` }}>
-          <button type="button" onClick={() => { onZoom(ent); onClose(); }} className="flex-1 py-2 rounded text-[12px] font-medium transition-colors" style={{ background: C.hover, color: C.textPrimary, border: `1px solid ${C.border}` }}>줌인</button>
-          {!isRes && vid && (
+        <footer
+          className="flex gap-2 px-4 py-3"
+          style={{ borderTop: `1px solid ${C.borderSubtle}` }}
+        >
+          <button
+            onClick={() => {
+              onZoom(ent);
+              onClose();
+            }}
+            className="flex-1 rounded-lg py-2 text-[12px] font-medium"
+            style={{
+              background: C.hover,
+              color: C.textPrimary,
+              border: `1px solid ${C.border}`,
+            }}
+          >
+            줌인
+          </button>
+
+          {!isRes && vid ? (
             <>
-              <button type="button" onClick={() => { onReject(vid); onClose(); }} className="py-2 px-3 rounded text-[12px]" style={{ color: C.textSub }}>무시</button>
-              <button type="button" onClick={() => { onApprove(vid); onClose(); }} className="flex-1 py-2 rounded text-[12px] font-medium" style={{ background: C.accent, color: "#fff" }}>승인</button>
+              <button
+                onClick={() => {
+                  onReject(vid);
+                  onClose();
+                }}
+                className="rounded-lg px-3 py-2 text-[12px]"
+                style={{ color: C.textSub }}
+              >
+                무시
+              </button>
+
+              <button
+                onClick={() => {
+                  onApprove(vid);
+                  onClose();
+                }}
+                className="flex-1 rounded-lg py-2 text-[12px] font-medium text-white"
+                style={{ background: C.accent }}
+              >
+                승인
+              </button>
             </>
+          ) : (
+            <span className="flex-1 py-2 text-center text-[11px]" style={{ color: C.textMuted }}>
+              처리 완료
+            </span>
           )}
-          {(isRes || !vid) && <span className="flex-1 py-2 text-center text-[11px]" style={{ color: C.textMuted }}>{isRes ? "처리 완료" : "승인 불가 (ID 없음)"}</span>}
-        </div>
+        </footer>
       </div>
     </div>
   );
 }
 
-export function ViolationPane({ violations, resolved, onApprove, onReject, onZoom, onApproveAll, onRejectAll }: any) {
+export function ViolationPane({
+  violations,
+  resolved,
+  onApprove,
+  onReject,
+  onZoom,
+  onApproveAll,
+  onRejectAll,
+}: any) {
   const [detailEnt, setDetailEnt] = useState<any>(null);
-
-  if (!violations || violations.length === 0) {
-    return <div className="p-4 text-center text-[12px] text-gray-500" style={{ color: C.textMuted }}>검토·수정 대기 항목이 없습니다.</div>;
-  }
+  const [reviewListMode, setReviewListMode] = useState<"pending" | "completed">("pending");
 
   const { list, groups } = useMemo(() => {
-    const rows = violations.map((ent: any, idx: number) => {
+    const rows = (violations || []).map((ent: any, idx: number) => {
       const rawId = ent.violation?.id;
       const vid = rawId != null && rawId !== "" ? String(rawId) : null;
       const isRes = vid ? resolved.has(vid) : true;
       return { ent, idx, vid, isRes };
     });
-    const keyOf = (v: any) => {
-      const a = (v?.rule || "").trim();
-      const b = (v?.description || "").trim();
-      const c = (v?.suggestion || "").trim();
-      if (a || b || c) return `${a}|||${b}|||${c}`;
-      return `id:${v?.id ?? "?"}`;
-    };
-    const m = new Map<string, typeof rows>();
-    for (const item of rows) {
-      const v = item.ent.violation;
-      const k = keyOf(v);
-      if (!m.has(k)) m.set(k, []);
-      m.get(k)!.push(item);
+
+    const keyOf = (v: any) =>
+      `${v?.rule || ""}|||${v?.description || ""}|||${v?.suggestion || ""}`;
+
+    const map = new Map<string, typeof rows>();
+
+    for (const row of rows) {
+      const key = keyOf(row.ent.violation);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(row);
     }
-    return { list: rows, groups: Array.from(m.entries()) };
+
+    return {
+      list: rows,
+      groups: Array.from(map.entries()),
+    };
   }, [violations, resolved]);
 
   const pending = list.filter((x: any) => x.vid && !x.isRes);
+  const completed = list.filter((x: any) => x.isRes);
+  const pendingGroups = groups.filter(([, items]) =>
+    items.some((x: any) => x.vid && !x.isRes)
+  );
+  const completedGroups = groups.filter(([, items]) =>
+    items.every((x: any) => x.isRes)
+  );
+  const visibleGroups = reviewListMode === "completed" ? completedGroups : pendingGroups;
 
-  const severityBadge = (sev?: string) => {
-    if (!sev) return null;
-    const map: Record<string, { bg: string; color: string }> = {
-      Critical: { bg: "rgba(239,68,68,0.15)", color: "#fca5a5" },
-      Major: { bg: "rgba(249,115,22,0.15)", color: "#fdba74" },
-      Minor: { bg: "rgba(234,179,8,0.15)", color: "#fde047" },
-    };
-    const s = map[sev] || { bg: "rgba(156,163,175,0.15)", color: "#9ca3af" };
-    return <span className="shrink-0 text-[9px] font-bold px-1 py-0.5 rounded" style={{ background: s.bg, color: s.color }}>{sev}</span>;
+  if (!violations || violations.length === 0) {
+    return (
+      <div className="p-4 text-center text-[12px]" style={{ color: C.textMuted }}>
+        검토·수정 대기 항목이 없습니다.
+      </div>
+    );
+  }
+
+  const summary = {
+    critical: list.filter((x: any) => x.ent.violation?.severity === "Critical").length,
+    major: list.filter((x: any) => x.ent.violation?.severity === "Major").length,
+    minor: list.filter((x: any) => x.ent.violation?.severity === "Minor").length,
   };
+  const resolvedCount = completed.length;
 
   return (
     <>
-      {detailEnt && <ViolationDetailModal ent={detailEnt} onClose={() => setDetailEnt(null)} onZoom={onZoom} onApprove={onApprove} onReject={onReject} resolved={resolved} />}
-      <div className="p-3 space-y-2">
-        <div className="flex items-center justify-between px-0.5 pb-1">
-          <p className="text-[11px] leading-relaxed" style={{ color: C.textSub }}>아래 위반 사항을 <strong style={{ color: C.textPrimary }}>수정 승인</strong>하면 AutoCAD에 즉시 반영됩니다.</p>
-        </div>
+      {detailEnt && (
+        <ViolationDetailModal
+          ent={detailEnt}
+          onClose={() => setDetailEnt(null)}
+          onZoom={onZoom}
+          onApprove={onApprove}
+          onReject={onReject}
+          resolved={resolved}
+        />
+      )}
 
-        {groups.map(([gKey, items], gi) => {
-          const first = items[0];
-          const v0 = first.ent.violation;
-          const groupResolved = items.every((x: any) => x.isRes);
-          const n = items.length;
-          const ruleText = v0?.rule || v0?.description || `항목 ${first.ent.handle ?? first.idx + 1}`;
+      <div
+        className="space-y-4 p-4"
+        style={{
+          background: "#07111f",
+          border: `1px solid ${C.border}`,
+        }}
+      >
+        <section
+          className="rounded-xl p-3"
+          style={{
+            background: "rgba(15,23,42,0.72)",
+            border: `1px solid ${C.borderSubtle}`,
+          }}
+        >
+          <h3 className="mb-3 text-[13px] font-semibold" style={{ color: C.textPrimary }}>
+            실시간 검토 결과
+          </h3>
 
-          return (
-            <div 
-              key={`g-${gKey.slice(0, 80)}-${gi}`} 
-              className="rounded-lg overflow-hidden cursor-pointer transition-all hover:ring-1 hover:ring-blue-500/50" 
-              style={{ border: `1px solid ${groupResolved ? C.borderSubtle : C.border}`, background: C.card, opacity: groupResolved ? 0.45 : 1 }}
-              onClick={() => setDetailEnt(first.ent)}
-            >
-              <div className="px-3 py-2.5" style={{ borderBottom: `1px solid ${C.borderSubtle}`, background: "rgba(255,255,255,0.02)" }}>
-                <div className="flex items-start justify-between gap-1.5 min-w-0">
-                  <div className="flex items-start gap-1.5 min-w-0">
-                    {severityBadge(v0?.severity)}
-                    <span className="font-bold text-[11px] leading-tight" style={{ color: C.textPrimary }}>
-                      {ruleText} {n > 1 && <span className="ml-1 text-blue-400">×{n}</span>}
-                    </span>
-                  </div>
-                  <button className="shrink-0 text-[10px] text-blue-400 hover:underline">상세보기</button>
-                </div>
-                {v0?.description && v0.description !== ruleText && <p className="text-[11px] mt-1 leading-snug line-clamp-2" style={{ color: C.textSub }}>{v0.description}</p>}
+          <div className="space-y-2">
+            <SummaryRow
+              icon={<AlertTriangle className="h-4 w-4" />}
+              title="중대 위반"
+              desc="즉시 확인이 필요한 항목입니다."
+              value={`${summary.critical}건`}
+              color="#ef4444"
+              active={reviewListMode === "pending"}
+              onClick={() => setReviewListMode("pending")}
+            />
+            <SummaryRow
+              icon={<AlertTriangle className="h-4 w-4" />}
+              title="주요 위반"
+              desc="검토 후 수정 여부를 판단할 항목입니다."
+              value={`${summary.major}건`}
+              color="#f97316"
+              active={reviewListMode === "pending"}
+              onClick={() => setReviewListMode("pending")}
+            />
+            <SummaryRow
+              icon={<Check className="h-4 w-4" />}
+              title="경미/처리 완료"
+              desc="승인 또는 무시 처리된 항목입니다."
+              value={`${resolvedCount}건`}
+              color="#22d3ee"
+              active={reviewListMode === "completed"}
+              onClick={() => setReviewListMode("completed")}
+            />
+          </div>
+        </section>
+
+        <section
+          className="rounded-xl p-3"
+          style={{
+            background: "rgba(15,23,42,0.72)",
+            border: `1px solid ${C.borderSubtle}`,
+          }}
+        >
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="text-[13px] font-semibold" style={{ color: C.textPrimary }}>
+              {reviewListMode === "completed" ? "처리 완료 항목" : "수정 제안"}
+            </h3>
+            {reviewListMode === "pending" && pending.length > 0 && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onRejectAll}
+                  className="rounded px-2 py-1 text-[10px] transition-colors hover:bg-red-900/30"
+                  style={{ color: "#fca5a5", border: "1px solid rgba(248,113,113,0.3)" }}
+                >
+                  전체 무시
+                </button>
+                <button
+                  type="button"
+                  onClick={onApproveAll}
+                  className="rounded px-2.5 py-1 text-[10px] font-bold text-white transition-transform active:scale-95"
+                  style={{ background: C.accent }}
+                >
+                  모두 승인
+                </button>
               </div>
+            )}
+          </div>
 
-              <ul className="divide-y list-none p-0 m-0" style={{ borderColor: C.borderSubtle }}>
-                {items.map((row: any, subIdx: number) => {
-                  const { ent, idx, vid, isRes } = row;
-                  const v = ent.violation;
-                  const fixLabel = labelForAutoFixType(ent);
-                  const canAct = Boolean(vid);
-                  const instanceLabel = n > 1 ? `#${subIdx + 1}  H:${ent.handle || "?"}${ent.layer ? `  ·  ${ent.layer}` : ""}` : `H:${ent.handle || "?"}${ent.layer ? `  ·  ${ent.layer}` : ""}`;
-
-                  return (
-                    <li key={`${vid ?? idx}`} className={`px-3 py-2.5 ${isRes ? "opacity-40" : ""}`}>
-                      <div className="flex items-center gap-2">
-                        <code className="text-[10px] flex-1 min-w-0 truncate" style={{ color: C.textMuted }}>{instanceLabel}</code>
-                        {fixLabel && <span className="shrink-0 text-[9px] px-1 py-0.5 rounded" style={{ background: "rgba(255,255,255,0.05)", color: C.textSub, border: `1px solid ${C.borderSubtle}` }}>{fixLabel}</span>}
-                        <button type="button" title="AutoCAD에서 해당 위치로 줌인" onClick={() => onZoom(ent)} className="shrink-0 text-[11px] px-1.5 py-0.5 rounded transition-colors" style={{ color: "#60a5fa", background: "rgba(96,165,250,0.1)", border: "1px solid rgba(96,165,250,0.25)" }}>⊕</button>
-                        <button type="button" title="상세 보기" onClick={() => setDetailEnt(ent)} className="shrink-0 text-[11px] px-1.5 py-0.5 rounded transition-colors" style={{ color: C.textSub, background: "rgba(255,255,255,0.05)", border: `1px solid ${C.borderSubtle}` }}>⋯</button>
-                      </div>
-
-                      {n === 1 && v?.suggestion && <p className="text-[11px] mt-1.5 leading-snug pl-2" style={{ color: "#93c5fd", borderLeft: "2px solid rgba(96,165,250,0.3)" }}>{v.suggestion.length > 100 ? v.suggestion.slice(0, 100) + "…" : v.suggestion}</p>}
-
-                      {!isRes && canAct && (
-                        <div className="flex justify-end gap-2 mt-2">
-                          <button type="button" onClick={() => onReject(vid!)} className="text-[11px] px-2 py-1 rounded transition-colors" style={{ color: C.textMuted }}>무시</button>
-                          <button type="button" onClick={() => onApprove(vid!)} className="text-[11px] font-medium px-3 py-1 rounded" style={{ background: C.accent, color: "#fff" }}>승인</button>
-                        </div>
-                      )}
-                      {!isRes && !canAct && <p className="text-[10px] mt-1.5" style={{ color: "#f97316" }}>항목 ID 없음 — 백엔드 로그 확인</p>}
-                    </li>
-                  );
-                })}
-              </ul>
+          {visibleGroups.length === 0 ? (
+            <div
+              className="rounded-lg px-3 py-6 text-center text-[12px]"
+              style={{
+                color: C.textMuted,
+                background: "rgba(2,6,23,0.28)",
+                border: `1px solid ${C.borderSubtle}`,
+              }}
+            >
+              {reviewListMode === "completed"
+                ? "아직 처리 완료된 수정 제안이 없습니다."
+                : "처리할 수정 제안이 없습니다."}
             </div>
-          );
-        })}
+          ) : (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {visibleGroups.map(([key, items], index) => {
+              const first = items[0];
+              const v = first.ent.violation;
+              const isResolved = items.every((x: any) => x.isRes);
+              const vid = first.vid;
+              const fixLabel = labelForAutoFixType(first.ent);
+
+              return (
+                <button
+                  key={`${key}-${index}`}
+                  onClick={() => setDetailEnt(first.ent)}
+                  className="rounded-xl p-3 text-left transition hover:ring-1 hover:ring-blue-500/50"
+                  style={{
+                    background: "rgba(2,6,23,0.42)",
+                    border: `1px solid ${C.borderSubtle}`,
+                    opacity: 1,
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="text-[12px] font-semibold" style={{ color: C.textPrimary }}>
+                        {v?.rule || v?.description || `수정 제안 ${index + 1}`}
+                      </p>
+                      {v?.suggestion && (
+                        <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">
+                          {v.suggestion}
+                        </p>
+                      )}
+                    </div>
+
+                    <Eye className="h-4 w-4 shrink-0 text-blue-400" />
+                  </div>
+
+                  {reviewListMode === "completed" ? (
+                    <div className="mt-3 flex justify-end">
+                      <span
+                        className="rounded px-2 py-1 text-[10px] font-semibold"
+                        style={{
+                          color: "#67e8f9",
+                          background: "rgba(34,211,238,0.10)",
+                          border: "1px solid rgba(34,211,238,0.25)",
+                        }}
+                      >
+                        처리 완료
+                      </span>
+                    </div>
+                  ) : !isResolved && vid && (
+                    <div className="mt-3 flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onReject(vid);
+                        }}
+                        className="rounded px-2 py-1 text-[11px]"
+                        style={{ color: C.textMuted }}
+                      >
+                        무시
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onApprove(vid);
+                        }}
+                        className="rounded px-3 py-1 text-[11px] font-medium text-white"
+                        style={{ background: C.accent }}
+                      >
+                        적용
+                      </button>
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          )}
+
+        </section>
       </div>
     </>
+  );
+}
+
+function SummaryRow({
+  icon,
+  title,
+  desc,
+  value,
+  color,
+  active = false,
+  onClick,
+}: {
+  icon: React.ReactNode;
+  title: string;
+  desc: string;
+  value: string;
+  color: string;
+  active?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition hover:bg-white/[0.04]"
+      style={{
+        background: active ? `${color}12` : "rgba(30,41,59,0.58)",
+        border: `1px solid ${active ? `${color}66` : C.borderSubtle}`,
+      }}
+    >
+      <span style={{ color }}>{icon}</span>
+
+      <div className="min-w-0 flex-1">
+        <p className="text-[12px] font-semibold" style={{ color: C.textPrimary }}>
+          {title}
+        </p>
+        <p className="text-[10px]" style={{ color: C.textMuted }}>
+          {desc}
+        </p>
+      </div>
+
+      <span className="text-[13px] font-bold" style={{ color }}>
+        {value}
+      </span>
+
+      <ChevronRight className="h-4 w-4 text-slate-500" />
+    </button>
   );
 }

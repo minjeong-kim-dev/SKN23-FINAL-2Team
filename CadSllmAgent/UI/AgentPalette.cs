@@ -239,6 +239,18 @@ namespace CadSllmAgent.UI
             PostMessage(agentJson);
         }
 
+        /// <summary>Notify React that the active AutoCAD document changed.</summary>
+        public static void NotifyActiveDocumentChanged()
+        {
+            string dwgName = GetCurrentDwgName();
+            string json = JsonSerializer.Serialize(new
+            {
+                action = "DWG_CHANGED",
+                payload = new { dwg = dwgName }
+            });
+            PostMessage(json);
+        }
+
         private static void SetOn()  => _isOn = true;
         private static void SetOff() => _isOn = false;
 

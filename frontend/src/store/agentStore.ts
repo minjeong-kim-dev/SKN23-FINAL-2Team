@@ -24,6 +24,8 @@ export interface Message {
   timestamp?: string;                  // ISO 8601 — 표시용 시간
   sources?: MessageSource[];           // RAG 출처 (있을 때만 표시)
   streaming?: boolean;                 // true이면 ChatBubble이 타이핑 효과 적용
+  thinkingLogs?: string[];             // 분석 과정 로그 (영구 보관용)
+  thinkingTime?: number;               // 분석에 걸린 시간 (초)
 }
 
 export interface Violation {
@@ -62,10 +64,6 @@ export type ExtractionMode = "full" | "focus";
 interface AgentState {
   messages: Message[];
   isAnalyzing: boolean;
-  /** (레거시) AGENT_PROGRESS 등 — 파이프라인은 progressLine 권장 */
-  progressMessage: string | null;
-  /** 파이프라인 경과 시각 기준(첫 이벤트·서버 started_at) ms */
-  progressClockAnchor: number | null;
   /** 마지막 단계 설명(실시간 경과는 UI에서 now-anchor 로 계산) */
   progressLine: {
     message: string;
@@ -73,6 +71,7 @@ interface AgentState {
     stepMs: number;
     totalMs: number;
   } | null;
+  progressLogs: string[];
   reviewResults: AnnotatedEntity[];
   activeObjectIds: string[];
   selectedSpecIds: string[];
@@ -86,7 +85,6 @@ interface AgentState {
   addMessage: (msg: Message) => void;
   setMessages: (msgs: Message[]) => void;
   setAnalyzing: (status: boolean) => void;
-  setProgressMessage: (msg: string | null) => void;
   setPipelineProgress: (payload: {
     pipelineStartedAtIso?: string;
     message: string;
@@ -114,9 +112,8 @@ export const useAgentStore = create<AgentState>((set) => ({
     },
   ],
   isAnalyzing: false,
-  progressMessage: null,
-  progressClockAnchor: null,
   progressLine: null,
+  progressLogs: [],
   reviewResults: [],
   activeObjectIds: [],
   selectedSpecIds: [],
@@ -132,48 +129,35 @@ export const useAgentStore = create<AgentState>((set) => ({
       isAnalyzing: status,
       ...(status === false
         ? {
-          progressMessage: null,
-          progressClockAnchor: null,
           progressLine: null,
+          progressLogs: [],
         }
         : {}),
     }),
-  setProgressMessage: (msg) => set({ progressMessage: msg }),
   setPipelineProgress: (payload) =>
     set((state) => {
       if (payload == null) {
-        return { progressLine: null, progressClockAnchor: null, progressMessage: null };
+        return { progressLine: null, progressLogs: [] };
       }
-      const fromIso = payload.pipelineStartedAtIso
-        ? Date.parse(payload.pipelineStartedAtIso)
-        : NaN;
-      const anchor =
-        state.progressClockAnchor != null
-          ? state.progressClockAnchor
-          : !Number.isNaN(fromIso)
-            ? fromIso
-            : Date.now();
       const st = payload.stage;
       const stageClean =
         st && !String(st).startsWith("__") ? String(st) : undefined;
       return {
-        progressClockAnchor: anchor,
-        progressMessage: null,
         progressLine: {
           message: payload.message,
           stage: stageClean,
           stepMs: payload.stepMs,
           totalMs: payload.totalMs,
         },
+        progressLogs: [...state.progressLogs, payload.message],
       };
     }),
   setReviewResults: (data) =>
     set({
       reviewResults: data.annotated_entities || [],
       isAnalyzing: false,
-      progressMessage: null,
-      progressClockAnchor: null,
       progressLine: null,
+      progressLogs: [],
     }),
   setActiveObjectIds: (ids, mode) =>
     set({ activeObjectIds: ids, ...(mode != null ? { extractionMode: mode } : {}) }),
@@ -204,9 +188,8 @@ export const useAgentStore = create<AgentState>((set) => ({
       activeObjectIds: [],
       domainMismatch: null,
       extractionMode: "full",
-      progressMessage: null,
-      progressClockAnchor: null,
       progressLine: null,
+      progressLogs: [],
     }),
 }));
 

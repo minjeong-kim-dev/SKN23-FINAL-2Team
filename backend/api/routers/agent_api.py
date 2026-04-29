@@ -40,6 +40,11 @@ from backend.services.cad_modification_tiers import (
     infer_modification_tier,
     merge_autofix_with_tier,
 )
+from backend.services.review_cancel import (
+    clear_review_cancel,
+    is_review_cancelled,
+    mark_review_cancelled,
+)
 from backend.services.state_service import (
     apply_agent_execution_result,
     append_chat_message,
@@ -59,6 +64,29 @@ from backend.services.llm_service import generate_answer
 
 router = APIRouter()
 agent_service = AgentService()
+
+
+async def cancel_agent_review(session_id: str) -> None:
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    mark_review_cancelled(sid)
+    await manager.send_to_group(
+        {
+            "action": "REVIEW_CANCELLED",
+            "session_id": sid,
+            "message": "사용자에 의해 분석이 중단되었습니다.",
+        },
+        "ui",
+    )
+
+
+def _is_review_cancelled(session_id: str) -> bool:
+    return is_review_cancelled(session_id)
+
+
+def _clear_review_cancel(session_id: str) -> None:
+    clear_review_cancel(session_id)
 
 # DomainClassifier 모듈 레벨 싱글톤 (매 요청마다 joblib.load 방지)
 try:
@@ -151,6 +179,7 @@ async def start_agent_review(
     auth_org_id: str = Depends(get_authenticated_org_id),
 ):
     try:
+        _clear_review_cancel(body.session_id)
         try:
             state = await load_agent_state(db, body.session_id)
         except ValueError:
@@ -311,6 +340,16 @@ async def start_agent_review(
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+@router.post("/agent/cancel/{job_id}")
+async def cancel_agent_review_by_job(job_id: str):
+    parts = (job_id or "").split("_")
+    if len(parts) < 3 or parts[0] != "job":
+        raise HTTPException(status_code=400, detail="Invalid job_id")
+    session_id = "_".join(parts[1:-1])
+    await cancel_agent_review(session_id)
+    return {"status": "cancelled", "job_id": job_id, "session_id": session_id}
+
+
 async def _send_progress(session_id: str, step: str, message: str):
     """UI에 실시간 진행 메시지 브로드캐스트"""
     await manager.send_to_group(
@@ -329,6 +368,8 @@ async def run_agent_background_task(
 ):
     async with SessionLocal() as db:
         try:
+            if _is_review_cancelled(session_id):
+                return
             await manager.send_to_group(
                 {"action": "ANALYSIS_STARTED", "session_id": session_id, "message": "분석 준비 중..."},
                 "ui",
@@ -374,6 +415,8 @@ async def run_agent_background_task(
             
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
+            if _is_review_cancelled(session_id):
+                return
                 
             if not (runtime_drawing_data.get("focus_extraction") or {}):
                 red_focus = await cad_service.get_focus_drawing(str(cache_key))
@@ -444,6 +487,9 @@ async def run_agent_background_task(
                 normalized_payload,
                 db=db,
             )
+            if _is_review_cancelled(session_id):
+                await cad_service.delete_focus_drawing(str(session_id))
+                return
             await _send_progress(session_id, "finalizing", "결과 정리 중...")
 
             await eval_tracker.track_cad_review_metrics(
