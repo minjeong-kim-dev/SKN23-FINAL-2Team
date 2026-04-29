@@ -11,6 +11,8 @@ Modification History :
     - 2026-04-17 (김지우) : 4개 도메인 Translator(DrawingAgent/ActionAgent) 통합 매핑 및 연동
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -19,6 +21,7 @@ from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 from backend.services.agents.common.ws_message import make_ws_message
 from backend.services.agents.elec.sub.action import DrawCommandParser
+from backend.services.review_cancel import mark_review_cancelled
 
 _draw_command_parser = DrawCommandParser()
 
@@ -42,6 +45,117 @@ TRANSLATORS = {
 @router.websocket("/ws/{client_type}")
 async def websocket_endpoint(websocket: WebSocket, client_type: str):
     await manager.connect(websocket, client_type)
+    chat_task: asyncio.Task | None = None
+
+    async def stop_chat_task(send_notice: bool = True):
+        nonlocal chat_task
+        if chat_task and not chat_task.done():
+            chat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await chat_task
+            if send_notice:
+                await websocket.send_json(
+                    make_ws_message("CHAT_CANCELLED", {"message": "에이전트 응답 생성이 중단되었습니다."})
+                    | {"message": "에이전트 응답 생성이 중단되었습니다."}
+                )
+        chat_task = None
+
+    async def process_user_chat(data: dict, session_id: str | None):
+        payload = data.get("payload", {})
+        user_text = payload.get("text", "")
+        domain = payload.get("domain") or data.get("domain") or "pipe"
+        chat_session_id = payload.get("session_id") or session_id
+        active_object_ids = payload.get("active_object_ids") or []
+        cad_session_id = (payload.get("cad_session_id") or "").strip() or None
+
+        print(
+            f"💬 [Chat] {user_text} (선택 객체: {len(active_object_ids)}개, "
+            f"cad_session={cad_session_id or '-'})"
+        )
+
+        await websocket.send_json(make_ws_message("ANALYSIS_STARTED"))
+
+        try:
+            ai_response = await agent_service.chat(
+                domain, chat_session_id, user_text,
+                active_object_ids=active_object_ids,
+                cad_session_id=cad_session_id,
+            )
+        except asyncio.CancelledError:
+            logging.info("[WebSocket] USER_CHAT task cancelled session=%s", chat_session_id)
+            raise
+
+        if not isinstance(ai_response, str):
+            ai_response = str(ai_response) if ai_response else "응답을 생성하지 못했습니다."
+
+        await websocket.send_json(
+            make_ws_message("CHAT_RESPONSE", {"message": ai_response})
+            | {"message": ai_response}
+        )
+
+        try:
+            drawing_data = {}
+            if cad_session_id:
+                drawing_data = await cad_service.get_drawing_data(cad_session_id) or {}
+            raw_entities = (
+                drawing_data.get("entities")
+                or drawing_data.get("elements")
+                or []
+            )
+            entity_by_handle: dict = {
+                str(e.get("handle")): e
+                for e in raw_entities
+                if isinstance(e, dict) and e.get("handle")
+            }
+            cad_cmd = await _draw_command_parser.parse(
+                user_text, active_object_ids, entity_by_handle
+            )
+
+            if cad_cmd is None:
+                pass
+
+            elif isinstance(cad_cmd, dict) and cad_cmd.get("no_selection"):
+                warn_msg = cad_cmd.get(
+                    "message",
+                    "수정할 객체를 AutoCAD에서 먼저 선택한 후 다시 요청하세요.",
+                )
+                await websocket.send_json(
+                    make_ws_message("CHAT_RESPONSE", {"message": warn_msg})
+                    | {"message": warn_msg}
+                )
+                logging.info("[WebSocket] DrawCommandParser: 선택 객체 없음 — 안내 메시지 전송")
+
+            elif isinstance(cad_cmd, list):
+                sent = 0
+                for fix_item in cad_cmd:
+                    handle = fix_item.pop("_handle", None)
+                    payload: dict = {"auto_fix": fix_item}
+                    if handle:
+                        payload["handle"] = handle
+                    await manager.send_to_group(
+                        {"action": "CAD_ACTION", "payload": payload}, "cad"
+                    )
+                    sent += 1
+                logging.info(
+                    "[WebSocket] CAD_ACTION(수정) 전송: %d건 type=%s",
+                    sent,
+                    (cad_cmd[0] if cad_cmd else {}).get("type"),
+                )
+
+            elif isinstance(cad_cmd, dict):
+                await manager.send_to_group(
+                    {"action": "CAD_ACTION", "payload": {"auto_fix": cad_cmd}},
+                    "cad",
+                )
+                logging.info(
+                    "[WebSocket] CAD_ACTION(생성) 전송: type=%s layer=%s",
+                    cad_cmd.get("type"), cad_cmd.get("new_layer"),
+                )
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as _draw_err:
+            logging.debug("[WebSocket] DrawCommandParser 오류(무시): %s", _draw_err)
     
     try:
         while True:
@@ -55,108 +169,32 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 await manager.send_to_group(data, "cad")
 
             # 2. 일반 채팅 메시지 처리
+            elif action == "CANCEL_REVIEW":
+                payload = data.get("payload", {}) or {}
+                cancel_session_id = (
+                    payload.get("session_id")
+                    or payload.get("cad_session_id")
+                    or session_id
+                    or ""
+                )
+                if cancel_session_id:
+                    mark_review_cancelled(str(cancel_session_id))
+                    await manager.send_to_group(
+                        {
+                            "action": "REVIEW_CANCELLED",
+                            "session_id": str(cancel_session_id),
+                            "message": "사용자에 의해 분석이 중단되었습니다.",
+                        },
+                        "ui",
+                    )
+                await manager.send_to_group(data, "cad")
+
+            elif action == "CANCEL_CHAT":
+                await stop_chat_task(send_notice=True)
+
             elif action == "USER_CHAT":
-                payload = data.get("payload", {})
-                user_text = payload.get("text", "")
-                domain = payload.get("domain") or data.get("domain") or "pipe"
-                chat_session_id = payload.get("session_id") or session_id
-                active_object_ids = payload.get("active_object_ids") or []
-                cad_session_id = (payload.get("cad_session_id") or "").strip() or None
-
-                print(
-                    f"💬 [Chat] {user_text} (선택 객체: {len(active_object_ids)}개, "
-                    f"cad_session={cad_session_id or '-'})"
-                )
-
-                # 처리 시작 알림 → UI isAnalyzing = true
-                await websocket.send_json(make_ws_message("ANALYSIS_STARTED"))
-
-                ai_response = await agent_service.chat(
-                    domain, chat_session_id, user_text,
-                    active_object_ids=active_object_ids,
-                    cad_session_id=cad_session_id,
-                )
-
-                # CRIT-3: 반환값이 str이 아닌 경우(None·dict 등) 방어 처리
-                if not isinstance(ai_response, str):
-                    ai_response = str(ai_response) if ai_response else "응답을 생성하지 못했습니다."
-
-                # 요청한 소켓에만 응답 — payload 신규 포맷 + message 레거시 키 병행
-                await websocket.send_json(
-                    make_ws_message("CHAT_RESPONSE", {"message": ai_response})
-                    | {"message": ai_response}
-                )
-
-                # ── 직접 CAD 명령 감지 (생성 · 속성 수정) ──────────────────────
-                # DrawCommandParser.parse() 반환 타입별 처리:
-                #   None                     → 해당 없음 (LangGraph ActionAgent 경로로 처리됨)
-                #   {"no_selection": True}   → 수정 명령이나 선택 객체 없음 → 경고 메시지
-                #   list[dict]               → 속성 수정 — handle당 CAD_ACTION 1건씩 전송
-                #   dict (단일)              → 신규 생성 — CAD_ACTION 1건 전송
-                try:
-                    drawing_data = {}
-                    if cad_session_id:
-                        drawing_data = await cad_service.get_drawing_data(cad_session_id) or {}
-                    raw_entities = (
-                        drawing_data.get("entities")
-                        or drawing_data.get("elements")
-                        or []
-                    )
-                    entity_by_handle: dict = {
-                        str(e.get("handle")): e
-                        for e in raw_entities
-                        if isinstance(e, dict) and e.get("handle")
-                    }
-                    cad_cmd = await _draw_command_parser.parse(
-                        user_text, active_object_ids, entity_by_handle
-                    )
-
-                    if cad_cmd is None:
-                        pass  # 해당 없음 — LangGraph ActionAgent가 처리
-
-                    elif isinstance(cad_cmd, dict) and cad_cmd.get("no_selection"):
-                        # 수정 명령이지만 선택된 객체 없음 → 사용자에게 안내
-                        warn_msg = cad_cmd.get(
-                            "message",
-                            "수정할 객체를 AutoCAD에서 먼저 선택한 후 다시 요청하세요.",
-                        )
-                        await websocket.send_json(
-                            make_ws_message("CHAT_RESPONSE", {"message": warn_msg})
-                            | {"message": warn_msg}
-                        )
-                        logging.info("[WebSocket] DrawCommandParser: 선택 객체 없음 — 안내 메시지 전송")
-
-                    elif isinstance(cad_cmd, list):
-                        # 속성 수정 명령 — handle마다 CAD_ACTION 전송
-                        sent = 0
-                        for fix_item in cad_cmd:
-                            handle = fix_item.pop("_handle", None)
-                            payload: dict = {"auto_fix": fix_item}
-                            if handle:
-                                payload["handle"] = handle
-                            await manager.send_to_group(
-                                {"action": "CAD_ACTION", "payload": payload}, "cad"
-                            )
-                            sent += 1
-                        logging.info(
-                            "[WebSocket] CAD_ACTION(수정) 전송: %d건 type=%s",
-                            sent,
-                            (cad_cmd[0] if cad_cmd else {}).get("type"),
-                        )
-
-                    elif isinstance(cad_cmd, dict):
-                        # 신규 생성 명령 — 단일 CAD_ACTION 전송
-                        await manager.send_to_group(
-                            {"action": "CAD_ACTION", "payload": {"auto_fix": cad_cmd}},
-                            "cad",
-                        )
-                        logging.info(
-                            "[WebSocket] CAD_ACTION(생성) 전송: type=%s layer=%s",
-                            cad_cmd.get("type"), cad_cmd.get("new_layer"),
-                        )
-
-                except Exception as _draw_err:
-                    logging.debug("[WebSocket] DrawCommandParser 오류(무시): %s", _draw_err)
+                await stop_chat_task(send_notice=False)
+                chat_task = asyncio.create_task(process_user_chat(data, session_id))
 
             # 3. Ping/Pong keepalive
             elif action == "PING":
@@ -174,8 +212,10 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 await manager.send_to_group(data, "ui")
 
     except WebSocketDisconnect:
+        await stop_chat_task(send_notice=False)
         manager.disconnect(websocket, client_type)
     except Exception as e:
+        await stop_chat_task(send_notice=False)
         print(f"WebSocket Error: {e}")
         manager.disconnect(websocket, client_type)
         try:

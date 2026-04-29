@@ -68,9 +68,11 @@ export default function ChatApp() {
   const [showDomainDropdown, setShowDomainDropdown] = useState(false);
   const [unmappedModalDismissed, setUnmappedModalDismissed] = useState(false);
   const [buttonReviewing, setButtonReviewing] = useState(false);
+  const [chatGenerating, setChatGenerating] = useState(false);
   const [loadingDots, setLoadingDots] = useState("");
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatRequestIdRef = useRef(0);
   const pendingReviewRef = useRef<{
     domain: string;
     mode: "KEC_ONLY" | "HYBRID";
@@ -83,14 +85,9 @@ export default function ChatApp() {
       v.violation.id !== "" &&
       !resolved.has(String(v.violation.id)),
   ).length;
+  const selectedObjectCount = activeObjectIds?.length || 0;
 
   const isApiRegistered = () => localStorage.getItem("skn23_api_key_registered") === "true";
-
-  useEffect(() => {
-    if (violations && violations.length > 0) {
-      setActiveTab("violations");
-    }
-  }, [violations]);
 
   useEffect(() => {
     if (view !== "chat" || activeTab !== "chat") return;
@@ -129,6 +126,7 @@ export default function ChatApp() {
   useEffect(() => {
     if (!reviewing) {
       setButtonReviewing(false);
+      setChatGenerating(false);
     }
   }, [reviewing]);
 
@@ -204,6 +202,10 @@ export default function ChatApp() {
       try {
         const msg = JSON.parse((event as any).data);
         if (msg.action === "OPEN_AGENT") openAgent(msg.payload.agent, msg.payload.dwg);
+        if (msg.action === "DWG_CHANGED") {
+          const nextDwg = String(msg.payload?.dwg || "").trim();
+          if (nextDwg) setDwg(nextDwg);
+        }
         if (msg.action === "MACHINE_INFO" && msg.payload) {
           localStorage.setItem("skn23_machine_id", msg.payload.machine_id || "");
           localStorage.setItem("skn23_hostname", msg.payload.hostname || "");
@@ -291,12 +293,15 @@ export default function ChatApp() {
       }
       if (!txt.trim() || !agent || !isConnected) return;
 
+      const requestId = chatRequestIdRef.current + 1;
+      chatRequestIdRef.current = requestId;
       const messageText = txt;
       
       // 1. 즉각적인 UI 업데이트 (Optimistic Update)
       addMessage({ id: Date.now().toString(), sender: "user", text: messageText, timestamp: new Date().toISOString() });
       setInput("");
       setView("chat");
+      setChatGenerating(true);
 
       // 2. 세션 ID가 없으면 생성 시도
       let sid = sessionId;
@@ -342,6 +347,8 @@ export default function ChatApp() {
         }
       }
 
+      if (chatRequestIdRef.current !== requestId) return;
+
       sendMessage("USER_CHAT", {
         text: txt,
         domain: chatDomain,
@@ -365,6 +372,43 @@ export default function ChatApp() {
   const pushAgent = (txt: string) => {
     addMessage({ id: Date.now().toString(), sender: "agent", text: txt, timestamp: new Date().toISOString() });
   };
+
+  const cancelReview = useCallback(() => {
+    pendingReviewRef.current = null;
+    let cadSid = (cadEvent?.sessionId || "").trim();
+    if (!cadSid) {
+      try {
+        cadSid = (localStorage.getItem(LAST_CAD_SESSION_STORAGE_KEY) || "").trim();
+      } catch {
+        cadSid = "";
+      }
+    }
+    sendMessage("CANCEL_REVIEW", {
+      session_id: sessionId,
+      cad_session_id: cadSid,
+    });
+    setButtonReviewing(false);
+    setAnalyzing(false);
+    addMessage({
+      id: Date.now().toString(),
+      sender: "system",
+      text: "사용자에 의해 분석이 중단되었습니다.",
+      timestamp: new Date().toISOString(),
+    });
+  }, [addMessage, cadEvent?.sessionId, sendMessage, sessionId, setAnalyzing]);
+
+  const cancelChatGeneration = useCallback(() => {
+    chatRequestIdRef.current += 1;
+    sendMessage("CANCEL_CHAT", { session_id: sessionId });
+    setChatGenerating(false);
+    setAnalyzing(false);
+    addMessage({
+      id: Date.now().toString(),
+      sender: "system",
+      text: "에이전트 응답 생성을 중단했습니다.",
+      timestamp: new Date().toISOString(),
+    });
+  }, [addMessage, sendMessage, sessionId, setAnalyzing]);
 
   useEffect(() => {
     if (!cadEvent || !pendingReviewRef.current) return;
@@ -528,25 +572,29 @@ export default function ChatApp() {
     runDrawReviewExtract();
   };
 
+  const getViolationId = (item: any) =>
+    item?.violation?.id != null ? String(item.violation.id) : "";
+
+  const isReviewResultId = (id: string) => /^\d+$/.test(id.trim());
+
   const approve = async (vid: string) => {
     if (!sessionId) return;
     try {
-      const fixIds =
+      const targetIds =
         vid === "ALL"
           ? violations
-            .map((v: any) => (v.violation?.id != null ? String(v.violation.id) : ""))
+            .map(getViolationId)
             .filter(Boolean)
-          : [vid];
+        : [vid];
+      const dbFixIds = targetIds.filter(isReviewResultId);
 
-      await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: fixIds });
+      if (vid === "ALL" && dbFixIds.length > 0) {
+        await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: dbFixIds });
+      }
       sendMessage("APPROVE_FIX", { violation_id: String(vid) });
 
       if (vid === "ALL") {
-        setResolved(
-          new Set(
-            violations.map((v: any) => (v.violation?.id != null ? String(v.violation.id) : "")).filter(Boolean)
-          )
-        );
+        setResolved(new Set(targetIds));
       } else {
         setResolved((p) => new Set([...p, String(vid)]));
       }
@@ -556,18 +604,27 @@ export default function ChatApp() {
     }
   };
 
-  const reject = (vid: string) => {
-    sendMessage("REJECT_FIX", { violation_id: String(vid) });
-    if (vid === "ALL") {
-      setResolved(
-        new Set(
-          violations
-            .map((v: { violation?: { id?: string } }) => (v.violation?.id != null ? String(v.violation.id) : ""))
-            .filter(Boolean)
-        )
-      );
-    } else {
-      setResolved((p) => new Set([...p, String(vid)]));
+  const reject = async (vid: string) => {
+    try {
+      if (vid === "ALL" && sessionId) {
+        await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: [] });
+      }
+
+      sendMessage("REJECT_FIX", { violation_id: String(vid) });
+      if (vid === "ALL") {
+        setResolved(
+          new Set(
+            violations
+              .map(getViolationId)
+              .filter(Boolean)
+          )
+        );
+      } else {
+        setResolved((p) => new Set([...p, String(vid)]));
+      }
+    } catch (error) {
+      console.error("?곸슜 ?쒖븞 臾댁떆 以??ㅻ쪟 諛쒖깮:", error);
+      alert("?쒕쾭??寃곌낵瑜???ν븯??以?臾몄젣媛 諛쒖깮?덉뒿?덈떎.");
     }
   };
 
@@ -719,6 +776,7 @@ export default function ChatApp() {
       {view === "chat" && (
         <div className="flex flex-1 flex-col overflow-hidden">
           <Header
+            agent={agent}
             onShowList={async () => {
               setView("sessions");
               setSessionId("");
@@ -736,30 +794,11 @@ export default function ChatApp() {
             onTabChange={setActiveTab} 
             reviewPendingCount={pendingFixCount} 
             dwg={dwg}
-            rightContent={
-              activeTab === "violations" && pendingFixCount > 0 ? (
-                <>
-                  <button 
-                    onClick={() => reject("ALL")} 
-                    className="text-[10px] px-2 py-1 rounded hover:bg-red-900/30 transition-colors" 
-                    style={{ color: "#fca5a5", border: "1px solid rgba(248,113,113,0.3)" }}
-                  >
-                    전체 무시
-                  </button>
-                  <button 
-                    onClick={() => approve("ALL")} 
-                    className="text-[10px] font-bold px-2.5 py-1 rounded transition-transform active:scale-95" 
-                    style={{ background: C.accent, color: "#fff" }}
-                  >
-                    모두 승인
-                  </button>
-                </>
-              ) : null
-            }
+            rightContent={null}
           />
           <div ref={chatScrollRef} className="flex-1 overflow-y-auto min-h-0 relative">
             {/* CHAT TAB */}
-            <div className={`flex flex-col gap-5 px-4 py-6 max-w-3xl w-full mx-auto ${activeTab !== "chat" ? "hidden" : ""}`}>
+            <div className={`flex flex-col gap-4 px-3.5 py-5 max-w-3xl w-full mx-auto ${activeTab !== "chat" ? "hidden" : ""}`}>
               {pendingFixCount > 0 && (
                 <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 space-y-3 shadow-lg shadow-blue-500/5">
                   <p className="text-sm text-blue-200">
@@ -815,22 +854,27 @@ export default function ChatApp() {
           </div>
           {activeTab === "chat" && (
             <div className="shrink-0" style={{ borderTop: `1px solid ${C.border}` }}>
-              <div className="flex items-center justify-between px-4 py-2 border-b border-slate-800 bg-slate-950/40 backdrop-blur-sm">
+              <div className="flex items-center justify-between px-3 py-1.5 border-b border-slate-800 bg-slate-950/40 backdrop-blur-sm">
                 <div className="flex items-center gap-2">
                   {agent !== "자유질의" && (
                     <button
-                      onClick={() => startReview()}
-                      disabled={reviewing}
-                      className="flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0b4a94] text-white text-sm font-semibold shadow-md hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 transition-all disabled:opacity-50 disabled:pointer-events-none"
+                      onClick={() => {
+                        if (reviewing || buttonReviewing) cancelReview();
+                        else startReview();
+                      }}
+                      disabled={!isConnected}
+                      className="flex h-7 w-20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
                     >
-                      {buttonReviewing ? `분석 중${loadingDots}` : "검토"}
+                      {reviewing || buttonReviewing
+                        ? `분석중${selectedObjectCount > 0 ? `(${selectedObjectCount}개)` : ""}${loadingDots}`
+                        : `검토${selectedObjectCount > 0 ? `(${selectedObjectCount}개)` : ""}`}
                     </button>
                   )}
 
-                  {activeObjectIds.length > 0 && (
-                    <div className="flex items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 py-1.5 animate-in fade-in zoom-in-95 duration-200">
+                  {selectedObjectCount > 0 && (
+                    <div className="flex h-7 items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 animate-in fade-in zoom-in-95 duration-200">
                       <span className="text-[11px] text-blue-300 font-semibold">
-                        {activeObjectIds.length}개 선택됨
+                        {selectedObjectCount}개 선택됨
                       </span>
                       <button
                         onClick={handleClearSelection}
@@ -846,7 +890,7 @@ export default function ChatApp() {
                 <div className="relative">
                   <button
                     onClick={() => setShowDomainDropdown((v) => !v)}
-                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-cyan-400 hover:bg-slate-800/50 rounded-lg transition-all"
+                    className="flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-300 hover:text-cyan-400 hover:bg-slate-800/50 rounded-lg transition-all"
                   >
                     {agent && agent !== "자유질의" ? `${agent}` : "도메인 선택"}
                     <span className="text-[10px] opacity-50">▼</span>
@@ -881,19 +925,10 @@ export default function ChatApp() {
                 setInput={setInput}
                 onKey={onKey}
                 onSend={() => send(input)}
-                onStop={() => {
-                  sendMessage("CANCEL_REVIEW", {});
-                  setAnalyzing(false);
-                  addMessage({
-                    id: Date.now().toString(),
-                    sender: "system",
-                    text: "사용자에 의해 분석이 중단되었습니다.",
-                    timestamp: new Date().toISOString(),
-                  });
-                }}
+                onStop={cancelChatGeneration}
                 placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."}
                 disabled={!isConnected}
-                loading={reviewing}
+                loading={chatGenerating}
               />
             </div>
           )}

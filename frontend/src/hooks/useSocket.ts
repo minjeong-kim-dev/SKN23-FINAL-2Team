@@ -237,6 +237,20 @@ export const useSocket = () => {
           break;
         }
 
+        case "REVIEW_CANCELLED": {
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
+          break;
+        }
+
+        case "CHAT_CANCELLED": {
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
+          break;
+        }
+
         case "ERROR": {
           alert(`서버 에러: ${data.message}`);
           setPipelineProgress(null);

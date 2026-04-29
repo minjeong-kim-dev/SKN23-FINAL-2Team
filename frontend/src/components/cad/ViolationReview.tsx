@@ -223,8 +223,10 @@ export function ViolationPane({
   onReject,
   onZoom,
   onApproveAll,
+  onRejectAll,
 }: any) {
   const [detailEnt, setDetailEnt] = useState<any>(null);
+  const [reviewListMode, setReviewListMode] = useState<"pending" | "completed">("pending");
 
   const { list, groups } = useMemo(() => {
     const rows = (violations || []).map((ent: any, idx: number) => {
@@ -252,6 +254,14 @@ export function ViolationPane({
   }, [violations, resolved]);
 
   const pending = list.filter((x: any) => x.vid && !x.isRes);
+  const completed = list.filter((x: any) => x.isRes);
+  const pendingGroups = groups.filter(([, items]) =>
+    items.some((x: any) => x.vid && !x.isRes)
+  );
+  const completedGroups = groups.filter(([, items]) =>
+    items.every((x: any) => x.isRes)
+  );
+  const visibleGroups = reviewListMode === "completed" ? completedGroups : pendingGroups;
 
   if (!violations || violations.length === 0) {
     return (
@@ -266,6 +276,7 @@ export function ViolationPane({
     major: list.filter((x: any) => x.ent.violation?.severity === "Major").length,
     minor: list.filter((x: any) => x.ent.violation?.severity === "Minor").length,
   };
+  const resolvedCount = completed.length;
 
   return (
     <>
@@ -281,7 +292,7 @@ export function ViolationPane({
       )}
 
       <div
-        className="space-y-4 rounded-2xl p-4"
+        className="space-y-4 p-4"
         style={{
           background: "#07111f",
           border: `1px solid ${C.border}`,
@@ -301,24 +312,30 @@ export function ViolationPane({
           <div className="space-y-2">
             <SummaryRow
               icon={<AlertTriangle className="h-4 w-4" />}
-              title="충돌 감지"
-              desc="덕트와 보가 충돌합니다."
-              value={`${summary.critical || 1}건`}
+              title="중대 위반"
+              desc="즉시 확인이 필요한 항목입니다."
+              value={`${summary.critical}건`}
               color="#ef4444"
+              active={reviewListMode === "pending"}
+              onClick={() => setReviewListMode("pending")}
             />
             <SummaryRow
               icon={<AlertTriangle className="h-4 w-4" />}
-              title="치수 불일치"
-              desc="일부 치수가 기준과 다릅니다."
-              value={`${summary.major || 2}건`}
+              title="주요 위반"
+              desc="검토 후 수정 여부를 판단할 항목입니다."
+              value={`${summary.major}건`}
               color="#f97316"
+              active={reviewListMode === "pending"}
+              onClick={() => setReviewListMode("pending")}
             />
             <SummaryRow
               icon={<Check className="h-4 w-4" />}
-              title="기준 충족"
-              desc="대부분의 항목이 기준을 만족합니다."
-              value="98%"
+              title="경미/처리 완료"
+              desc="승인 또는 무시 처리된 항목입니다."
+              value={`${resolvedCount}건`}
               color="#22d3ee"
+              active={reviewListMode === "completed"}
+              onClick={() => setReviewListMode("completed")}
             />
           </div>
         </section>
@@ -330,12 +347,48 @@ export function ViolationPane({
             border: `1px solid ${C.borderSubtle}`,
           }}
         >
-          <h3 className="mb-3 text-[13px] font-semibold" style={{ color: C.textPrimary }}>
-            수정 제안
-          </h3>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="text-[13px] font-semibold" style={{ color: C.textPrimary }}>
+              {reviewListMode === "completed" ? "처리 완료 항목" : "수정 제안"}
+            </h3>
+            {reviewListMode === "pending" && pending.length > 0 && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onRejectAll}
+                  className="rounded px-2 py-1 text-[10px] transition-colors hover:bg-red-900/30"
+                  style={{ color: "#fca5a5", border: "1px solid rgba(248,113,113,0.3)" }}
+                >
+                  전체 무시
+                </button>
+                <button
+                  type="button"
+                  onClick={onApproveAll}
+                  className="rounded px-2.5 py-1 text-[10px] font-bold text-white transition-transform active:scale-95"
+                  style={{ background: C.accent }}
+                >
+                  모두 승인
+                </button>
+              </div>
+            )}
+          </div>
 
+          {visibleGroups.length === 0 ? (
+            <div
+              className="rounded-lg px-3 py-6 text-center text-[12px]"
+              style={{
+                color: C.textMuted,
+                background: "rgba(2,6,23,0.28)",
+                border: `1px solid ${C.borderSubtle}`,
+              }}
+            >
+              {reviewListMode === "completed"
+                ? "아직 처리 완료된 수정 제안이 없습니다."
+                : "처리할 수정 제안이 없습니다."}
+            </div>
+          ) : (
           <div className="grid gap-3 sm:grid-cols-2">
-            {groups.slice(0, 2).map(([key, items], index) => {
+            {visibleGroups.map(([key, items], index) => {
               const first = items[0];
               const v = first.ent.violation;
               const isResolved = items.every((x: any) => x.isRes);
@@ -350,19 +403,9 @@ export function ViolationPane({
                   style={{
                     background: "rgba(2,6,23,0.42)",
                     border: `1px solid ${C.borderSubtle}`,
-                    opacity: isResolved ? 0.45 : 1,
+                    opacity: 1,
                   }}
                 >
-                  <div
-                    className="mb-3 flex h-16 items-center justify-center rounded-lg text-[11px] font-semibold text-cyan-300"
-                    style={{
-                      background: "rgba(14,165,233,0.06)",
-                      border: `1px solid ${C.accent}33`,
-                    }}
-                  >
-                    {fixLabel || v?.auto_fix?.type || "수정 미리보기"}
-                  </div>
-
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="text-[12px] font-semibold" style={{ color: C.textPrimary }}>
@@ -378,7 +421,20 @@ export function ViolationPane({
                     <Eye className="h-4 w-4 shrink-0 text-blue-400" />
                   </div>
 
-                  {!isResolved && vid && (
+                  {reviewListMode === "completed" ? (
+                    <div className="mt-3 flex justify-end">
+                      <span
+                        className="rounded px-2 py-1 text-[10px] font-semibold"
+                        style={{
+                          color: "#67e8f9",
+                          background: "rgba(34,211,238,0.10)",
+                          border: "1px solid rgba(34,211,238,0.25)",
+                        }}
+                      >
+                        처리 완료
+                      </span>
+                    </div>
+                  ) : !isResolved && vid && (
                     <div className="mt-3 flex justify-end gap-2">
                       <button
                         type="button"
@@ -408,16 +464,8 @@ export function ViolationPane({
               );
             })}
           </div>
-
-          {pending.length > 0 && (
-            <button
-              onClick={onApproveAll}
-              className="mt-4 w-full rounded-xl py-2.5 text-[12px] font-semibold text-white"
-              style={{ background: C.accent }}
-            >
-              모든 제안 적용
-            </button>
           )}
+
         </section>
       </div>
     </>
@@ -430,19 +478,24 @@ function SummaryRow({
   desc,
   value,
   color,
+  active = false,
+  onClick,
 }: {
   icon: React.ReactNode;
   title: string;
   desc: string;
   value: string;
   color: string;
+  active?: boolean;
+  onClick?: () => void;
 }) {
   return (
     <button
+      onClick={onClick}
       className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left transition hover:bg-white/[0.04]"
       style={{
-        background: "rgba(30,41,59,0.58)",
-        border: `1px solid ${C.borderSubtle}`,
+        background: active ? `${color}12` : "rgba(30,41,59,0.58)",
+        border: `1px solid ${active ? `${color}66` : C.borderSubtle}`,
       }}
     >
       <span style={{ color }}>{icon}</span>

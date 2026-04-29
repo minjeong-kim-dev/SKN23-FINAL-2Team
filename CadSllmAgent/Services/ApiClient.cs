@@ -13,6 +13,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
+using System.Threading;
 using System.Collections.Generic;
 using System.Linq;
 using Autodesk.AutoCAD.ApplicationServices;
@@ -56,22 +57,48 @@ namespace CadSllmAgent.Services
 
         /// <summary>엔티티 N개당 1 POST — HTTP/Redis 한도·메모리 보호(전수 도면은 여러 청크로 머지).</summary>
         public const int ExtractionEntityChunkSize = AgentConfig.ExtractionEntityChunkSize;
+        private static CancellationTokenSource? _sendCts;
+
+        public static void CancelCurrentSend()
+        {
+            var cts = _sendCts;
+            if (cts != null && !cts.IsCancellationRequested)
+                cts.Cancel();
+        }
 
         /// <param name="focusDrawing">DWG에서 부분 추출(선택 스냅샷). 있으면 서버가 S3 풀 JSON과 맞춰 <c>context_mode=full_with_focus</c>로 병합·비교.</param>
         public static async Task SendCadDataAsync(CadDrawingData fullDrawing, CadDrawingData? focusDrawing = null, string domainType = "pipe")
         {
-            int n = fullDrawing.Entities?.Count ?? 0;
-            int f = focusDrawing?.EntityCount ?? 0;
-            if (n <= ExtractionEntityChunkSize && f <= ExtractionEntityChunkSize)
+            var previous = _sendCts;
+            previous?.Cancel();
+
+            using var cts = new CancellationTokenSource();
+            _sendCts = cts;
+            try
             {
-                await SendCadDataSinglePostAsync(fullDrawing, focusDrawing, domainType);
-                return;
+                int n = fullDrawing.Entities?.Count ?? 0;
+                int f = focusDrawing?.EntityCount ?? 0;
+                if (n <= ExtractionEntityChunkSize && f <= ExtractionEntityChunkSize)
+                {
+                    await SendCadDataSinglePostAsync(fullDrawing, focusDrawing, domainType, cts.Token);
+                    return;
+                }
+                await SendCadDataChunkedAsync(fullDrawing, focusDrawing, domainType, cts.Token);
             }
-            await SendCadDataChunkedAsync(fullDrawing, focusDrawing, domainType);
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                AcApp.DocumentManager.MdiActiveDocument?.Editor
+                    ?.WriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
+            }
+            finally
+            {
+                if (ReferenceEquals(_sendCts, cts))
+                    _sendCts = null;
+            }
         }
 
         private static async Task SendCadDataChunkedAsync(
-            CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType)
+            CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType, CancellationToken cancellationToken)
         {
             var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
             var activeIds = CadDataExtractor.GetActiveSelectionHandles();
@@ -101,6 +128,7 @@ namespace CadSllmAgent.Services
 
             for (int i = 0; i < total; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var slice = all.Skip(i * ExtractionEntityChunkSize).Take(ExtractionEntityChunkSize).ToList();
                 CadDrawingData part = i == 0
                     ? new CadDrawingData
@@ -152,13 +180,13 @@ namespace CadSllmAgent.Services
                     {
                         int delaySec = 1 << attempt; // 2s, 4s
                         ed?.WriteMessage($"\n[CAD-Agent] 재시도 {attempt}/2 — {delaySec}초 후…");
-                        await Task.Delay(TimeSpan.FromSeconds(delaySec));
+                        await Task.Delay(TimeSpan.FromSeconds(delaySec), cancellationToken);
                     }
 
                     try
                     {
                         var content = new StringContent(json, Encoding.UTF8, "application/json");
-                        var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content);
+                        var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content, cancellationToken);
 
                         if (response.IsSuccessStatusCode)
                         {
@@ -189,6 +217,11 @@ namespace CadSllmAgent.Services
                     }
                     catch (TaskCanceledException)
                     {
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            ed?.WriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
+                            return;
+                        }
                         CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} 시도{attempt + 1} 타임아웃");
                         if (attempt == 2)
                         {
@@ -225,7 +258,7 @@ namespace CadSllmAgent.Services
         }
 
         private static async Task SendCadDataSinglePostAsync(
-            CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType)
+            CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType, CancellationToken cancellationToken)
         {
             var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
 
@@ -259,7 +292,7 @@ namespace CadSllmAgent.Services
 
                 ed?.WriteMessage($"\n[CAD-Agent] AI 서버로 도면 데이터 전송 중... (MachineId: {PluginEntry.MachineId})");
 
-                var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content);
+                var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content, cancellationToken);
 
                 if (response.IsSuccessStatusCode)
                 {
@@ -301,6 +334,10 @@ namespace CadSllmAgent.Services
                     ed?.WriteMessage($"\n[상세 원인]: {errorDetail}");
                     ed?.WriteMessage($"\n[CAD-Agent] 전체 기록: CADAGENTLOG 명령 (로그: {CadDebugLog.GetLogFilePath()})");
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ed?.WriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
             }
             catch (Exception ex)
             {

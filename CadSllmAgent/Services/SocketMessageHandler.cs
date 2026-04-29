@@ -96,6 +96,11 @@ namespace CadSllmAgent.Services
                         HandleCadAction(root, ed);
                         break;
 
+                    case "CANCEL_REVIEW":
+                        ApiClient.CancelCurrentSend();
+                        ed?.WriteMessage("\n[CAD-Agent] 도면 분석 중단 요청을 받았습니다.\n");
+                        break;
+
                     case "PIPELINE_PROGRESS":
                         // WebSocket ui 전용(React 대화창). 명령줄 출력 없음.
                         break;

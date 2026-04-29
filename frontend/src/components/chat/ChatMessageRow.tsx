@@ -154,7 +154,7 @@ function SourceAccordion({ children }: { children: React.ReactNode }) {
 
 function Avatar() {
   return (
-    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-blue-500/30 bg-white shadow-inner overflow-hidden">
+    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-blue-500/30 bg-white shadow-inner overflow-hidden">
       <img src={chatLogo} alt="AI Avatar" className="h-full w-full object-cover" />
     </div>
   );
@@ -201,8 +201,8 @@ export default function ChatMessageRow({ message: m }: { message: Message }) {
 
   if (m.sender === "user") {
     return (
-      <div className="flex w-full flex-col items-end gap-1 px-2">
-        <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-[#e5e5e5] px-4 py-2.5 text-sm font-medium leading-relaxed text-black shadow-md">
+      <div className="flex w-full flex-col items-end gap-1 px-1.5">
+        <div className="max-w-[85%] rounded-xl rounded-tr-sm bg-[#e5e5e5] px-3.5 py-2 text-[13px] font-medium leading-relaxed text-black shadow-md">
           {m.text}
         </div>
         <div className="flex items-center gap-2 pr-1">
@@ -217,11 +217,11 @@ export default function ChatMessageRow({ message: m }: { message: Message }) {
 
   if (m.sender === "agent") {
     return (
-      <div className="flex w-full items-start gap-3 px-2">
+      <div className="flex w-full items-start gap-2.5 px-1.5">
         <Avatar />
         <div className="flex flex-col gap-1 items-start min-w-0 flex-1">
           <ThinkingProcess logs={m.thinkingLogs} time={m.thinkingTime} />
-          <div className="max-w-[92%] sm:max-w-[85%] rounded-2xl rounded-tl-sm border border-slate-700/50 bg-slate-800/80 px-4 py-3 text-sm leading-relaxed text-slate-100 shadow-lg backdrop-blur-sm break-words overflow-hidden">
+          <div className="max-w-[92%] sm:max-w-[85%] rounded-xl rounded-tl-sm border border-slate-700/50 bg-slate-800/80 px-3.5 py-2.5 text-[13px] leading-relaxed text-slate-100 shadow-lg backdrop-blur-sm break-words overflow-hidden">
             <div className="markdown-container prose prose-invert prose-sm max-w-none">
               <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMdComponents as any}>
                 {cleanMarkdown(displayed)}
