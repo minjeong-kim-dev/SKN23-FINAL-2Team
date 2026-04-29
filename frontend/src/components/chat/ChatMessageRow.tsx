@@ -5,6 +5,8 @@ import { C } from "../../constants/theme";
 import { getMessageTimeMs, formatMessageWallTime, formatTimestamp } from "../../utils/formatters";
 import { normalizeChatMarkdown } from "../../utils/normalizeChatMarkdown";
 import type { Message } from "../../store/agentStore";
+import { Bot, Sparkles, Send, List } from "lucide-react";
+import chatLogo from "../../assets/ui/chat_logo.png";
 
 export function CopyBtn({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -75,6 +77,14 @@ export const chatMdComponents = {
   a: ({ children, href }: any) => <a href={href} target="_blank" rel="noopener noreferrer" className="text-blue-400 underline underline-offset-2 hover:text-blue-300 transition-colors">{children}</a>,
 };
 
+function Avatar() {
+  return (
+    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-blue-500/30 bg-white shadow-inner overflow-hidden">
+      <img src={chatLogo} alt="AI Avatar" className="h-full w-full object-cover" />
+    </div>
+  );
+}
+
 export default function ChatMessageRow({ message: m }: { message: Message }) {
   const wall = getMessageTimeMs(m);
   const timeStr = wall != null ? formatMessageWallTime(wall) : null;
@@ -82,30 +92,42 @@ export default function ChatMessageRow({ message: m }: { message: Message }) {
 
   if (m.sender === "user") {
     return (
-      <div className="flex w-full flex-col items-end gap-0.5">
-        <div className="max-w-[min(100%,28rem)] rounded-2xl border border-zinc-700/60 bg-zinc-800/90 px-2.5 py-1.5 text-[12px] leading-relaxed text-gray-100">
+      <div className="flex w-full flex-col items-end gap-1 px-2">
+        <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-[#e5e5e5] px-4 py-2.5 text-sm font-medium leading-relaxed text-black shadow-md">
           {m.text}
         </div>
-        {timeStr && (
-          <span className="pr-0.5 text-[9px] tabular-nums" style={{ color: C.textMuted }}>{timeStr} 보냄</span>
-        )}
+        <div className="flex items-center gap-2 pr-1">
+          <CopyBtn text={m.text} />
+          {timeStr && (
+            <span className="text-[10px] text-slate-500 tabular-nums">{timeStr}</span>
+          )}
+        </div>
       </div>
     );
   }
+
   if (m.sender === "agent") {
     return (
-      <div className="w-full min-w-0 max-w-full space-y-0.5 text-[12px] leading-[1.6] text-gray-200">
-        <div className="[&:empty]:hidden">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMdComponents as any}>
-            {normalizeChatMarkdown(displayed)}
-          </ReactMarkdown>
-          {!done && (
-            <span className="inline-block w-0.5 h-3.5 ml-0.5 bg-zinc-400 align-middle animate-[blink_0.8s_step-end_infinite]" />
-          )}
+      <div className="flex w-full items-start gap-3 px-2">
+        <Avatar />
+        <div className="flex flex-1 flex-col gap-1 items-start">
+          <div className="max-w-[95%] rounded-2xl rounded-tl-sm border border-slate-700/50 bg-slate-800/80 px-4 py-2.5 text-sm leading-relaxed text-slate-100 shadow-md backdrop-blur-sm">
+            <div className="[&:empty]:hidden">
+              <ReactMarkdown remarkPlugins={[remarkGfm]} components={chatMdComponents as any}>
+                {normalizeChatMarkdown(displayed)}
+              </ReactMarkdown>
+              {!done && (
+                <span className="inline-block w-0.5 h-3.5 ml-0.5 bg-sky-400 align-middle animate-[blink_0.8s_step-end_infinite]" />
+              )}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 pl-1">
+            {timeStr && (
+              <span className="text-[10px] text-slate-600 tabular-nums">{timeStr}</span>
+            )}
+            <CopyBtn text={m.text} />
+          </div>
         </div>
-        {done && timeStr && (
-          <p className="pl-0.5 text-[9px] tabular-nums" style={{ color: C.textMuted }}>{timeStr} 수신</p>
-        )}
       </div>
     );
   }

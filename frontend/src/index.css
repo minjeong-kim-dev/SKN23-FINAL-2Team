@@ -62,8 +62,7 @@ body,
 
 /* ── 포커스 링 ────────────────────────────────────────────────────── */
 *:focus-visible {
-  outline: 1px solid rgba(99, 102, 241, 0.5);
-  outline-offset: 1px;
+  outline: none !important;
 }
 
 /* ── 트랜지션 기본값 ──────────────────────────────────────────────── */
@@ -84,4 +83,12 @@ div {
 input:-webkit-autofill {
   -webkit-box-shadow: 0 0 0px 100px #111 inset;
   -webkit-text-fill-color: #e4e4e7;
+}
+/* ── 유틸리티 ──────────────────────────────────────────────────────── */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
