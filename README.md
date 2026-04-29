@@ -44,31 +44,45 @@
     <td style="border: 1px solid #ddd; padding: 8px;">김민정</td>
   </tr>
   <tr style="background-color: #ffffff; font-weight: bold;">
-    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">PM 역할 알아서</span></td>
-    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">역할</span></td>
-    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">역할</span></td>
-    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">역할</span></td>
-    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">역할</span></td>
+    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">PM/AI/BE</span></td>
+    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">APM/AI/BE</span></td>
+    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">AI/BE/FE</span></td>
+    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">AI/BE/FE/Infra</span></td>
+    <td style="border: 1px solid #ddd; padding: 8px; color: #555;"><span style="font-size: 13px; font-weight: bold;">AI/FE</span></td>
   </tr>
   <tr>
     <td style="border: 1px solid #ddd; padding: 12px 10px; color: #555; vertical-align: top;">
           <div style="font-size: 10px; text-align: left; line-height: 1.5;">
+              - 프로젝트 총괄 및 기획<br>
+              - vLLM 추론 엔진 최적화<br>
+              - 소방 에이전트 설계<br>
           </div>
     </td>
     <td style="border: 1px solid #ddd; padding: 12px 10px; color: #555; vertical-align: top;">
           <div style="font-size: 10px; text-align: left; line-height: 1.5;">
+              - 건축 에이전트 설계<br>
+              - Autocad Plugin 설계 및 구현<br>
+              - 프로젝트 산출물 및 문서 총괄
           </div>
     </td>
     <td style="border: 1px solid #ddd; padding: 12px 10px; color: #555; vertical-align: top;">
           <div style="font-size: 10px; text-align: left; line-height: 1.5;">
+              - C# ↔ Python Interop 설계<br>
+              - 전기 에이전트 설계<br>
+              - AutoCAD UI/UX/Plugin 설계 및 구현<br>
           </div>
     </td>
     <td style="border: 1px solid #ddd; padding: 12px 10px; color: #555; vertical-align: top;">
           <div style="font-size: 10px; text-align: left; line-height: 1.5;">
+              - AWS 클라우드 인프라 설계<br>
+              - Docker & AWS 배포<br>
+              - 배관 에이전트 설계
           </div>
     </td>
     <td style="border: 1px solid #ddd; padding: 12px 10px; color: #555; vertical-align: top;">
           <div style="font-size: 10px; text-align: left; line-height: 1.5;">
+              - WEB UI/UX<br>
+              - 소방 에이전트 설계<br>
           </div>
     </td>
   </tr>
@@ -237,6 +251,43 @@ SKN23-FINAL-2TEAM/
 | :---: | :--- |
 | **양창일** | 인프라와 AI의 결합을 통해 실질적인 업무 자동화의 가능성을 보았습니다. |
 | **김다빈** | 복잡한 건축 법규를 코드와 프롬프트로 녹여내는 과정이 매우 도전적이었습니다. |
-| **김지우** | 기술적 구현을 넘어 실제 기업이 돈을 지불할 가치가 있는 솔루션을 고민한 시간이었습니다. |
+| **김지우** | Autocad에 확장프로그램을 추가하는 경험을 통해 개발 역량을 키울 수 있었습니다.|
 | **송주엽** | 도면 객체의 논리적 연결을 구현하며 CAD 데이터의 심오함을 느꼈습니다. |
 | **김민정** | 사용자 경험과 AI의 성능 사이의 균형점을 찾는 소중한 경험이었습니다. |
+
+<br><br>
+
+# 14. How to Run
+
+### ✦ Backend (FastAPI)
+1. Python 3.10+ 환경을 준비합니다.
+2. 가상환경 생성 및 활성화:
+   ```bash
+   python -m venv venv
+   source venv/bin/activate  # Windows: venv\Scripts\activate
+   ```
+3. 필수 패키지 설치:
+   ```bash
+   pip install -r requirements.txt
+   ```
+4. `.env` 파일 설정 (API Key, DB URL 등).
+5. 서버 실행:
+   ```bash
+   uvicorn backend.app:app --reload
+   ```
+
+### ✦ Frontend (React)
+1. Node.js 18+ 환경을 준비합니다.
+2. 의존성 패키지 설치:
+   ```bash
+   cd frontend
+   npm install
+   ```
+3. 개발 서버 실행:
+   ```bash
+   npm run dev
+   ```
+
+### ✦ AutoCAD Plugin (C#)
+1. Visual Studio에서 `CadSllmAgent.sln`을 엽니다.
+2. 빌드 후 AutoCAD에서 `NETLOAD`로 `.dll` 로드.
