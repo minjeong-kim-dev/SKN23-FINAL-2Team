@@ -92,6 +92,38 @@ export const useSocket = () => {
               localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, String(data.session_id));
             } catch { /* noop */ }
           }
+
+          // drawing_id가 있으면 drawing state 초기화
+          const drawingId  = data.payload?.drawing_id;
+          const snapshotId = data.payload?.snapshot_id;
+          if (drawingId) {
+            useAgentStore.getState().setDrawingState({
+              drawingId,
+              status:                 "LATEST",
+              changeMode:             "NONE",
+              dirtyCount:             0,
+              deltaCount:             0,
+              currentSnapshotId:      snapshotId ?? null,
+              canReviewStaleSnapshot: false,
+              lastError:              null,
+            });
+          }
+          break;
+        }
+
+        case "DRAWING_STATE_CHANGED": {
+          const p = data.payload;
+          if (!p) break;
+          useAgentStore.getState().setDrawingState({
+            drawingId:              p.drawing_id      ?? "",
+            status:                 p.status          ?? "LATEST",
+            changeMode:             p.change_mode     ?? "NONE",
+            dirtyCount:             p.dirty_count     ?? 0,
+            deltaCount:             p.delta_count     ?? 0,
+            currentSnapshotId:      p.current_snapshot_id ?? null,
+            canReviewStaleSnapshot: p.can_review_stale_snapshot ?? false,
+            lastError:              p.last_error      ?? null,
+          });
           break;
         }
 
