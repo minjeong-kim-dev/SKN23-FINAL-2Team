@@ -16,6 +16,9 @@ class ElectricViolationType(str, Enum):
     CONDUIT_SIZE_ERROR       = "conduit_size_error"          # 배관 점적률 초과 (전선관 크기)
     GROUNDING_WIRE_ERROR     = "grounding_wire_error"        # 접지선 규격 미달
     OPEN_CIRCUIT_ERROR       = "open_circuit_error"          # 회로 단선 (전선 끊김)
+    DEVICE_NOT_CONNECTED     = "device_not_connected"        # 기기 미연결
+    WRONG_LAYER              = "wrong_layer"                 # 비표준 레이어
+    DUPLICATE_SYMBOL         = "duplicate_symbol"            # 중복 심볼
 
 class RevisionAction(str, Enum):
     CHANGE_CABLE_SIZE        = "change_cable_size"      # 전선 굵기 변경
@@ -25,6 +28,9 @@ class RevisionAction(str, Enum):
     CHANGE_CONDUIT_SIZE      = "change_conduit_size"    # 전선관 크기 변경
     MOVE_ENTITY              = "move_entity"            # 이격거리 확보 위한 이동
     MANUAL_REVIEW            = "manual_review"          # 자동 수정 범위 초과 (수동 검토)
+    CONNECT_DEVICE           = "connect_device"         # 기기 회로 연결
+    FIX_LAYER                = "fix_layer"              # 레이어 표준화
+    CLEANUP_DUPLICATE        = "cleanup_duplicate"      # 중복 심볼 제거
 
 ELEC_SUB_AGENT_TOOLS = [
     {
@@ -86,6 +92,36 @@ ELEC_SUB_AGENT_TOOLS = [
                     }
                 },
                 "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "validate_after_fix",
+            "description": (
+                "수정 액션 적용 후 재검증을 수행합니다. "
+                "updated_entities(수정된 엔티티), original_violations(최초 위반 목록), "
+                "applied_actions(적용된 수정 명령)를 받아 topology + deterministic 검사를 재실행하고 "
+                "resolved/remaining/new_violations를 반환합니다."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "updated_entities": {
+                        "type": "string",
+                        "description": "수정 후 재추출된 엔티티 JSON 문자열",
+                    },
+                    "original_violations": {
+                        "type": "string",
+                        "description": "최초 감지된 위반 목록 JSON 문자열",
+                    },
+                    "applied_actions": {
+                        "type": "string",
+                        "description": "적용된 수정 명령 JSON 문자열",
+                    },
+                },
+                "required": ["updated_entities", "original_violations"],
             },
         },
     },

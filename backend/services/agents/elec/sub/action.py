@@ -7,8 +7,41 @@ Description : 선택된 객체를 전체 도면·법규와 비교 분석해 수�
 
 import json
 import logging
+import re
 from backend.services.llm_service import generate_answer
 from backend.services.agents.elec.sub.review.parser import ParserAgent
+
+# ── 전기 카테고리 분류 패턴 ────────────────────────────────────────────────────
+_CAT_PATTERNS: list[tuple[str, re.Pattern]] = [
+    ("PANEL",   re.compile(r"PANEL|MDP|SDB|분전반|배전반", re.IGNORECASE)),
+    ("BREAKER", re.compile(r"ELB|MCCB|MCB|차단기|BREAKER|NFB", re.IGNORECASE)),
+    ("CABLE",   re.compile(r"Cable_|Wire_|CABLE|전선|배선", re.IGNORECASE)),
+    ("LIGHT",   re.compile(r"E-LIGHT|조명|LAMP|LIGHT|FL|LED|CFL", re.IGNORECASE)),
+    ("SWITCH",  re.compile(r"E-SWITCH|스위치|SW\b|SWITCH", re.IGNORECASE)),
+    ("SOCKET",  re.compile(r"E-OUTLET|E-SOCKET|콘센트|OUTLET|SOCKET|RECEPTACLE", re.IGNORECASE)),
+]
+
+# 카테고리별 검토 규칙 (LLM 프롬프트 주입용)
+_CATEGORY_RULES: dict[str, str] = {
+    "PANEL":   "분전반: 차단기 용량·배선 규격·이격거리(KEC 312.3) 중심 검토",
+    "BREAKER": "차단기: 정격전류·차단용량·트립특성·협조 검토 (KEC 212.5)",
+    "CABLE":   "전선: 굵기(SQ)·허용전류·색상·이격거리·전압강하 검토 (KEC 212.4)",
+    "LIGHT":   "조명: 배치 간격·회로 부하·비상조명 겸용 여부 검토",
+    "SWITCH":  "스위치: 전선 연결·회로 분리·위치 기준 검토",
+    "SOCKET":  "콘센트: 접지 여부·정격전류·방수등급·전선 굵기 검토",
+    "UNKNOWN": "전기 규정 전반 검토",
+}
+
+
+def _classify_elec_category(entity: dict) -> str:
+    """블록명/레이어명 패턴으로 전기 카테고리를 분류한다."""
+    name  = str(entity.get("effective_name") or entity.get("block_name") or entity.get("name") or "")
+    layer = str(entity.get("layer") or "")
+    combined = f"{name} {layer}"
+    for cat, pat in _CAT_PATTERNS:
+        if pat.search(combined):
+            return cat
+    return "UNKNOWN"
 
 # ── 객체 타입별 허용 fix 유형 안내 (LLM 판단 기준) ───────────────────────────
 _TYPE_FIX_GUIDE = """\
@@ -69,7 +102,13 @@ _AUTO_FIX_SCHEMA = """\
     선(Line)      : {"type":"CREATE_ENTITY","new_start":{"x":X1,"y":Y1},"new_end":{"x":X2,"y":Y2},"new_layer":"레이어명"}
     폴리선/사각형  : {"type":"CREATE_ENTITY","new_vertices":[{"x":X,"y":Y,"bulge":0},...(4점)],"new_layer":"레이어명"}
     블록 삽입     : {"type":"CREATE_ENTITY","new_block_name":"블록명","base_x":X,"base_y":Y,"new_layer":"레이어명"}
-  CREATE_TEXT   : {"type":"CREATE_TEXT","new_text":"표기","base_x":X,"base_y":Y,"new_height":글자높이,"new_layer":"레이어명"}"""
+  CREATE_TEXT   : {"type":"CREATE_TEXT","new_text":"표기","base_x":X,"base_y":Y,"new_height":글자높이,"new_layer":"레이어명"}
+
+[전기 특화 액션 — 전기 도면 수정 시 사용]
+  create_wire      : {"type":"create_wire","start_handle":"핸들A","end_handle":"핸들B","wire_size":"2.5SQ","voltage":220}
+  connect_device   : {"type":"connect_device","device_handle":"기기핸들","panel_handle":"분전반핸들","circuit":"L1"}
+  replace_wire_size: {"type":"replace_wire_size","target_handle":"핸들","new_layer":"Cable_4.0SQ"}
+  cleanup_duplicate: {"type":"cleanup_duplicate","keep_handle":"유지핸들","remove_handle":"제거핸들"}"""
 
 
 class ActionAgent:
@@ -106,6 +145,25 @@ class ActionAgent:
                 "message": "수정할 객체를 AutoCAD에서 선택하거나 범위에 포함시킨 후 다시 시도하세요."
             }
 
+        # ── 선택 객체 카테고리 분류 ─────────────────────────────────────────
+        category_map: dict[str, str] = {}
+        for e in selected:
+            h = str(e.get("handle") or "")
+            if h:
+                category_map[h] = _classify_elec_category(e)
+
+        # 주요 카테고리 집합 추출 (중복 제거)
+        categories = set(category_map.values()) - {"UNKNOWN"}
+        category_rules = "\n".join(
+            f"  - {_CATEGORY_RULES.get(c, '')}" for c in sorted(categories)
+        ) or f"  - {_CATEGORY_RULES['UNKNOWN']}"
+
+        logging.info(
+            "[ActionAgent] 카테고리 분류: %s",
+            {c: sum(1 for v in category_map.values() if v == c) for c in set(category_map.values())}
+        )
+        # ──────────────────────────────────────────────────────────────────────
+
         retrieved_laws = context.get("retrieved_laws") or []
         law_text = "\n".join(
             r.get("content", "") or r.get("snippet", "")
@@ -123,6 +181,9 @@ class ActionAgent:
 2. 수정이 불필요한 객체는 fixes에 포함하지 마세요.
 3. auto_fix는 반드시 모든 필수 필드를 포함해야 합니다. 누락 시 수정이 무시됩니다.
 
+[선택 객체 카테고리 — 아래 규칙에 집중하여 검토]
+{category_rules}
+
 {_TYPE_FIX_GUIDE}
 
 {_MOVE_GUIDE}
@@ -132,6 +193,7 @@ class ActionAgent:
 [출력 JSON 스키마]
 {{
   "analysis": "객체별 분석 요약 (한국어, 마크다운 사용 가능)",
+  "selection_category": "주요 카테고리 (PANEL/BREAKER/CABLE/LIGHT/SWITCH/SOCKET/MIXED)",
   "fixes": [
     {{
       "handle":   "원본 handle 값 그대로",
@@ -409,6 +471,41 @@ def _build_modify_auto_fix(parsed: dict) -> dict | None:
         if not tag:
             return None
         return {"type": "ATTRIBUTE", "attribute_tag": tag, "new_value": value}
+
+    # ── 전기 특화 액션 ──────────────────────────────────────────────────────
+    if action_type == "CREATE_WIRE":
+        return {
+            "type":         "create_wire",
+            "start_handle": str(parsed.get("start_handle") or ""),
+            "end_handle":   str(parsed.get("end_handle") or ""),
+            "wire_size":    str(parsed.get("wire_size") or "2.5SQ"),
+            "voltage":      int(_safe_float(parsed.get("voltage", 220))),
+        }
+
+    if action_type == "CONNECT_DEVICE":
+        return {
+            "type":          "connect_device",
+            "device_handle": str(parsed.get("device_handle") or ""),
+            "panel_handle":  str(parsed.get("panel_handle") or ""),
+            "circuit":       str(parsed.get("circuit") or "L1"),
+        }
+
+    if action_type == "REPLACE_WIRE_SIZE":
+        new_layer = str(parsed.get("new_layer") or "").strip()
+        if not new_layer:
+            return None
+        return {
+            "type":          "replace_wire_size",
+            "target_handle": str(parsed.get("target_handle") or ""),
+            "new_layer":     new_layer,
+        }
+
+    if action_type == "CLEANUP_DUPLICATE":
+        return {
+            "type":          "cleanup_duplicate",
+            "keep_handle":   str(parsed.get("keep_handle") or ""),
+            "remove_handle": str(parsed.get("remove_handle") or ""),
+        }
 
     return None
 
