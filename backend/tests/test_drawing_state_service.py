@@ -135,6 +135,10 @@ def test_apply_dirty_batch_no_snapshot_returns_full_resync():
     redis_mock.get    = AsyncMock(side_effect=["0", "0", None, None])  # snapshotId=None
     redis_mock.delete = AsyncMock(return_value=1)
     redis_mock.set    = AsyncMock(return_value=True)
+    pipe_mock = AsyncMock()
+    pipe_mock.set     = MagicMock()
+    pipe_mock.execute = AsyncMock()
+    redis_mock.pipeline = MagicMock(return_value=pipe_mock)
     svc = _make_service(redis_mock)
     batch = DirtyBatchIn(session_id="s1", org_id="o1", modified=["h1", "h2"])
     result = asyncio.run(svc.apply_dirty_batch("drawing-abc", batch))
@@ -144,6 +148,33 @@ def test_apply_dirty_batch_no_snapshot_returns_full_resync():
     assert result.status      == "accepted"
     assert result.current_snapshot_id   is None
     assert result.current_snapshot_path is None
+    # Redis pipeline에 4개 키가 올바르게 저장됐는지 확인
+    set_calls = {c.args[0]: c.args[1] for c in pipe_mock.set.call_args_list}
+    assert set_calls["drawing:drawing-abc:changeMode"]    == "FULL_RESYNC_PENDING"
+    assert set_calls["drawing:drawing-abc:status"]        == "DIRTY"
+    assert set_calls["drawing:drawing-abc:dirtyCount"]    == "2"
+    assert "drawing:drawing-abc:lastUpdatedAt" in set_calls
+
+
+def test_apply_dirty_batch_no_snapshot_path_returns_full_resync():
+    """snapshot_id 있지만 path가 없어도 FULL_RESYNC 반환."""
+    redis_mock = AsyncMock()
+    redis_mock.exists = AsyncMock(return_value=0)
+    redis_mock.sadd   = AsyncMock(return_value=1)
+    redis_mock.expire = AsyncMock(return_value=1)
+    redis_mock.scard  = AsyncMock(side_effect=[2, 0, 0, 0, 0])
+    redis_mock.get    = AsyncMock(side_effect=["0", "0", "snap_abc", None])  # path=None
+    redis_mock.delete = AsyncMock(return_value=1)
+    redis_mock.set    = AsyncMock(return_value=True)
+    pipe_mock = AsyncMock()
+    pipe_mock.set     = MagicMock()
+    pipe_mock.execute = AsyncMock()
+    redis_mock.pipeline = MagicMock(return_value=pipe_mock)
+    svc = _make_service(redis_mock)
+    batch = DirtyBatchIn(session_id="s1", org_id="o1", modified=["h1", "h2"])
+    result = asyncio.run(svc.apply_dirty_batch("drawing-abc", batch))
+    assert result.next_mode == "FULL_RESYNC"
+    assert result.reason    == "NO_SNAPSHOT"
 
 
 def test_start_resync_acquires_lock():

@@ -164,10 +164,12 @@ class DrawingStateService:
         # Issue 5: snapshot 없으면 무조건 FULL_RESYNC 요구
         if not snapshot_id or not snapshot_path:
             now = _utcnow_iso()
-            await self._redis.set(f"drawing:{drawing_id}:changeMode",    "FULL_RESYNC_PENDING", ex=STATUS_TTL)
-            await self._redis.set(f"drawing:{drawing_id}:status",        "DIRTY",              ex=STATUS_TTL)
-            await self._redis.set(f"drawing:{drawing_id}:dirtyCount",    str(dirty_count),     ex=STATUS_TTL)
-            await self._redis.set(f"drawing:{drawing_id}:lastUpdatedAt", now,                  ex=STATUS_TTL)
+            pipe = self._redis.pipeline(transaction=True)
+            pipe.set(f"drawing:{drawing_id}:changeMode",    "FULL_RESYNC_PENDING", ex=STATUS_TTL)
+            pipe.set(f"drawing:{drawing_id}:status",        "DIRTY",              ex=STATUS_TTL)
+            pipe.set(f"drawing:{drawing_id}:dirtyCount",    str(dirty_count),     ex=STATUS_TTL)
+            pipe.set(f"drawing:{drawing_id}:lastUpdatedAt", now,                  ex=STATUS_TTL)
+            await pipe.execute()
             return DirtyBatchResult(
                 status="accepted", next_mode="FULL_RESYNC",
                 dirty_count=dirty_count, threshold=DIRTY_THRESHOLD,
