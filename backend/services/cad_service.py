@@ -293,4 +293,22 @@ class CadDataService:
                 "[CadDataService] extraction staging 삭제 실패 session=%s: %s", session_id, e
             )
 
+    async def save_snapshot_to_s3(
+        self, org_id: str, drawing_id: str, snapshot_id: str, drawing_data: dict
+    ) -> str:
+        """신규 snapshot 경로에 저장. s3_uri 반환."""
+        s3_key = (
+            f"orgs/{org_id}/drawings/{drawing_id}"
+            f"/snapshots/{snapshot_id}/entities.json"
+        )
+        await self.s3_manager.upload_json_async(s3_key, drawing_data)
+        return self.s3_manager.s3_uri_from_key(s3_key)
+
+    async def save_delta_to_s3(
+        self, org_id: str, drawing_id: str, delta_id: str, delta_data: dict
+    ) -> str:
+        s3_key = f"orgs/{org_id}/drawings/{drawing_id}/deltas/{delta_id}.json"
+        await self.s3_manager.upload_json_async(s3_key, delta_data)
+        return self.s3_manager.s3_uri_from_key(s3_key)
+
 cad_service = CadDataService()

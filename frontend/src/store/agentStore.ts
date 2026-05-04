@@ -68,6 +68,26 @@ export interface DomainMismatchInfo {
 /** 'full' = 도면 전체 추출, 'focus' = 선택 객체 부분 추출 */
 export type ExtractionMode = "full" | "focus";
 
+export type DrawingStatus =
+  | "LATEST" | "DIRTY" | "INCREMENTAL_PENDING" | "INCREMENTAL_READY"
+  | "FULL_RESYNC_PENDING" | "FULL_RESYNC_RUNNING" | "RESYNC_FAILED"
+  | "REVIEW_REQUIRED";
+
+export type DrawingChangeMode =
+  | "NONE" | "INCREMENTAL_PENDING" | "INCREMENTAL_READY"
+  | "FULL_RESYNC_PENDING" | "FULL_RESYNC_RUNNING";
+
+export interface DrawingState {
+  drawingId:              string;
+  status:                 DrawingStatus;
+  changeMode:             DrawingChangeMode;
+  dirtyCount:             number;
+  deltaCount:             number;
+  currentSnapshotId:      string | null;
+  canReviewStaleSnapshot: boolean;
+  lastError:              string | null;
+}
+
 interface AgentState {
   messages: Message[];
   isAnalyzing: boolean;
@@ -108,6 +128,9 @@ interface AgentState {
   clearDomainMismatch: () => void;
   clearCadUnmapped: () => void;
   clearResults: () => void;
+  drawingState: DrawingState | null;
+  setDrawingState: (state: DrawingState) => void;
+  clearDrawingState: () => void;
 }
 
 export const useAgentStore = create<AgentState>((set) => ({
@@ -122,6 +145,7 @@ export const useAgentStore = create<AgentState>((set) => ({
   extractionMode: "full",
   cadEvent: null,
   domainMismatch: null,
+  drawingState: null,
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
   setMessages: (msgs) => set({ messages: msgs }),
@@ -192,6 +216,8 @@ export const useAgentStore = create<AgentState>((set) => ({
       progressLine: null,
       progressLogs: [],
     }),
+  setDrawingState: (state) => set({ drawingState: state }),
+  clearDrawingState: () => set({ drawingState: null }),
 }));
 
 export default useAgentStore;

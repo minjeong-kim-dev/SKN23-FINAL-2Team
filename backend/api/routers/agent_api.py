@@ -61,9 +61,52 @@ from backend.services.state_service import (
 )
 from backend.services.evaluation import eval_tracker
 from backend.services.llm_service import generate_answer
+from backend.services.drawing_state_service import DrawingStateService, ConflictError
+from backend.core.redis_client import get_redis_client
+from backend.utils.s3_manager import S3Manager as _S3Manager
 
 router = APIRouter()
 agent_service = AgentService()
+
+
+async def _load_drawing_for_review(
+    drawing_id: str, session_id: str
+) -> tuple[dict | None, bool]:
+    """
+    drawing_id 기반으로 최신 도면 로드. Returns (data, is_blocked).
+    is_blocked=True 이면 FULL_RESYNC 진행 중 → 검토 차단.
+    """
+    try:
+        _s3 = _S3Manager()
+        _dss = DrawingStateService(redis=get_redis_client(), s3=_s3)
+        state = await _dss.get_state(drawing_id)
+
+        if state.change_mode in ("FULL_RESYNC_PENDING", "FULL_RESYNC_RUNNING"):
+            return None, True
+
+        if state.delta_count > 0:
+            try:
+                data = await _dss.load_merged_drawing(drawing_id)
+                return data, False
+            except ConflictError:
+                logging.warning(
+                    "[agent_api] drawing_id=%s ConflictError in _load_drawing_for_review"
+                    " — FULL_RESYNC_PENDING 전환됨",
+                    drawing_id,
+                )
+                return None, True
+
+        if state.current_snapshot_path:
+            data = await _s3.load_json(state.current_snapshot_path)
+            return data, False
+
+    except Exception as _e:
+        logging.warning(
+            "[agent_api] _load_drawing_for_review drawing_id=%s session_id=%s error=%s",
+            drawing_id, session_id, _e,
+        )
+
+    return None, False
 
 
 async def cancel_agent_review(session_id: str) -> None:
@@ -105,6 +148,7 @@ _DOMAIN_KR = {"arch": "건축", "elec": "전기", "fire": "소방", "pipe": "배
 class AgentReviewRequest(BaseModel):
     session_id: str
     cad_cache_id: Optional[str] = None
+    drawing_id: Optional[str] = None    # 신규 추가
     domain: str
     active_object_ids: List[str]
     spec_document_ids: Optional[List[str]] = None
@@ -271,7 +315,16 @@ async def start_agent_review(
         # skip_classification=True 이면 사용자가 이미 확인한 것 → 검사 생략
         if not body.skip_classification:
             try:
-                _cad_data = await cad_service.get_drawing_data(cad_cache_id)
+                _cad_data = None
+                _early_drawing_id = (body.drawing_id or "").strip()
+                if _early_drawing_id:
+                    _early_data, _early_blocked = await _load_drawing_for_review(
+                        _early_drawing_id, cad_cache_id or body.session_id
+                    )
+                    if not _early_blocked and _early_data:
+                        _cad_data = _early_data
+                if not _cad_data:
+                    _cad_data = await cad_service.get_drawing_data(cad_cache_id)
                 _entities = (
                     (_cad_data.get("entities") or _cad_data.get("elements") or [])
                     if _cad_data else []
@@ -326,6 +379,7 @@ async def start_agent_review(
             job_id=job_id,
             cad_cache_id=cad_cache_id,
             skip_classification=body.skip_classification,
+            drawing_id=body.drawing_id or "",
         )
 
         return AgentReviewResponse(
@@ -365,6 +419,7 @@ async def run_agent_background_task(
     job_id: str,
     cad_cache_id: str | None = None,
     skip_classification: bool = False,
+    drawing_id: str = "",
 ):
     async with SessionLocal() as db:
         try:
@@ -412,7 +467,23 @@ async def run_agent_background_task(
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
             cache_key = cad_cache_id or session_id
-            
+
+            drawing_id_req = (drawing_id or "").strip()
+            if drawing_id_req:
+                _loaded, _blocked = await _load_drawing_for_review(drawing_id_req, cache_key)
+                if _blocked:
+                    await manager.send_to_group(
+                        {
+                            "action": "DRAWING_RESYNC",
+                            "session_id": session_id,
+                            "message": "전체 재동기화 진행 중입니다. 완료 후 다시 시도해 주세요.",
+                        },
+                        "ui",
+                    )
+                    return
+                if _loaded:
+                    runtime_drawing_data = _loaded  # payload drawing_data를 최신본으로 override
+
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
             if _is_review_cancelled(session_id):

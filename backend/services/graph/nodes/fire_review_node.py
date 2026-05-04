@@ -67,6 +67,7 @@ async def _classify_intent(user_message: str) -> str:
     action_keywords = (
         "수정", "변경", "옮겨", "이동", "교체", "삭제", "적용",
         "위로", "아래로", "올려", "내려", "좌측", "우측", "왼쪽", "오른쪽",
+        "레이어", "도면층", "바꿔",
         "modify", "move", "delete", "replace", "apply",
     )
     if any(k in msg for k in action_keywords):
@@ -79,7 +80,7 @@ async def _classify_intent(user_message: str) -> str:
         return "fix_suggestion"
 
     review_keywords = (
-        "검토", "리뷰", "위반", "법규", "기준", "점검", "진단",
+        "검토", "리뷰", "위반", "점검", "진단",
         "review", "compliance",
     )
     if any(k in msg for k in review_keywords):
@@ -114,6 +115,20 @@ async def _classify_intent(user_message: str) -> str:
     except Exception:
         pass
     return "answer"
+
+
+_DRAWING_REVIEW_RE = re.compile(
+    r"(검토해|봐줘|이 도면|도면에서|도면 기준|위반 여부|찾아줘)"
+)
+# "확인해줘" 단독은 제외 — "기준에 맞는지 확인해줘"처럼 도면 참조 없는 문장도 매칭되기 때문
+
+
+def _should_override_answer_to_review(message: str, has_drawing: bool) -> bool:
+    """_classify_intent()가 "answer"를 반환한 뒤 보정용으로만 호출한다.
+    도면이 로드된 상태에서 명시적 도면 검토 의도가 있으면 True를 반환한다."""
+    if not has_drawing:
+        return False
+    return bool(_DRAWING_REVIEW_RE.search(message))
 
 
 def _filter_entities_by_selection(drawing_data: dict[str, Any], active_ids: set[str]) -> dict[str, Any]:
@@ -180,19 +195,21 @@ async def _run_fire(state: AgentState, db: AsyncSession) -> AgentState:
     runtime_meta = state.get("runtime_meta") or {}
     session_extra = state.get("session_extra") or {}
     spec_guid = state.get("spec_guid") or runtime_meta.get("spec_guid") or session_extra.get("spec_guid")
-    active_ids = {str(x) for x in (state.get("active_object_ids") or []) if x}
+    active_ids_list = [str(x) for x in (state.get("active_object_ids") or []) if x]
+    active_ids = set(active_ids_list)
     pending_fixes_in = state.get("pending_fixes") or []
     current_drawing_id = state.get("current_drawing_id") or ""
 
     hint = str(state.get("intent_hint") or "").strip()
     intent = "review" if hint == "review" else await _classify_intent(message)
-    if has_drawing and intent == "answer" and re.search(r"(검토|위반|법규|기준|점검)", message):
+    if intent == "answer" and _should_override_answer_to_review(message, has_drawing):
         intent = "review"
 
     context: dict[str, Any] = {
         "org_id": org_id,
         "spec_guid": spec_guid,
         "active_object_ids": active_ids,
+        "active_object_ids_ordered": active_ids_list,
         "retrieved_laws": list(state.get("retrieved_laws") or []),
         "current_drawing_id": current_drawing_id,
         "drawing_loaded": has_drawing,
@@ -307,8 +324,15 @@ async def _format_state(state: AgentState, workflow_results: list[dict[str, Any]
 
         if agent == "query" and isinstance(result, list):
             retrieved_laws = _to_law_references(result)
-            snippets = [str(r.get("content") or "").strip() for r in result if isinstance(r, dict)]
-            final_message = "\n\n".join([s for s in snippets[:3] if s]) or "관련 소방 규정을 찾지 못했습니다."
+            if not result:
+                final_message = (
+                    "관련 소방 법령 근거 문서를 찾지 못했습니다. "
+                    "질문을 좀 더 구체적으로 입력하시거나, "
+                    "NFSC 또는 소방시설법 관련 문서를 업로드해 주세요."
+                )
+            else:
+                snippets = [str(r.get("content") or "").strip() for r in result if isinstance(r, dict)]
+                final_message = "\n\n".join([s for s in snippets[:3] if s])
             current_step = "query_completed"
             response_meta = {"answer_type": "rag_query", "used_rag": bool(result)}
 

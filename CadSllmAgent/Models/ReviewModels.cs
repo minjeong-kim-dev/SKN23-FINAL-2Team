@@ -144,6 +144,14 @@ namespace CadSllmAgent.Models
         /// <summary>변경할 레이어명 (LAYER 타입)</summary>
         [JsonPropertyName("new_layer")]     public string? NewLayer     { get; set; }
 
+        // ── LAYER (bulk) ──────────────────────────────────────────────────────
+        /// <summary>
+        /// LAYER type bulk 변경 시 대상 handle 목록.
+        /// null 또는 비어 있으면 단일 handle 경로(기존 ApplyFix)를 사용한다.
+        /// </summary>
+        [JsonPropertyName("target_handles")]
+        public List<string>? TargetHandles { get; set; }
+
         // ── TEXT_CONTENT ─────────────────────────────────────────────
         /// <summary>새 텍스트 내용 (TEXT_CONTENT 타입)</summary>
         [JsonPropertyName("new_text")]      public string? NewText      { get; set; }

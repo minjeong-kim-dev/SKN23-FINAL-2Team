@@ -23,13 +23,14 @@ _HEAD_DEDUP_TOL_MM = 10.0
 
 # ── 소방 카테고리 추론 패턴 ──────────────────────────────────────────────────
 _FIRE_CAT_MAP: list[tuple[re.Pattern, str]] = [
-    (re.compile(r"SPK|SPRIN|스프링|헤드|HEAD",        re.IGNORECASE), "sprinkler"),
-    (re.compile(r"FDH|DET|감지|DETECT",               re.IGNORECASE), "detector"),
-    (re.compile(r"HYD|소화전|HYDRANT",                re.IGNORECASE), "hydrant"),
-    (re.compile(r"PUMP|펌프|FP-",                     re.IGNORECASE), "pump"),
-    (re.compile(r"ALARM|경보|BELL|SIREN",             re.IGNORECASE), "alarm"),
-    (re.compile(r"PANEL|패널|제어반|CTRL|CONTROL",    re.IGNORECASE), "panel"),
-    (re.compile(r"PIPE|배관|MAIN|BRANCH|RISER",       re.IGNORECASE), "pipe"),
+    (re.compile(r"SPK|SPRIN|스프링|헤드|HEAD",           re.IGNORECASE), "sprinkler"),
+    (re.compile(r"FDH|DET|감지|DETECT",                  re.IGNORECASE), "detector"),
+    (re.compile(r"HYD|소화전|HYDRANT",                   re.IGNORECASE), "hydrant"),
+    (re.compile(r"EXTING|소화기|EXTINGUISH",               re.IGNORECASE), "extinguisher"),
+    (re.compile(r"PUMP|펌프|FP-",                        re.IGNORECASE), "pump"),
+    (re.compile(r"ALARM|경보|BELL|SIREN",                re.IGNORECASE), "alarm"),
+    (re.compile(r"PANEL|패널|제어반|CTRL|CONTROL",       re.IGNORECASE), "panel"),
+    (re.compile(r"PIPE|배관|MAIN|BRANCH|RISER",          re.IGNORECASE), "pipe"),
 ]
 _ARCH_LAYER_RE = re.compile(
     r"건축|ARCH|A[-_]|WALL|DOOR|WINDOW|ROOM|GRID|치수|벽|문|창",
@@ -38,13 +39,14 @@ _ARCH_LAYER_RE = re.compile(
 _FIRE_SIGNAL_RE = re.compile(
     r"소방|FIRE|SP[-_]?|SPK|SPRIN|스프링|헤드|HEAD|"
     r"FDH|DET|감지|HYD|소화전|PUMP|펌프|FP[-_]|ALARM|경보|"
-    r"PANEL|제어반|PIPE|배관|MAIN|BRANCH|RISER",
+    r"PANEL|제어반|PIPE|배관|MAIN|BRANCH|RISER|"
+    r"EXTING|소화기|EXTINGUISH",
     re.IGNORECASE,
 )
 
 
-def _infer_fire_category(layer: str, raw_type: str, block_name: str = "") -> str:
-    text = f"{layer} {raw_type} {block_name}"
+def _infer_fire_category(layer: str, raw_type: str, block_name: str = "", resolved_type: str = "") -> str:
+    text = f"{layer} {raw_type} {block_name} {resolved_type}"
     for pattern, category in _FIRE_CAT_MAP:
         if pattern.search(text):
             return category
@@ -226,7 +228,7 @@ class ParserAgent:
                 or entity_type_map.get(raw_type.upper())
                 or raw_type
             )
-            fire_category = _infer_fire_category(layer, raw_type, block_name)
+            fire_category = _infer_fire_category(layer, raw_type, block_name, resolved_type)
             attr_text = " ".join(str(v or "") for v in attrs.values()) if isinstance(attrs, dict) else ""
             if fire_category == "unknown" and _is_arch_only_layer(
                 layer,
@@ -275,9 +277,10 @@ class ParserAgent:
         return {
             "elements": elements,
             "fire_topology": {
-                "sprinkler": _compute_nearest_distances(elements, "sprinkler", 2300.0),
-                "detector":  _compute_nearest_distances(elements, "detector",  4500.0),
-                "hydrant":   _compute_nearest_distances(elements, "hydrant",  25000.0),
+                "sprinkler":    _compute_nearest_distances(elements, "sprinkler",    2300.0),
+                "detector":     _compute_nearest_distances(elements, "detector",     4500.0),
+                "hydrant":      _compute_nearest_distances(elements, "hydrant",     25000.0),
+                "extinguisher": _compute_nearest_distances(elements, "extinguisher", 20000.0),
             },
         }
 
