@@ -77,7 +77,8 @@ async def _load_drawing_for_review(
     is_blocked=True 이면 FULL_RESYNC 진행 중 → 검토 차단.
     """
     try:
-        _dss = DrawingStateService(redis=get_redis_client(), s3=_S3Manager())
+        _s3 = _S3Manager()
+        _dss = DrawingStateService(redis=get_redis_client(), s3=_s3)
         state = await _dss.get_state(drawing_id)
 
         if state.change_mode in ("FULL_RESYNC_PENDING", "FULL_RESYNC_RUNNING"):
@@ -96,11 +97,14 @@ async def _load_drawing_for_review(
                 return None, True
 
         if state.current_snapshot_path:
-            data = await _S3Manager().load_json(state.current_snapshot_path)
+            data = await _s3.load_json(state.current_snapshot_path)
             return data, False
 
     except Exception as _e:
-        logging.warning("[agent_api] _load_drawing_for_review drawing_id=%s error=%s", drawing_id, _e)
+        logging.warning(
+            "[agent_api] _load_drawing_for_review drawing_id=%s session_id=%s error=%s",
+            drawing_id, session_id, _e,
+        )
 
     return None, False
 
