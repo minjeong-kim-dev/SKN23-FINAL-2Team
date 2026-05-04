@@ -459,3 +459,18 @@ def test_presign_snapshot_stores_pending_key():
     pending_keys = [k for k in set_keys if "pending_key" in k]
     assert len(pending_keys) == 1
     assert result.resource_id in pending_keys[0]
+
+
+def test_presign_delta_stores_pending_key():
+    """presign_delta_upload가 Redis에 pending key를 저장한다."""
+    redis_mock = AsyncMock()
+    redis_mock.set = AsyncMock(return_value=True)
+    s3_mock = MagicMock()
+    s3_mock.generate_presigned_put_url = MagicMock(return_value="https://s3.example.com/up")
+    s3_mock.s3_uri_from_key = MagicMock(return_value="s3://bucket/key")
+    svc = _make_service(redis_mock, s3_mock)
+    result = asyncio.run(svc.presign_delta_upload("d1", "o1"))
+    set_keys = [c.args[0] for c in redis_mock.set.call_args_list]
+    pending_keys = [k for k in set_keys if "pending_key" in k]
+    assert len(pending_keys) == 1
+    assert result.resource_id in pending_keys[0]

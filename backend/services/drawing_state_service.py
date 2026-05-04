@@ -17,7 +17,7 @@ RESYNC_LOCK_TTL       = int(os.getenv("RESYNC_LOCK_TTL", "300"))
 SNAPSHOT_TTL          = 60 * 60 * 24 * 90   # 90일
 STATUS_TTL            = 60 * 60 * 24 * 7    # 7일
 DIRTY_SET_TTL         = 60 * 60 * 24        # 24시간
-PENDING_TTL           = 60 * 60             # 1시간
+PENDING_TTL           = 900                 # presign URL TTL (15분)
 
 
 def _utcnow_iso() -> str:
@@ -253,7 +253,7 @@ class DrawingStateService:
         s3_uri     = self._s3.s3_uri_from_key(s3_key)
         upload_url = self._s3.generate_presigned_put_url(s3_key, 900)
         await self._redis.set(
-            f"drawing:{drawing_id}:pending_key:{snapshot_id}", s3_key, ex=900
+            f"drawing:{drawing_id}:pending_key:{snapshot_id}", s3_key, ex=PENDING_TTL
         )
         return PresignResult(
             resource_id=snapshot_id, s3_key=s3_key, s3_uri=s3_uri,
@@ -271,7 +271,7 @@ class DrawingStateService:
         s3_uri     = self._s3.s3_uri_from_key(s3_key)
         upload_url = self._s3.generate_presigned_put_url(s3_key, 900)
         await self._redis.set(
-            f"drawing:{drawing_id}:pending_key:{delta_id}", s3_key, ex=900
+            f"drawing:{drawing_id}:pending_key:{delta_id}", s3_key, ex=PENDING_TTL
         )
         return PresignResult(
             resource_id=delta_id, s3_key=s3_key, s3_uri=s3_uri,
