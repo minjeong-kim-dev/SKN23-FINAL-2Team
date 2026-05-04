@@ -266,6 +266,42 @@ def test_commit_delta_rejects_base_snapshot_mismatch():
         ))
 
 
+# ── Task 2 (Issue 7) 테스트 ─────────────────────────────────────────────────────
+
+def test_commit_delta_dirty_threshold_triggers_full_resync_pending():
+    """delta commit 후 dirty_count >= DIRTY_THRESHOLD면 changeMode=FULL_RESYNC_PENDING."""
+    redis_mock = AsyncMock()
+    # get 호출 순서: (1) currentSnapshotId, (2) pending_key (Task 3 추가 예정 → 여기선 None)
+    redis_mock.get     = AsyncMock(side_effect=["snap_current", None])
+    redis_mock.rpush   = AsyncMock(return_value=1)
+    redis_mock.expire  = AsyncMock(return_value=1)
+    redis_mock.incr    = AsyncMock(return_value=1)      # new_delta_count = 1
+    redis_mock.incrby  = AsyncMock(return_value=1024)   # new_delta_size  = 1024
+    redis_mock.set     = AsyncMock(return_value=True)
+    redis_mock.delete  = AsyncMock(return_value=1)
+    redis_mock.srem    = AsyncMock(return_value=1)
+    # dirty_count > DIRTY_THRESHOLD (500)
+    redis_mock.scard   = AsyncMock(side_effect=[DIRTY_THRESHOLD + 1, 0, 0, 0, 0])
+    pipe_mock = AsyncMock()
+    pipe_mock.set     = MagicMock()
+    pipe_mock.execute = AsyncMock()
+    redis_mock.pipeline = MagicMock(return_value=pipe_mock)
+
+    s3_mock = MagicMock()
+    s3_mock.head_object_size = MagicMock(return_value=1024)
+
+    svc = _make_service(redis_mock, s3_mock)
+    asyncio.run(svc.commit_delta(
+        drawing_id="d1", delta_id="delta_x",
+        s3_key="orgs/o1/drawings/d1/deltas/delta_x.json",
+        s3_uri="s3://bucket/orgs/o1/drawings/d1/deltas/delta_x.json",
+        delta_size=1024, base_snapshot_id="snap_current",
+        changed_handles=ChangedHandles(),
+    ))
+    set_calls = {c.args[0]: c.args[1] for c in pipe_mock.set.call_args_list}
+    assert set_calls.get("drawing:d1:changeMode") == "FULL_RESYNC_PENDING"
+
+
 # ── Task 6 테스트 ──────────────────────────────────────────────────────────────
 
 SNAPSHOT = {

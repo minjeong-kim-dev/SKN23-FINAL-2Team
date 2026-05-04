@@ -378,9 +378,13 @@ class DrawingStateService:
         _, compaction_reason = self._decide_next_mode(
             dirty_count, new_delta_count, new_delta_size
         )
-        if compaction_reason in ("DELTA_COUNT_EXCEEDED", "DELTA_SIZE_EXCEEDED"):
-            status     = "DIRTY"
+        if compaction_reason is not None:
+            status      = "DIRTY"
             change_mode = "FULL_RESYNC_PENDING"
+            log.info(
+                "[DrawingStateService] compaction triggered drawing=%s reason=%s",
+                drawing_id, compaction_reason,
+            )
         else:
             change_mode = "INCREMENTAL_READY"
 
