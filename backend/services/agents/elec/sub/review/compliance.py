@@ -3,7 +3,6 @@ File    : backend/services/agents/electric/sub/review/compliance.py
 Author  : 김지우
 Date    : 2026-04-23
 Description : 전기 시방서 기반 설비 배치 정합성 검증 에이전트 (RAG + LLM)
-              [환각 방지] 엄격한 8계명 및 proposed_action (Auto-Fix) 스키마 적용
 """
 
 import asyncio

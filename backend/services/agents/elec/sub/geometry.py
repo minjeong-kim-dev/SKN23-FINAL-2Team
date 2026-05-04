@@ -59,6 +59,49 @@ def _is_overlap(a: tuple, b: tuple) -> bool:
     return _sep(a, b) == 0.0
 
 
+def calc_clearance_move_vector(
+    target_bbox: tuple,
+    ref_bbox: tuple,
+    current_sep_mm: float,
+    required_sep_mm: float,
+) -> tuple[float, float]:
+    """
+    이격거리 위반 시 target 객체를 ref 객체에서 밀어낼 이동 벡터를 계산한다.
+
+    Args:
+        target_bbox    : (x1, y1, x2, y2) — 이동할 객체 bbox
+        ref_bbox       : (x1, y1, x2, y2) — 기준 객체 bbox
+        current_sep_mm : 현재 이격 거리 (mm)
+        required_sep_mm: 목표 이격 거리 (mm)
+
+    Returns:
+        (delta_x, delta_y) — target 객체에 적용할 이동 벡터 (mm)
+    """
+    # 두 객체 중심 계산
+    tx = (target_bbox[0] + target_bbox[2]) / 2.0
+    ty = (target_bbox[1] + target_bbox[3]) / 2.0
+    rx = (ref_bbox[0] + ref_bbox[2]) / 2.0
+    ry = (ref_bbox[1] + ref_bbox[3]) / 2.0
+
+    # target → ref 방향 벡터 (target이 ref에서 멀어져야 하므로 반대 방향)
+    ddx, ddy = tx - rx, ty - ry
+    dist = math.hypot(ddx, ddy)
+
+    # 이미 충분히 이격된 경우 이동 불필요
+    if current_sep_mm >= required_sep_mm:
+        return (0.0, 0.0)
+
+    move_amount = required_sep_mm - current_sep_mm
+
+    if dist < 1e-6:
+        # 중심이 완전히 겹칠 때는 오른쪽으로 밀어냄
+        return (round(move_amount, 2), 0.0)
+
+    # 단위 방향 벡터 (ref → target 방향)
+    ux, uy = ddx / dist, ddy / dist
+    return (round(ux * move_amount, 2), round(uy * move_amount, 2))
+
+
 def _pt(d: dict, *keys):
     for k in keys:
         p = d.get(k)

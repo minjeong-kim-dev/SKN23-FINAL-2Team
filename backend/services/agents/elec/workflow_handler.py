@@ -40,7 +40,7 @@ from backend.services.agents.elec.sub.review.revision import RevisionAgent
 from backend.services.agents.elec.sub.action import ActionAgent
 from backend.services.agents.elec.sub.topology import ElecTopologyBuilder
 from backend.services.agents.elec.sub.geometry import ElecGeometryPreprocessor
-from backend.services.agents.elec.sub.elec_attr_extractor import inject_elec_attrs_from_mapping
+from backend.services.agents.elec.sub.elec_attr_extractor import inject_elec_data
 
 # ── KEC 폴백 ─────────────────────────────────────────────────────────────────
 _KEC_FALLBACK_SPEC = """\
@@ -155,17 +155,20 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 )
             # ────────────────────────────────────────────────────────────────────
 
-            # ── [핵심] 텍스트 기반 전기 속성 추출 → 블록에 주입 ──────────────────
+            # ── [핵심] 텍스트 기반 전기 속성 추출 + 전기 설비 분류 주입 ──────────────────
             # 도면 블록에 ATTDEF(속성 정의)가 없는 경우, 매핑된 텍스트 라벨에서
             # 전압, 위상, 주파수, 전선 굵기 등을 정규식으로 추출하여 주입한다.
+            # 또한 effective_name / block_name / layer 기반으로 LIGHT, SWITCH, SOCKET,
+            # PANEL, BREAKER, CABLE 등의 category를 주입한다.
+            # category가 주입되어야 이후 topology의 connected_devices가 정확하게 채워진다.
             extracted_attrs: dict = {}
             if obj_mapping:
-                extracted_attrs = inject_elec_attrs_from_mapping(elements, obj_mapping)
+                extracted_attrs = inject_elec_data(elements, obj_mapping)
                 if extracted_attrs:
                     parsed["elec_extracted_attrs"] = extracted_attrs
                     _save_debug("debug_extracted_attrs.json", extracted_attrs)
                     logging.info(
-                        "[ElecWorkflow] 텍스트 기반 전기 속성 추출: %d개 블록에 속성 주입",
+                        "[ElecWorkflow] 전기 속성 추출 및 설비 분류 주입 완료: %d개 블록",
                         len(extracted_attrs),
                     )
             # ─────────────────────────────────────────────────────────────────────
@@ -320,6 +323,11 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             logging.info("[ElecDebug] call_action_agent fixes=%d", len(fixes))
             return {"agent": "action", "result": result}
 
+        # ── validate_after_fix ────────────────────────────────────────────────
+        if func_name == "validate_after_fix":
+            result = await self._validate_after_fix(args, context)
+            return {"agent": "validate", "result": result}
+
         # ── get_cad_entity_info ───────────────────────────────────────────────
         if func_name == "get_cad_entity_info":
             from backend.services.agents.common.tools.common_tools import get_cad_entity_info_tool
@@ -330,3 +338,125 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             return {"agent": "cad_info", "result": result_str}
 
         return None
+
+    async def _validate_after_fix(self, args: dict, context: dict) -> dict:
+        """
+        수정 액션 적용 후 재검증 루프.
+
+        입력 (args):
+          updated_entities     : 수정 후 재추출된 엔티티 JSON 문자열 또는 리스트
+          original_violations  : 최초 감지된 위반 목록
+          applied_actions      : 적용된 수정 명령 (중복 방지용)
+
+        반환:
+          resolved             : 전체 위반 해결 여부
+          remaining_violations : 미해결 위반 목록
+          new_violations       : 수정으로 인해 새로 발생한 위반 목록
+          re_fix_required      : 추가 수정 필요 여부
+          summary              : 통계 요약
+        """
+        from backend.services.agents.elec.sub.deterministic_checker import run_deterministic_checks
+
+        _MAX_RETRY = 3
+
+        # 엔티티 파싱
+        raw = args.get("updated_entities") or context.get("raw_layout_data") or "[]"
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                raw = []
+        if isinstance(raw, dict):
+            raw = raw.get("elements") or raw.get("entities") or []
+        updated_elements: list[dict] = [e for e in (raw or []) if isinstance(e, dict)]
+
+        # 원본 위반 목록
+        original_violations = args.get("original_violations") or []
+        if isinstance(original_violations, str):
+            try:
+                original_violations = json.loads(original_violations)
+            except (json.JSONDecodeError, TypeError):
+                original_violations = []
+
+        # 적용된 액션 (중복 방지용 키 집합)
+        applied_actions = args.get("applied_actions") or []
+        if isinstance(applied_actions, str):
+            try:
+                applied_actions = json.loads(applied_actions)
+            except (json.JSONDecodeError, TypeError):
+                applied_actions = []
+        applied_keys = {
+            (str(a.get("handle") or a.get("target_handle") or ""), str(a.get("type") or a.get("action") or ""))
+            for a in (applied_actions if isinstance(applied_actions, list) else [])
+        }
+
+        if not updated_elements:
+            return {
+                "resolved":              False,
+                "remaining_violations":  original_violations,
+                "new_violations":        [],
+                "re_fix_required":       bool(original_violations),
+                "validation_source":     None,
+                "requires_updated_extract": True,
+                "summary": {
+                    "error": (
+                        "updated_entities 없음 — AutoCAD 적용 후 C# 플러그인이 "
+                        "재추출한 엔티티를 전달해야 재검증 가능"
+                    )
+                },
+            }
+
+        # topology + deterministic 재실행
+        try:
+            topology, _ = await asyncio.gather(
+                asyncio.to_thread(self.topology_builder.build, updated_elements),
+                asyncio.to_thread(self.geometry_proc.process, updated_elements),
+            )
+        except Exception as exc:
+            logging.error("[ValidateAfterFix] topology/geometry 재실행 실패: %s", exc)
+            topology = {}
+
+        new_det_violations = run_deterministic_checks(updated_elements, {}, topology)
+
+        # 원본 위반의 (object_id, violation_type) 키 집합
+        original_keys = {
+            (str(v.get("object_id") or v.get("equipment_id") or ""), str(v.get("violation_type") or ""))
+            for v in original_violations
+        }
+        new_keys = {
+            (str(v.get("object_id") or ""), str(v.get("violation_type") or ""))
+            for v in new_det_violations
+        }
+
+        remaining = [
+            v for v in new_det_violations
+            if (str(v.get("object_id") or ""), str(v.get("violation_type") or "")) in original_keys
+        ]
+        new_violations = [
+            v for v in new_det_violations
+            if (str(v.get("object_id") or ""), str(v.get("violation_type") or "")) not in original_keys
+        ]
+        resolved_count = len(original_keys) - len(remaining)
+
+        re_fix_required = bool(remaining or new_violations)
+
+        logging.info(
+            "[ValidateAfterFix] 원본위반=%d 해결=%d 잔여=%d 신규=%d re_fix=%s",
+            len(original_violations), resolved_count, len(remaining), len(new_violations), re_fix_required,
+        )
+
+        return {
+            "resolved":                 not re_fix_required,
+            "remaining_violations":     remaining,
+            "new_violations":           new_violations,
+            "re_fix_required":          re_fix_required,
+            "max_retry":                _MAX_RETRY,
+            "validation_source":        "updated_autocad_snapshot",
+            "requires_updated_extract": True,
+            "summary": {
+                "original_count":  len(original_violations),
+                "resolved_count":  resolved_count,
+                "remaining_count": len(remaining),
+                "new_count":       len(new_violations),
+            },
+        }
