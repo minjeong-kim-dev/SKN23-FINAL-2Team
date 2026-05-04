@@ -648,7 +648,8 @@ namespace CadSllmAgent.Extraction
 
         private static void FillBlock(Transaction tr, CadEntity c, BlockReference bref)
         {
-            c.BlockName = bref.Name;
+            c.BlockName    = bref.Name;
+            c.EffectiveName = GetEffectiveBlockName(tr, bref); // 동적 블록 *U123 에서 실제 이름 복원
             c.InsertPoint = new CadPoint
             {
                 X = Math.Round(bref.Position.X, 4),
@@ -659,6 +660,39 @@ namespace CadSllmAgent.Extraction
             c.ScaleY = Math.Round(bref.ScaleFactors.Y, 6);
             c.ScaleZ = Math.Round(bref.ScaleFactors.Z, 6);
             c.Attributes = ExtractAttributes(tr, bref);
+        }
+
+        /// <summary>
+        /// 동적 블록(Dynamic Block)의 실제 이름을 반환합니다.
+        /// bref.Name이 *U123인 경우 DynamicBlockTableRecord를 통해 원본 블록명(E-LIGHT-LED 등)을 얻습니다.
+        /// 일반 블록이거나 실패 시 bref.Name을 그대로 반환합니다.
+        /// </summary>
+        private static string GetEffectiveBlockName(Transaction tr, BlockReference bref)
+        {
+            try
+            {
+                if (bref.IsDynamicBlock)
+                {
+                    var dynBtr = tr.GetObject(
+                        bref.DynamicBlockTableRecord,
+                        OpenMode.ForRead
+                    ) as BlockTableRecord;
+
+                    if (dynBtr != null && !string.IsNullOrWhiteSpace(dynBtr.Name))
+                        return dynBtr.Name;
+                }
+
+                var btr = tr.GetObject(
+                    bref.BlockTableRecord,
+                    OpenMode.ForRead
+                ) as BlockTableRecord;
+
+                return btr?.Name ?? bref.Name;
+            }
+            catch
+            {
+                return bref.Name; // 에러 시 원시명 폔백
+            }
         }
 
         private static void FillMText(CadEntity c, MText mt)
