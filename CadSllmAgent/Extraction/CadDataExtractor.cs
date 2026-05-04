@@ -494,6 +494,19 @@ namespace CadSllmAgent.Extraction
             return result;
         }
 
+        /// <summary>전체 추출 (DrawingRevisionTracker 용 wrapper)</summary>
+        public static CadDrawingData ExtractFull(Document doc) => Extract();
+
+        /// <summary>지정된 handle 집합에 해당하는 엔티티만 추출</summary>
+        public static List<CadEntity> ExtractByHandles(Document doc, HashSet<string> handles)
+        {
+            if (handles.Count == 0) return new List<CadEntity>();
+            var full = Extract();
+            return (full.Entities ?? new List<CadEntity>())
+                .Where(e => !string.IsNullOrEmpty(e.Handle) && handles.Contains(e.Handle))
+                .ToList();
+        }
+
         public static string ToJson(CadDrawingData data) =>
             JsonSerializer.Serialize(data, new JsonSerializerOptions
             {

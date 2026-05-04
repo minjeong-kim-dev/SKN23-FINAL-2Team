@@ -142,7 +142,8 @@ namespace CadSllmAgent.Review
             foreach (ObjectId id in btr)
             {
                 var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                if (ent == null || ent.Layer != ReviewLayer) continue;
+                if (ent == null) continue;
+                if (ent.Layer != ReviewLayer && ent.Layer != ReviewLayerLow) continue;
 
                 var xd = ent.GetXDataForApplication(XDataApp);
                 if (xd == null) continue;

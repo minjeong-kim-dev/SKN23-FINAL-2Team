@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from backend.services import vector_service
-from backend.models.schema import DocumentChunk, TempDocumentChunk
+from backend.models.schema import TempDocumentChunk
 
 log = logging.getLogger(__name__)
 
@@ -57,8 +57,9 @@ class FireRagEngine:
         extra_queries: list[str] | None = None,
         candidate_limit: int = _CANDIDATE_PER_QUERY,
         final_limit: int = 8,
+        include_default_queries: bool = True,
     ) -> list[dict]:
-        queries = self._build_queries(main_query, extra_queries)
+        queries = self._build_queries(main_query, extra_queries, include_default_queries)
         log.info("[FireRagEngine] queries=%d개, final_limit=%d", len(queries), final_limit)
 
         tasks = [
@@ -81,8 +82,14 @@ class FireRagEngine:
         log.info("[FireRagEngine] Reranker 완료, 최종 %d개 반환", len(reranked))
         return [self._to_dict(chunk) for chunk in reranked]
 
-    def _build_queries(self, main_query: str, extra_queries: list[str] | None) -> list[str]:
-        all_queries = [main_query] + FIRE_SUB_QUERIES + (extra_queries or [])
+    def _build_queries(
+        self,
+        main_query: str,
+        extra_queries: list[str] | None,
+        include_default_queries: bool,
+    ) -> list[str]:
+        sub = FIRE_SUB_QUERIES if include_default_queries else []
+        all_queries = [main_query] + sub + (extra_queries or [])
         seen: set[str] = set()
         unique = []
         for q in all_queries:

@@ -82,6 +82,71 @@ namespace CadSllmAgent.Review
         }
 
         /// <summary>
+        /// fix.TargetHandles 전체를 단일 Transaction으로 같은 레이어로 변경한다.
+        /// 성공 handle과 실패 handle 목록을 반환. 기존 단일 ApplyFix() 경로는 유지된다.
+        /// </summary>
+        public static (List<string> successHandles, List<string> failedHandles) ApplyBulkLayerFix(
+            AutoFix fix, Document doc)
+        {
+            var success = new List<string>();
+            var failed  = new List<string>();
+
+            if (string.IsNullOrWhiteSpace(fix.NewLayer)
+                || fix.TargetHandles == null || fix.TargetHandles.Count == 0)
+                return (success, failed);
+
+            var distinctHandles = fix.TargetHandles
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            using var lockDoc = doc.LockDocument();
+            using var tr = doc.Database.TransactionManager.StartTransaction();
+            try
+            {
+                EnsureLayerExists(doc.Database, tr, fix.NewLayer);
+
+                foreach (var handleStr in distinctHandles)
+                {
+                    if (!TryGetObjectId(doc.Database, handleStr, out ObjectId objId))
+                    {
+                        failed.Add(handleStr);
+                        doc.Editor?.WriteMessage(
+                            $"\n[DrawingPatcher] BulkLayer: handle {handleStr} 미발견\n");
+                        continue;
+                    }
+                    try
+                    {
+                        if (tr.GetObject(objId, OpenMode.ForWrite) is Entity ent)
+                        {
+                            ent.Layer = fix.NewLayer;
+                            success.Add(handleStr);
+                        }
+                        else
+                            failed.Add(handleStr);
+                    }
+                    catch (Exception ex)
+                    {
+                        failed.Add(handleStr);
+                        doc.Editor?.WriteMessage(
+                            $"\n[DrawingPatcher] BulkLayer: {handleStr} 수정 실패: {ex.Message}\n");
+                    }
+                }
+                tr.Commit();
+                doc.Editor?.WriteMessage(
+                    $"\n[DrawingPatcher] BulkLayer 완료: 성공 {success.Count}건, 실패 {failed.Count}건\n");
+            }
+            catch (Exception ex)
+            {
+                tr.Abort();
+                doc.Editor?.WriteMessage(
+                    $"\n[DrawingPatcher] ApplyBulkLayerFix 오류: {ex.Message}\n");
+                failed = new List<string>(distinctHandles);
+                success.Clear();
+            }
+            return (success, failed);
+        }
+
+        /// <summary>
         /// entity의 auto_fix를 도면에 적용한다.
         /// modification_tier 4 — 삭제/이동/기하/배율(위험)은 원본 유지, AI_PROPOSAL에 제안.
         /// 성공 시 true + RevCloud 제거. 핸들 미발견·fix 없으면 false.
