@@ -93,6 +93,18 @@ class RevisionAgent:
                 })
                 continue
 
+            proposed_action = violation.get("proposed_action")
+            if isinstance(proposed_action, dict):
+                ptype = str(proposed_action.get("type") or proposed_action.get("action") or "").upper()
+                if ptype and ptype != "MANUAL_REVIEW":
+                    fixes.append({
+                        "equipment_id": target_id,
+                        "_source":       violation.get("_source", "llm"),
+                        "position":      pos,
+                        "proposed_fix":  proposed_action,
+                    })
+                    continue
+
             fix_action = self._dispatch(v_type, violation, current)
             fixes.append({
                 "equipment_id": target_id,

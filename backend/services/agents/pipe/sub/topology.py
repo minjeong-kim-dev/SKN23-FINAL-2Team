@@ -47,7 +47,7 @@ _ANNOTATION_NEAR_TOL_MM = 120.0
 _ANGLE_COS_TOL = math.cos(math.radians(8.0))
 _GAP_AXIS_COS_TOL = math.cos(math.radians(12.0))
 _PIPE_ANNOTATION_RE = re.compile(
-    r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*A?)$",
+    r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d{1,4}(?:\.\d+)?\s*A|\d{2,4}(?:\.\d+)?)$",
     re.IGNORECASE,
 )
 _PIPE_LAYER_RE = re.compile(
@@ -63,6 +63,10 @@ _NON_PIPE_LINE_LAYER_RE = re.compile(
 )
 _TITLE_TEXT_RE = re.compile(
     r"평면도|계통도|단면도|전개도|SCALE|DATE|도면번호|DWG\s*NO|PROJECT|도면명|축척",
+    re.IGNORECASE,
+)
+_TITLE_TEXT_FALLBACK_RE = re.compile(
+    r"평면도|도면명|도면번호|축척|SCALE|DRAWING|DWG\s*NO|PROJECT|DATE|A1\s*:|A3\s*:",
     re.IGNORECASE,
 )
 _TITLE_GRAPHIC_NEAR_TOL_MM = 120.0
@@ -240,7 +244,8 @@ def _annotation_text(e: dict) -> str:
 
 
 def _is_title_text(e: dict) -> bool:
-    return bool(_TITLE_TEXT_RE.search(_annotation_text(e)))
+    text = _annotation_text(e)
+    return bool(_TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text))
 
 
 def _normal_text(text: str) -> str:
@@ -614,8 +619,8 @@ def _find_connection_mismatch(
 
 # ── 공간 그리드 인덱스 (O(n²) → O(n·k) 최적화) ─────────────────────────────
 
-def _build_grid(eps: dict[str, tuple]) -> dict[tuple[int, int], list[str]]:
-    cell = _CONN_TOL * 2
+def _build_grid(eps: dict[str, tuple], tolerance: float = _CONN_TOL) -> dict[tuple[int, int], list[str]]:
+    cell = max(tolerance * 2, 1e-9)
     grid: dict[tuple[int, int], list[str]] = defaultdict(list)
     for h, (s, e) in eps.items():
         for pt in (s, e):
@@ -624,8 +629,8 @@ def _build_grid(eps: dict[str, tuple]) -> dict[tuple[int, int], list[str]]:
     return dict(grid)
 
 
-def _grid_candidates(h: str, eps: dict, grid: dict) -> set[str]:
-    cell = _CONN_TOL * 2
+def _grid_candidates(h: str, eps: dict, grid: dict, tolerance: float = _CONN_TOL) -> set[str]:
+    cell = max(tolerance * 2, 1e-9)
     result: set[str] = set()
     for pt in eps[h]:
         if pt:
@@ -676,6 +681,8 @@ class PipeTopologyBuilder:
             unit_factor: drawing_unit -> mm 변환 계수 (workflow_handler에서 주입)
                          total_length_mm = total_length * unit_factor
         """
+        uf = max(unit_factor, 1e-9)
+        tol = self.tol / uf
         raw_lines = [e for e in elements if str(e.get("raw_type") or "").upper() in _LINE_RAW  and e.get("handle")]
         blocks = [e for e in elements if str(e.get("raw_type") or "").upper() in _BLOCK_RAW and e.get("handle")]
         annotations = [
@@ -740,7 +747,7 @@ class PipeTopologyBuilder:
         eps  = {e["handle"]: _endpoints(e) for e in lines}
         line_map = {e["handle"]: e for e in lines}
         eps_bboxes = {h: _bbox_from_eps(eps[h]) for h in hs}
-        grid = _build_grid(eps)
+        grid = _build_grid(eps, tol)
         adj: dict[str, set[str]] = {h: set() for h in hs}
 
         # 끝점 근접 LINE-LINE 연결 (그리드 최적화)
@@ -749,10 +756,10 @@ class PipeTopologyBuilder:
             pts_a = [p for p in (sa, ea) if p]
             if not pts_a:
                 continue
-            for hb in _grid_candidates(ha, eps, grid):
+            for hb in _grid_candidates(ha, eps, grid, tol):
                 if hb <= ha:          # 중복 방지
                     continue
-                if _has_physical_pipe_touch(line_map[ha], line_map[hb], eps[ha], eps[hb], self.tol):
+                if _has_physical_pipe_touch(line_map[ha], line_map[hb], eps[ha], eps[hb], tol):
                     adj[ha].add(hb)
                     adj[hb].add(ha)
 
@@ -762,9 +769,9 @@ class PipeTopologyBuilder:
             for hb in hs[idx + 1:]:
                 if hb in adj[ha]:
                     continue
-                if not _bbox_near(eps_bboxes[ha], eps_bboxes[hb], self.tol):
+                if not _bbox_near(eps_bboxes[ha], eps_bboxes[hb], tol):
                     continue
-                if _has_physical_pipe_touch(line_map[ha], line_map[hb], eps[ha], eps[hb], self.tol):
+                if _has_physical_pipe_touch(line_map[ha], line_map[hb], eps[ha], eps[hb], tol):
                     adj[ha].add(hb)
                     adj[hb].add(ha)
 
@@ -773,8 +780,8 @@ class PipeTopologyBuilder:
         # in the gap as a virtual connection, instead of reporting a broken run.
         virtual_connections: list[dict] = []
         if annotations:
-            gap_max = max(self.tol * 3.0, _ANNOTATION_GAP_MAX_MM / max(unit_factor, 1e-9))
-            near_tol = max(self.tol * 1.5, _ANNOTATION_NEAR_TOL_MM / max(unit_factor, 1e-9))
+            gap_max = max(tol * 3.0, _ANNOTATION_GAP_MAX_MM / uf)
+            near_tol = max(tol * 1.5, _ANNOTATION_NEAR_TOL_MM / uf)
             for idx, ha in enumerate(hs):
                 for hb in hs[idx + 1:]:
                     if hb in adj[ha]:
@@ -785,7 +792,7 @@ class PipeTopologyBuilder:
                         eps[ha],
                         eps[hb],
                         annotations,
-                        physical_tol=self.tol,
+                        physical_tol=tol,
                         gap_max=gap_max,
                         near_tol=near_tol,
                         unit_factor=unit_factor,
@@ -798,7 +805,7 @@ class PipeTopologyBuilder:
         # If no pipe annotation bridges the gap, keep the same-style collinear
         # gap as a deterministic continuity candidate.
         broken_gaps: list[dict] = []
-        broken_gap_max = max(self.tol * 3.0, _ANNOTATION_GAP_MAX_MM / max(unit_factor, 1e-9))
+        broken_gap_max = max(tol * 3.0, _ANNOTATION_GAP_MAX_MM / uf)
         for idx, ha in enumerate(hs):
             for hb in hs[idx + 1:]:
                 if hb in adj[ha]:
@@ -808,7 +815,7 @@ class PipeTopologyBuilder:
                     line_map[hb],
                     eps[ha],
                     eps[hb],
-                    physical_tol=self.tol,
+                    physical_tol=tol,
                     gap_max=broken_gap_max,
                     unit_factor=unit_factor,
                 )
@@ -816,7 +823,7 @@ class PipeTopologyBuilder:
                     broken_gaps.append(gap)
 
         connection_mismatches: list[dict] = []
-        mismatch_max = max(self.tol * 2.5, 200.0 / max(unit_factor, 1e-9))
+        mismatch_max = max(tol * 2.5, 200.0 / uf)
         for idx, ha in enumerate(hs):
             for hb in hs[idx + 1:]:
                 if hb in adj[ha]:
@@ -828,7 +835,7 @@ class PipeTopologyBuilder:
                     line_map[hb],
                     eps[ha],
                     eps[hb],
-                    physical_tol=self.tol,
+                    physical_tol=tol,
                     mismatch_max=mismatch_max,
                     unit_factor=unit_factor,
                 )
@@ -884,7 +891,7 @@ class PipeTopologyBuilder:
             })
 
         # 블록-run 연결: 블록 insert_point와 LINE 끝점 근접
-        blk_tol = self.tol * _BLOCK_CONN_TOL_MUL
+        blk_tol = tol * _BLOCK_CONN_TOL_MUL
         for b in blocks:
             bh = b["handle"]
             bp = _pt(b, "position", "insert_point")

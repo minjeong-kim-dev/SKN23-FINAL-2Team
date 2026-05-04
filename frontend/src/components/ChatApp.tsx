@@ -19,6 +19,7 @@ import ChatMessageRow from "./chat/ChatMessageRow";
 import { Header, TabBar, InputBar } from "./chat/ChatLayout";
 import { ViolationPane } from "./cad/ViolationReview";
 import UnmappedLayersModal from "./cad/UnmappedLayersModal";
+import { isAgentApiRegistered } from "../utils/documentApiAuth";
 
 type View = "idle" | "sessions" | "chat";
 type TabId = "chat" | "violations";
@@ -44,6 +45,7 @@ export default function ChatApp() {
     setMessages,
     clearResults,
     clearCadUnmapped,
+    clearCadSessionId,
     activeObjectIds,
     selectedSpecIds,
     selectedTempSpecIds,
@@ -86,17 +88,8 @@ export default function ChatApp() {
       !resolved.has(String(v.violation.id)),
   ).length;
   const selectedObjectCount = activeObjectIds?.length || 0;
-  const domainMismatchConfidence =
-    domainMismatch
-      ? domainMismatch.probabilities?.[domainMismatch.predicted_domain]
-      : undefined;
-  const domainMismatchPercent =
-    typeof domainMismatchConfidence === "number" &&
-    Number.isFinite(domainMismatchConfidence)
-      ? ` (${(domainMismatchConfidence * 100).toFixed(1)}%)`
-      : "";
 
-  const isApiRegistered = () => localStorage.getItem("skn23_api_key_registered") === "true";
+  const isApiRegistered = () => isAgentApiRegistered();
 
   useEffect(() => {
     if (view !== "chat" || activeTab !== "chat") return;
@@ -162,7 +155,7 @@ export default function ChatApp() {
 
   const openAgent = useCallback(
     async (id: string, file: string) => {
-      if (!localStorage.getItem("skn23_api_key_registered")) {
+      if (!isApiRegistered()) {
         setShowApiAlert(true);
         return;
       }
@@ -173,21 +166,15 @@ export default function ChatApp() {
       // 즉시 채팅창으로 이동하여 체감 속도 향상
       setView("chat");
       setInput("");
-      setMessages([]);
+      setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
 
-      // 백그라운드에서 세션 로드 및 생성
+      // 세션 목록만 로드 (세션은 첫 메시지/분석 시 생성)
+      setSessionId("");
       try {
         const list = await fetchSessionList(id).catch(() => []);
         setSessions(list);
-        const ns = await createSession(id, file).catch(() => null);
-        if (ns) {
-          setSessionId(ns.id);
-          setSessions((p) => [ns, ...p]);
-        } else {
-          setSessionId("");
-        }
       } catch (e) {
-        console.error("세션 초기화 실패:", e);
+        console.error("세션 목록 로드 실패:", e);
       }
     },
     [clearReviewUiFully, setMessages],
@@ -250,6 +237,13 @@ export default function ChatApp() {
             : [];
           useAgentStore.getState().setActiveObjectIds(ids, "focus");
         }
+        if (msg.action === "SHOW_VIOLATION_DETAIL") {
+          const vid = msg.payload?.violation_id;
+          if (vid) {
+            useAgentStore.getState().setSelectedViolationId(String(vid));
+            setActiveTab("violations");
+          }
+        }
       } catch { }
     };
 
@@ -280,7 +274,14 @@ export default function ChatApp() {
             })),
         );
       } else {
-        setMessages([]);
+        setMessages([
+          {
+            id: "1",
+            sender: "agent",
+            text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
+            timestamp: new Date().toISOString(),
+          },
+        ]);
       }
       setView("chat");
     },
@@ -442,6 +443,7 @@ export default function ChatApp() {
     selectedSpecIds,
     selectedTempSpecIds,
     setAnalyzing,
+    clearCadSessionId,
   ]);
 
   const runDrawReviewExtract = () => {
@@ -470,6 +472,7 @@ export default function ChatApp() {
     clearResults();
     setResolved(new Set());
     setActiveTab("chat");
+    clearCadSessionId();
     if (window.chrome?.webview) {
       try {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_CAD_REVIEW" }));
@@ -512,18 +515,11 @@ export default function ChatApp() {
   const newSession = async () => {
     if (!isApiRegistered()) { setShowApiAlert(true); return; }
     if (!agent || agent === "자유질의") {
-      // 에이전트가 없으면 홈으로 이동 유도
       setView("idle");
       return;
     }
-    try {
-      const ns = await createSession(agent, dwg);
-      setSessionId(ns.id);
-      setSessions((p) => [ns, ...p]);
-    } catch (e) {
-      console.error("New session failed:", e);
-    }
-    
+    // 세션은 첫 메시지/분석 시 생성 — 여기서는 UI만 초기화
+    setSessionId("");
     setInput("");
     clearReviewUiFully();
     setMessages([]);
@@ -539,7 +535,7 @@ export default function ChatApp() {
     setSessionId(ns.id);
     setSessions((p) => [ns, ...p]);
     clearReviewUiFully();
-    setMessages([]);
+    setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
     setView("chat");
     runDrawReviewExtract();
   };
@@ -562,7 +558,7 @@ export default function ChatApp() {
             }))
         );
       } else {
-        setMessages([]);
+        setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
       }
       setView("chat");
     }
@@ -588,7 +584,7 @@ export default function ChatApp() {
       if (vid === "ALL" && dbFixIds.length > 0) {
         await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: dbFixIds });
       }
-      sendMessage("APPROVE_FIX", { session_id: sessionId, violation_id: String(vid) });
+      sendMessage("APPROVE_FIX", { violation_id: String(vid) });
 
       if (vid === "ALL") {
         setResolved(new Set(targetIds));
@@ -607,7 +603,7 @@ export default function ChatApp() {
         await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: [] });
       }
 
-      sendMessage("REJECT_FIX", { session_id: sessionId, violation_id: String(vid) });
+      sendMessage("REJECT_FIX", { violation_id: String(vid) });
       if (vid === "ALL") {
         setResolved(
           new Set(
@@ -620,7 +616,7 @@ export default function ChatApp() {
         setResolved((p) => new Set([...p, String(vid)]));
       }
     } catch (error) {
-      console.error("수정 제안 무시 중 오류 발생:", error);
+      console.error("거부 처리 중 오류 발생:", error);
       alert("서버에 결과를 저장하는 중 문제가 발생했습니다.");
     }
   };
@@ -826,7 +822,7 @@ export default function ChatApp() {
                   </p>
                   <p className="text-xs text-slate-400">
                     현재: <span className="text-white font-medium">{domainMismatch.original_domain_kr}</span>{" "}
-                    → AI 추천: <span className="text-yellow-300 font-bold">{domainMismatch.predicted_domain_kr}{domainMismatchPercent}</span>
+                    → AI 추천: <span className="text-yellow-300 font-bold">{domainMismatch.predicted_domain_kr} ({(domainMismatch.probabilities[domainMismatch.predicted_domain] * 100).toFixed(1)}%)</span>
                   </p>
                   <div className="flex gap-2 pt-1">
                     <button type="button" onClick={handleDomainReselect} className="flex-1 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-medium transition-colors border border-slate-700">재선택</button>
@@ -843,15 +839,7 @@ export default function ChatApp() {
                 resolved={resolved}
                 onApprove={approve}
                 onReject={reject}
-                onZoom={(e: any) =>
-                  sendMessage("ZOOM_TO_ENTITY", {
-                    session_id: sessionId,
-                    handle: e.handle,
-                    layer: e.layer,
-                    type: e.type,
-                    bbox: e.bbox,
-                  })
-                }
+                onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
                 onApproveAll={() => approve("ALL")}
                 onRejectAll={() => reject("ALL")}
               />
@@ -868,7 +856,7 @@ export default function ChatApp() {
                         else startReview();
                       }}
                       disabled={!isConnected}
-                      className="flex h-7 w-20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
+                      className="flex h-7 min-w-20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
                     >
                       {reviewing || buttonReviewing
                         ? `분석중${selectedObjectCount > 0 ? `(${selectedObjectCount}개)` : ""}${loadingDots}`
@@ -877,7 +865,7 @@ export default function ChatApp() {
                   )}
 
                   {selectedObjectCount > 0 && (
-                    <div className="flex h-7 w-auto items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 animate-in fade-in zoom-in-95 duration-200">
+                    <div className="flex h-7 w-auto  items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-2.5 animate-in fade-in zoom-in-95 duration-200">
                       <span className="text-[11px] text-blue-300 font-semibold">
                         {selectedObjectCount}개 선택됨
                       </span>
