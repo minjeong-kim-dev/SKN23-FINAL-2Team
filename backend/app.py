@@ -20,12 +20,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.routers import (
     agent_api, document_api, health_api,
     cad_interop, session_api, websocket,
-<<<<<<< HEAD
     license_api,
     drawing_state_router,
-=======
-    license_api, plugin_api
->>>>>>> c8fb8ffc887de7ff6557895a3a55e40b1fd58745
+    plugin_api,
 )
 from backend.workers.scheduler import setup_scheduler
 from backend.core.database import engine

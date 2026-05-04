@@ -10,8 +10,8 @@ namespace CadSllmAgent
 {
     public static class AgentConfig
     {
-        /// <summary>FastAPI 백엔드 REST 기본 주소</summary>
-<<<<<<< HEAD
+        /// <summary>FastAPI 백엔드 REST 기본 주소 (Debug=로컬, Release=EC2)</summary>
+#if DEBUG
         public const string BackendBaseUrl = "http://127.0.0.1:8000";
 
         /// <summary>WebSocket 연결 URI (cad 그룹)</summary>
@@ -19,7 +19,7 @@ namespace CadSllmAgent
 
         /// <summary>React 프론트엔드 URL</summary>
         public const string FrontendBaseUrl = "http://127.0.0.1:5173/";
-=======
+#else
         public const string BackendBaseUrl = "http://15.164.110.240:8000";
 
         /// <summary>WebSocket 연결 URI (cad 그룹)</summary>
@@ -27,7 +27,7 @@ namespace CadSllmAgent
 
         /// <summary>React 프론트엔드 URL</summary>
         public const string FrontendBaseUrl = "http://15.164.110.240:5173/";
->>>>>>> c8fb8ffc887de7ff6557895a3a55e40b1fd58745
+#endif
 
         /// <summary>도면 HTTP 전송 시 청크당 엔티티 최대 수</summary>
         public const int ExtractionEntityChunkSize = 800;
