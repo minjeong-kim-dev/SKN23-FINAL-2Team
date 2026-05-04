@@ -431,7 +431,17 @@ export function ViolationPane({
                       )}
                     </div>
 
-                    <Eye className="h-4 w-4 shrink-0 text-blue-400" />
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onZoom(first.ent);
+                      }}
+                      className="rounded p-0.5 text-blue-400 hover:text-blue-300 hover:bg-blue-400/10 transition-colors"
+                      title="줌인"
+                    >
+                      <Eye className="h-4 w-4 shrink-0" />
+                    </button>
                   </div>
 
                   {reviewListMode === "completed" ? (

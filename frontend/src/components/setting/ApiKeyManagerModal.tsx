@@ -156,8 +156,23 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
     type: "info",
   });
 
-  // ── machine_id 초기화: 서버 API에서 실제 Windows GUID 가져오기 ──────
+  // ── machine_id 초기화: C#에서 WebView2로 전송한 MACHINE_INFO (localStorage) 우선 사용 ──
   useEffect(() => {
+    // C# 플러그인이 ChatApp에서 localStorage에 저장한 값을 우선 사용
+    const savedMid  = localStorage.getItem("skn23_machine_id") || "";
+    const savedHost = localStorage.getItem("skn23_hostname") || "";
+    const savedUser = localStorage.getItem("skn23_os_user") || "";
+
+    if (savedMid && !savedMid.startsWith("browser-")) {
+      setMachineInfo({
+        machine_id: savedMid,
+        hostname: savedHost,
+        os_user: savedUser,
+      });
+      return;
+    }
+
+    // C# 데이터가 없으면 서버 API 폴백 (Docker 컨테이너 ID가 올 수 있음)
     fetch(`${API_BASE}/licenses/machine-info`)
       .then((res) => res.json())
       .then((data) => {
@@ -171,16 +186,7 @@ export default function ApiKeyManagerModal({ isOpen, onClose }: Props) {
         localStorage.setItem("skn23_hostname", info.hostname);
         localStorage.setItem("skn23_os_user", info.os_user);
       })
-      .catch(() => {
-        const saved = localStorage.getItem("skn23_machine_id");
-        if (saved && !saved.startsWith("browser-")) {
-          setMachineInfo({
-            machine_id: saved,
-            hostname: localStorage.getItem("skn23_hostname") || "",
-            os_user: localStorage.getItem("skn23_os_user") || "",
-          });
-        }
-      });
+      .catch(() => {});
   }, []);
 
   // ── 디바이스 목록 조회 ────────────────────────────────────────────────

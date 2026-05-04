@@ -64,6 +64,10 @@ _TITLE_TEXT_RE = re.compile(
     r"평면도|계통도|단면도|전개도|SCALE|DATE|도면번호|DWG\s*NO|PROJECT|도면명|축척",
     re.IGNORECASE,
 )
+_TITLE_TEXT_FALLBACK_RE = re.compile(
+    r"평면도|도면명|도면번호|축척|SCALE|DRAWING|DWG\s*NO|PROJECT|DATE|A1\s*:|A3\s*:",
+    re.IGNORECASE,
+)
 _PIPE_ANNOTATION_TEXT_RE = re.compile(
     r"가스|GAS|LPG|LNG|배관|누설|경보기|차단기|콕|후크콕|레듀샤|밸브|VALVE|"
     r"\bDN\s*\d+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\s*A\b|\bG\b",
@@ -191,12 +195,15 @@ def _is_title_text_entity(e: dict) -> bool:
     t = str(e.get("raw_type") or e.get("type") or "").upper()
     if t not in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
         return False
-    return bool(_TITLE_TEXT_RE.search(_entity_text(e)))
+    text = _entity_text(e)
+    return bool(_TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text))
 
 
 def _is_pipe_annotation_text_entity(e: dict) -> bool:
     t = str(e.get("raw_type") or e.get("type") or "").upper()
     if t not in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+        return False
+    if _is_title_text_entity(e):
         return False
     return bool(_PIPE_ANNOTATION_TEXT_RE.search(_entity_text(e)))
 

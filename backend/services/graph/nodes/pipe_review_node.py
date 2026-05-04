@@ -25,7 +25,6 @@ import uuid
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from backend.core.database import SessionLocal
 from backend.services import llm_service
 from backend.services.agents.common.object_mapping_utils import (
     run_object_mapping,
@@ -100,6 +99,8 @@ async def pipe_review_node(state: AgentState) -> AgentState:
     [자동 처리]
       - 메모리(summary_text, recent_chat) 저장은 후속 memory_summary_node 담당
     """
+    from backend.core.database import SessionLocal
+
     async with SessionLocal() as db:
         try:
             _sid = state.get("session_id") or (state.get("session_meta") or {}).get("session_id")
@@ -404,6 +405,34 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         lap_t = _lap("3. 매핑 스킵(action Fast Path)", t0)
 
     # 5. LLM tool 선택 (메모리 포함 시스템 프롬프트)
+    if has_drawing and intent == "review" and hint == "review":
+        tool_calls = [{
+            "function": {
+                "name": "call_review_agent",
+                "arguments": json.dumps({"target_id": "ALL"}, ensure_ascii=False),
+            }
+        }]
+        lap_t = _lap("5. review tool fixed", lap_t)
+        await _progress("pipe_tool_select", "도면 검토 경로 고정 - review agent 직접 실행")
+        tool_names = [c["function"]["name"] for c in tool_calls]
+        print(f"[PipingNode TRACK]  ?좏깮??tool: {tool_names}")
+        await _progress("pipe_tool_select", f"?좏깮??諛곌? ?꾧뎄: {', '.join(tool_names)}")
+
+        context["progress_session_id"] = progress_session_id
+        context["progress_t0_monotonic"] = t0m
+        context["progress_wall_start_ts"] = w0
+        context["progress_last_t"] = progress_last
+        workflow = PipeWorkflowHandler(session=context, db=db)
+        await _progress("pipe_tool_run", f"諛곌? ?쒕툕 ?먯씠?꾪듃 ?ㅽ뻾 ?쒖옉: {', '.join(tool_names)}")
+        context["progress_last_t"] = progress_last
+        workflow_results = await workflow.handle_tool_calls(tool_calls, context)
+        progress_last = context.get("progress_last_t") or progress_last
+        lap_t = _lap(f"6. Tool ?ㅽ뻾 ({','.join(tool_names)})", lap_t)
+        result = await _format_state(state, workflow_results)
+        await _progress("pipe_result_format", "諛곌? 寃??寃곌낵 ?뺣━ ?꾨즺")
+        print(f"[PipingNode TRACK] ??pipe_review_node 珥?{_time.time() - t0:.1f}s")
+        return result
+
     system_prompt = _build_system_prompt(context, memory_text)
     messages = [
         {"role": "system", "content": system_prompt},
@@ -816,15 +845,37 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             det_items = result.get("deterministic_violations") or []
             qa_items = result.get("drawing_quality_issues") or []
             low_conf = result.get("low_confidence_violations") or []
+            if rag_refs:
+                retrieved_laws = _to_law_references(rag_refs)
 
-            violations    = _violations_from_items(items)
+            low_conf_items = [
+                {
+                    "seq": len(items) + idx + 1,
+                    "equipment_id": v.get("equipment_id"),
+                    "violation_type": v.get("violation_type"),
+                    "reference_rule": v.get("reference_rule"),
+                    "current_value": v.get("current_value"),
+                    "required_value": v.get("required_value"),
+                    "reason": v.get("reason"),
+                    "confidence_score": v.get("confidence_score", 0.0),
+                    "confidence_reason": v.get("confidence_reason", "low_confidence_review"),
+                    "position": v.get("position"),
+                    "_source": v.get("_source", "llm_low_confidence"),
+                    "related_handles": v.get("related_handles"),
+                    "group_id": v.get("group_id"),
+                    "display_object_id": v.get("display_object_id"),
+                }
+                for idx, v in enumerate(low_conf)
+                if isinstance(v, dict)
+            ]
+            violations    = _violations_from_items([*items, *low_conf_items])
             pending_fixes = _build_pending_fixes(fixes, items, retrieved_laws)
             suggestions   = [f["description"] for f in pending_fixes if f.get("description")]
             referenced_laws = list({
                 v.get("legal_reference", "")
                 for v in violations if v.get("legal_reference")
             })
-            total         = report.get("total_violations", len(violations))
+            total         = (result.get("meta") or {}).get("total_violations") or report.get("total_violations", len(violations))
             qa_count      = len(qa_items)
             final_message = (
                 f"배관 검토 완료: 위반/품질 이슈 {total}건"
@@ -954,7 +1005,15 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
             "current_value":  str(item.get("current_value") or ""),
             "required_value": str(item.get("required_value") or ""),
         }
-        for extra_key in ("confidence_score", "confidence_reason", "_source", "source"):
+        for extra_key in (
+            "confidence_score",
+            "confidence_reason",
+            "_source",
+            "source",
+            "related_handles",
+            "group_id",
+            "display_object_id",
+        ):
             if item.get(extra_key) is not None:
                 row[extra_key] = item.get(extra_key)
         pa = item.get("proposed_action")
@@ -1017,7 +1076,7 @@ def _build_pending_fixes(
     for fix in fixes:
         eq_id    = fix.get("equipment_id", "")
         proposed = fix.get("proposed_fix") or {}
-        action   = proposed.get("action", "")
+        action   = proposed.get("action") or proposed.get("type") or ""
         violation= violation_map.get(eq_id, {})
         ref_cid  = _ref_chunk_id_for_violation(violation, laws)
         row: PendingFix = {
@@ -1032,6 +1091,9 @@ def _build_pending_fixes(
         }
         if ref_cid is not None:
             row["reference_chunk_id"] = ref_cid
+        for extra_key in ("related_handles", "group_id", "display_object_id"):
+            if violation.get(extra_key):
+                row[extra_key] = violation.get(extra_key)
         result.append(row)
     return result
 

@@ -18,7 +18,6 @@ import re
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import settings
-from backend.services import vector_service
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +79,10 @@ class QueryAgent:
         - spec_guid + org_id 제공 시: 임시 시방서(사용자 업로드)를 추가 검색하여 뒤에 병합
         - 각 소스 내부는 RRF → 리랭크, 두 소스 간 교차 재정렬은 하지 않음 (영구 → 임시 순서)
         """
+        # Keep vector-service initialization out of import time. This makes pipe
+        # workflow debugging/import tests avoid SSH/DB side effects until RAG runs.
+        from backend.services import vector_service
+
         results: list[dict] = []
 
         prefetch = min(

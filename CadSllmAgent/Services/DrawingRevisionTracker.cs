@@ -25,7 +25,6 @@ namespace CadSllmAgent.Services
         private static Document? _hookedDoc;
         private static volatile string _currentCadSessionId = "";
         private static volatile string _drawingId = "";
-        private static int _revision = 0;
         private static int _suppressDepth = 0;
         private static readonly object _gate = new object();
 
@@ -46,7 +45,6 @@ namespace CadSllmAgent.Services
         {
             _currentCadSessionId = sessionId ?? "";
             _drawingId           = drawingId ?? "";
-            _revision            = 0;
             lock (_gate) { ClearAllSets(); }
             CadDebugLog.Info(
                 $"[DrawingRevisionTracker] context set session={_currentCadSessionId} drawingId={_drawingId}");
@@ -57,7 +55,6 @@ namespace CadSllmAgent.Services
         public static void MarkSnapshotCached(string sessionId)
         {
             _currentCadSessionId = sessionId ?? "";
-            _revision = 0;
             CadDebugLog.Info($"[DrawingRevisionTracker] snapshot cached session={_currentCadSessionId}");
         }
 
@@ -94,7 +91,6 @@ namespace CadSllmAgent.Services
         {
             _currentCadSessionId = "";
             _drawingId = "";
-            _revision = 0;
             lock (_gate) { ClearAllSets(); }
         }
 
