@@ -245,6 +245,7 @@ namespace CadSllmAgent.Services
             try
             {
                 DrawingRevisionTracker.SetDrawingContext(sessionId, computedDrawingIdC);
+                DrawingRevisionTracker.HookDocumentEvents(forceRehook: true);
                 var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = sessionId };
                 AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
             }
@@ -453,6 +454,7 @@ namespace CadSllmAgent.Services
                 if (response.IsSuccessStatusCode)
                 {
                     DrawingRevisionTracker.SetDrawingContext(cacheSessionId, computedDrawingId);
+                    DrawingRevisionTracker.HookDocumentEvents(forceRehook: true);
                     CadDebugLog.Info(
                         $"SendCadDataAsync OK session={cacheSessionId} full={fullDrawing.EntityCount} " +
                         $"focus={(focusDrawing?.EntityCount ?? 0)} active={activeIds.Count} compare={dwgCompareMode}"

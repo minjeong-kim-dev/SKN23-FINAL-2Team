@@ -133,6 +133,7 @@ async def dirty_bulk(
         layer_added=body.layer_added, layer_deleted=body.layer_deleted,
     )
     result = await svc.apply_dirty_batch(drawing_id, batch)
+    await _broadcast_state_changed(drawing_id, svc)
     return {
         "status":               result.status,
         "next_mode":            result.next_mode,
@@ -239,6 +240,7 @@ async def resync_start(
     result: ResyncStartResult = await svc.start_resync(drawing_id)
     if not result.acquired:
         raise HTTPException(status_code=409, detail="FULL_RESYNC already in progress")
+    await _broadcast_state_changed(drawing_id, svc)
     return {"acquired": True, "resync_token": result.resync_token}
 
 

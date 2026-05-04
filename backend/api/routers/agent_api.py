@@ -387,6 +387,8 @@ async def start_agent_review(
             job_id=job_id,
             message="에이전트 검토가 백그라운드에서 시작되었습니다."
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:

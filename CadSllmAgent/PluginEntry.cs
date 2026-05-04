@@ -39,6 +39,8 @@ namespace CadSllmAgent
         public void Terminate()
         {
             AcApp.DocumentManager.DocumentActivated -= OnDocumentActivated;
+            DrawingRevisionTracker.UnhookDocumentEvents();
+            DrawingRevisionTracker.ResetForDocumentSwitch();
             SocketClient.StopAndDispose();
         }
 
@@ -49,6 +51,8 @@ namespace CadSllmAgent
                 // 1. 도면이 바뀌었으니 React의 위반사항 UI를 비워라!
                 AgentPalette.PostMessage("{\"action\":\"CLEAR_REVIEW_UI\"}");
                 AgentPalette.NotifyActiveDocumentChanged();
+                DrawingRevisionTracker.UnhookDocumentEvents();
+                DrawingRevisionTracker.ResetForDocumentSwitch();
 
                 // 2. 새 Document에 ImpliedSelectionChanged 재등록 (문서 전환 시 이벤트 복원)
                 //    기존 Document의 핸들러는 HookSelectionEvents 내부에서 자동 해제됨

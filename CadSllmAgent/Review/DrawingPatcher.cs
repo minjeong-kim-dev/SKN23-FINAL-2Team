@@ -62,6 +62,12 @@ namespace CadSllmAgent.Review
         /// </summary>
         public static bool CreateEntity(AutoFix fix)
         {
+            return CreateEntity(fix, out _);
+        }
+
+        public static bool CreateEntity(AutoFix fix, out string createdHandle)
+        {
+            createdHandle = "";
             if (fix == null) return false;
 
             var doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -69,7 +75,7 @@ namespace CadSllmAgent.Review
             using var tr = doc.Database.TransactionManager.StartTransaction();
             try
             {
-                bool ok = ApplyCreateEntity(doc, tr, fix);
+                bool ok = ApplyCreateEntity(doc, tr, fix, out createdHandle);
                 if (ok) tr.Commit(); else tr.Abort();
                 return ok;
             }
@@ -311,7 +317,7 @@ namespace CadSllmAgent.Review
 
             if (ft.StartsWith("CREATE"))
             {
-                return ApplyCreateEntity(doc, tr, fix);
+                return ApplyCreateEntity(doc, tr, fix, out _);
             }
 
             // 기존 객체가 null이면 아래 수정 작업들은 수행할 수 없음
@@ -374,8 +380,9 @@ namespace CadSllmAgent.Review
             }
         }
 
-        private static bool ApplyCreateEntity(Document doc, Transaction tr, AutoFix fix)
+        private static bool ApplyCreateEntity(Document doc, Transaction tr, AutoFix fix, out string createdHandle)
         {
+            createdHandle = "";
             // ✨ Nullable 참조 형식(?) 적용
             Entity? newEnt = null;
             string targetLayer = fix.NewLayer ?? ProposalLayerName;
@@ -439,6 +446,7 @@ namespace CadSllmAgent.Review
 
                     ms.AppendEntity(newEnt);
                     tr.AddNewlyCreatedDBObject(newEnt, true);
+                    createdHandle = newEnt.Handle.ToString();
 
                     doc.Editor.WriteMessage($"\n[DrawingPatcher] 신규 객체 생성 성공 (타입: {newEnt.GetType().Name}, 레이어: {targetLayer})\n");
                     return true;

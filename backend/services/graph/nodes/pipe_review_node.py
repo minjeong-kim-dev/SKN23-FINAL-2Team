@@ -247,7 +247,8 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         or rm.get("spec_guid")
         or se.get("spec_guid")
     )
-    active_ids = set(state.get("active_object_ids") or [])
+    active_ids_list = [str(x) for x in (state.get("active_object_ids") or []) if x]
+    active_ids = set(active_ids_list)
     pending_fixes_in = state.get("pending_fixes") or []
 
     # ── 1. 의도 분석 (Router) ──────────────────────────────────────────
@@ -275,6 +276,7 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         "org_id":             org_id,
         "spec_guid":          spec_guid,
         "active_object_ids":  active_ids,
+        "active_object_ids_ordered": active_ids_list,
         "retrieved_laws":     list(state.get("retrieved_laws") or []),
         "current_drawing_id": current_drawing_id,
         "drawing_loaded":     has_drawing,
@@ -415,22 +417,22 @@ async def _run_piping(state: AgentState, db: AsyncSession) -> AgentState:
         lap_t = _lap("5. review tool fixed", lap_t)
         await _progress("pipe_tool_select", "도면 검토 경로 고정 - review agent 직접 실행")
         tool_names = [c["function"]["name"] for c in tool_calls]
-        print(f"[PipingNode TRACK]  ?좏깮??tool: {tool_names}")
-        await _progress("pipe_tool_select", f"?좏깮??諛곌? ?꾧뎄: {', '.join(tool_names)}")
+        print(f"[PipingNode TRACK]  선택된 tool: {tool_names}")
+        await _progress("pipe_tool_select", f"선택된 배관 도구: {', '.join(tool_names)}")
 
         context["progress_session_id"] = progress_session_id
         context["progress_t0_monotonic"] = t0m
         context["progress_wall_start_ts"] = w0
         context["progress_last_t"] = progress_last
         workflow = PipeWorkflowHandler(session=context, db=db)
-        await _progress("pipe_tool_run", f"諛곌? ?쒕툕 ?먯씠?꾪듃 ?ㅽ뻾 ?쒖옉: {', '.join(tool_names)}")
+        await _progress("pipe_tool_run", f"배관 서브 에이전트 실행 시작: {', '.join(tool_names)}")
         context["progress_last_t"] = progress_last
         workflow_results = await workflow.handle_tool_calls(tool_calls, context)
         progress_last = context.get("progress_last_t") or progress_last
-        lap_t = _lap(f"6. Tool ?ㅽ뻾 ({','.join(tool_names)})", lap_t)
+        lap_t = _lap(f"6. Tool 실행 ({','.join(tool_names)})", lap_t)
         result = await _format_state(state, workflow_results)
-        await _progress("pipe_result_format", "諛곌? 寃??寃곌낵 ?뺣━ ?꾨즺")
-        print(f"[PipingNode TRACK] ??pipe_review_node 珥?{_time.time() - t0:.1f}s")
+        await _progress("pipe_result_format", "배관 검토 결과 정리 완료")
+        print(f"[PipingNode TRACK] pipe_review_node 총 {_time.time() - t0:.1f}s")
         return result
 
     system_prompt = _build_system_prompt(context, memory_text)
