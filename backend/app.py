@@ -20,8 +20,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.api.routers import (
     agent_api, document_api, health_api,
     cad_interop, session_api, websocket,
+<<<<<<< HEAD
     license_api,
     drawing_state_router,
+=======
+    license_api, plugin_api
+>>>>>>> c8fb8ffc887de7ff6557895a3a55e40b1fd58745
 )
 from backend.workers.scheduler import setup_scheduler
 from backend.core.database import engine
@@ -106,6 +110,7 @@ app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
 app.include_router(cad_interop.router, prefix="/api/v1/cad", tags=["cad"])
 app.include_router(drawing_state_router.router, prefix="/api/v1/cad/drawings", tags=["drawing-state"])
 app.include_router(license_api.router, prefix="/api/v1/licenses", tags=["licenses"])
+app.include_router(plugin_api.router, prefix="/api/v1/plugin", tags=["plugin"])
 
 # 2. WebSocket 라우터 등록 (prefix 없이 직접 연결)
 app.include_router(websocket.router)
