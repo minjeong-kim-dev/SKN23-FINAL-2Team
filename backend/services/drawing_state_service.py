@@ -244,6 +244,7 @@ class DrawingStateService:
     async def presign_snapshot_upload(
         self, drawing_id: str, org_id: str
     ) -> PresignResult:
+        org_id = (org_id or "unknown").strip() or "unknown"
         snapshot_id = f"snap_{uuid4().hex}"
         s3_key = (
             f"orgs/{org_id}/drawings/{drawing_id}"
@@ -251,6 +252,9 @@ class DrawingStateService:
         )
         s3_uri     = self._s3.s3_uri_from_key(s3_key)
         upload_url = self._s3.generate_presigned_put_url(s3_key, 900)
+        await self._redis.set(
+            f"drawing:{drawing_id}:pending_key:{snapshot_id}", s3_key, ex=900
+        )
         return PresignResult(
             resource_id=snapshot_id, s3_key=s3_key, s3_uri=s3_uri,
             upload_url=upload_url, expires_in=900,
@@ -259,12 +263,16 @@ class DrawingStateService:
     async def presign_delta_upload(
         self, drawing_id: str, org_id: str
     ) -> PresignResult:
+        org_id = (org_id or "unknown").strip() or "unknown"
         delta_id = f"delta_{uuid4().hex}"
         s3_key   = (
             f"orgs/{org_id}/drawings/{drawing_id}/deltas/{delta_id}.json"
         )
         s3_uri     = self._s3.s3_uri_from_key(s3_key)
         upload_url = self._s3.generate_presigned_put_url(s3_key, 900)
+        await self._redis.set(
+            f"drawing:{drawing_id}:pending_key:{delta_id}", s3_key, ex=900
+        )
         return PresignResult(
             resource_id=delta_id, s3_key=s3_key, s3_uri=s3_uri,
             upload_url=upload_url, expires_in=900,
@@ -281,6 +289,19 @@ class DrawingStateService:
         resync_token: str | None = None,
         session_id: str | None = None,
     ) -> None:
+        # Issue 8: pending key 검증
+        pending = await self._redis.get(
+            f"drawing:{drawing_id}:pending_key:{snapshot_id}"
+        )
+        if pending is not None and pending != s3_key:
+            raise ValueError(
+                f"s3_key mismatch: expected {pending!r}, got {s3_key!r}"
+            )
+        if pending is not None:
+            await self._redis.delete(
+                f"drawing:{drawing_id}:pending_key:{snapshot_id}"
+            )
+
         await self._assert_s3_object_exists(s3_key)
 
         pipe = self._redis.pipeline(transaction=True)
@@ -337,6 +358,19 @@ class DrawingStateService:
             )
             raise ConflictError(
                 f"Delta base {base_snapshot_id} != current {current_snapshot_id}"
+            )
+
+        # Issue 8: pending key 검증
+        pending = await self._redis.get(
+            f"drawing:{drawing_id}:pending_key:{delta_id}"
+        )
+        if pending is not None and pending != s3_key:
+            raise ValueError(
+                f"s3_key mismatch: expected {pending!r}, got {s3_key!r}"
+            )
+        if pending is not None:
+            await self._redis.delete(
+                f"drawing:{drawing_id}:pending_key:{delta_id}"
             )
 
         await self._assert_s3_object_exists(s3_key)

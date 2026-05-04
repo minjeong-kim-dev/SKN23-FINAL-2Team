@@ -401,3 +401,61 @@ def test_load_merged_drawing_no_deltas():
     svc = _make_service(redis_mock, s3_mock)
     result = asyncio.run(svc.load_merged_drawing("drawing-abc"))
     assert result == {"entities": [], "layers": []}
+
+
+# ── Task 3 (Issue 8) 테스트 ─────────────────────────────────────────────────────
+
+def test_commit_snapshot_rejects_wrong_key():
+    """pending key와 다른 s3_key로 commit 시도 → ValueError, pipeline 미실행."""
+    redis_mock = AsyncMock()
+    # get 호출: pending_key (존재) → 올바른 key 반환
+    redis_mock.get    = AsyncMock(return_value="orgs/o1/drawings/d1/snapshots/snap_abc/entities.json")
+    redis_mock.delete = AsyncMock(return_value=1)
+    s3_mock = MagicMock()
+    s3_mock.head_object_size = MagicMock(return_value=1024)
+    svc = _make_service(redis_mock, s3_mock)
+    with pytest.raises(ValueError, match="s3_key mismatch"):
+        asyncio.run(svc.commit_snapshot(
+            drawing_id="d1", snapshot_id="snap_abc",
+            s3_key="orgs/WRONG/path/entities.json",
+            s3_uri="s3://bucket/orgs/WRONG/path/entities.json",
+            entity_count=1, revision_hash="abcd",
+        ))
+    redis_mock.pipeline.assert_not_called()
+
+
+def test_commit_delta_rejects_wrong_key():
+    """pending key와 다른 s3_key로 delta commit 시도 → ValueError, pipeline 미실행."""
+    redis_mock = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=[
+        "snap_current",                                 # currentSnapshotId
+        "orgs/o1/drawings/d1/deltas/delta_x.json",     # pending key (올바른 키)
+    ])
+    redis_mock.delete = AsyncMock(return_value=1)
+    s3_mock = MagicMock()
+    s3_mock.head_object_size = MagicMock(return_value=1024)
+    svc = _make_service(redis_mock, s3_mock)
+    with pytest.raises(ValueError, match="s3_key mismatch"):
+        asyncio.run(svc.commit_delta(
+            drawing_id="d1", delta_id="delta_x",
+            s3_key="orgs/WRONG/path.json",
+            s3_uri="s3://bucket/orgs/WRONG/path.json",
+            delta_size=1024, base_snapshot_id="snap_current",
+            changed_handles=ChangedHandles(),
+        ))
+    redis_mock.pipeline.assert_not_called()
+
+
+def test_presign_snapshot_stores_pending_key():
+    """presign_snapshot_upload가 Redis에 pending key를 저장한다."""
+    redis_mock = AsyncMock()
+    redis_mock.set = AsyncMock(return_value=True)
+    s3_mock = MagicMock()
+    s3_mock.generate_presigned_put_url = MagicMock(return_value="https://s3.example.com/up")
+    s3_mock.s3_uri_from_key = MagicMock(return_value="s3://bucket/key")
+    svc = _make_service(redis_mock, s3_mock)
+    result = asyncio.run(svc.presign_snapshot_upload("d1", "o1"))
+    set_keys = [c.args[0] for c in redis_mock.set.call_args_list]
+    pending_keys = [k for k in set_keys if "pending_key" in k]
+    assert len(pending_keys) == 1
+    assert result.resource_id in pending_keys[0]
