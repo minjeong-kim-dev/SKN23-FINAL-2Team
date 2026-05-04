@@ -22,8 +22,8 @@ namespace CadSllmAgent.Services
         };
 
         private static Document? _hookedDoc;
-        private static string _currentCadSessionId = "";
-        private static string _drawingId = "";
+        private static volatile string _currentCadSessionId = "";
+        private static volatile string _drawingId = "";
         private static int _revision = 0;
         private static int _suppressDepth = 0;
         private static readonly object _gate = new object();
@@ -52,6 +52,7 @@ namespace CadSllmAgent.Services
         }
 
         // 기존 호환성 유지
+        [Obsolete("Use SetDrawingContext(sessionId, drawingId) instead. MarkSnapshotCached does not set _drawingId and dirty events will be silently dropped.")]
         public static void MarkSnapshotCached(string sessionId)
         {
             _currentCadSessionId = sessionId ?? "";
