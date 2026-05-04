@@ -34,6 +34,9 @@ const fmtDate = (iso: string) => {
   }
 };
 
+const isStartReviewNotFound = (error: unknown) =>
+  (error as any)?.response?.status === 404;
+
 export default function ChatApp() {
   const { sendMessage, isConnected } = useSocket();
   const {
@@ -166,7 +169,7 @@ export default function ChatApp() {
       // 즉시 채팅창으로 이동하여 체감 속도 향상
       setView("chat");
       setInput("");
-      setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+      setMessages([]);
 
       // 세션 목록만 로드 (세션은 첫 메시지/분석 시 생성)
       setSessionId("");
@@ -274,14 +277,7 @@ export default function ChatApp() {
             })),
         );
       } else {
-        setMessages([
-          {
-            id: "1",
-            sender: "agent",
-            text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요.",
-            timestamp: new Date().toISOString(),
-          },
-        ]);
+        setMessages([]);
       }
       setView("chat");
     },
@@ -314,12 +310,6 @@ export default function ChatApp() {
           sid = ns.id;
           setSessionId(sid);
           setSessions((p) => [ns, ...p]);
-          addMessage({
-            id: Date.now().toString(),
-            sender: "agent",
-            text: "새 대화가 시작되었습니다.",
-            timestamp: new Date().toISOString(),
-          });
         } catch (e) {
           console.error("세션 생성 실패:", e);
           // 실패 시 sid는 ""로 유지됨
@@ -417,31 +407,54 @@ export default function ChatApp() {
     if (!cadEvent || !pendingReviewRef.current) return;
     const { domain, mode, prompt } = pendingReviewRef.current;
     pendingReviewRef.current = null;
-    const sid = sessionId || cadEvent.sessionId;
     const cadCacheId = cadEvent.sessionId;
-    if (!sessionId) setSessionId(sid);
-    agentApi
-      .startReview({
-        sessionId: sid,
-        cadCacheId,
-        domain,
-        activeObjectIds: activeObjectIds,
-        reviewMode: mode,
-        userPrompt: prompt,
-        specDocumentIds: selectedSpecIds,
-        tempSpecIds: selectedTempSpecIds,
-        orgId: localStorage.getItem("skn23_org_id") || "",
-      })
-      .catch(() => {
-        pushAgent("분석 요청 중 오류가 발생했습니다.");
-        setAnalyzing(false);
-      });
+
+    const doReview = async () => {
+      let sid = sessionId;
+      if (!sid) {
+        try {
+          const ns = await createSession(agent, dwg);
+          sid = ns.id;
+          setSessionId(sid);
+          setSessions((p) => [ns, ...p]);
+        } catch {
+          pushAgent("세션 생성에 실패했습니다.");
+          setAnalyzing(false);
+          return;
+        }
+      }
+      agentApi
+        .startReview({
+          sessionId: sid,
+          cadCacheId,
+          domain,
+          activeObjectIds: activeObjectIds,
+          reviewMode: mode,
+          userPrompt: prompt,
+          specDocumentIds: selectedSpecIds,
+          tempSpecIds: selectedTempSpecIds,
+          orgId: localStorage.getItem("skn23_org_id") || "",
+        })
+        .catch((error) => {
+          if (selectedTempSpecIds.length > 0 && isStartReviewNotFound(error)) {
+            setSelectedTempSpecIds([]);
+            pushAgent("선택된 임시 시방서를 찾을 수 없어 시방서 선택을 해제했습니다. 다시 검토를 실행해 주세요.");
+          } else {
+            pushAgent("분석 요청 중 오류가 발생했습니다.");
+          }
+          setAnalyzing(false);
+        });
+    };
+    doReview();
   }, [
     cadEvent,
     sessionId,
+    agent,
+    dwg,
     activeObjectIds,
     selectedSpecIds,
     selectedTempSpecIds,
+    setSelectedTempSpecIds,
     setAnalyzing,
     clearCadSessionId,
   ]);
@@ -467,12 +480,12 @@ export default function ChatApp() {
       mode,
       prompt: defaultReview,
     };
-    setButtonReviewing(true);
-    setAnalyzing(true);
     clearResults();
     setResolved(new Set());
     setActiveTab("chat");
     clearCadSessionId();
+    setButtonReviewing(true);
+    setAnalyzing(true);
     if (window.chrome?.webview) {
       try {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_CAD_REVIEW" }));
@@ -488,8 +501,8 @@ export default function ChatApp() {
     setAnalyzing(true);
     pushAgent(`${domainMismatch.original_domain_kr} 에이전트로 계속 진행합니다...`);
 
-    const sid = sessionId || (cadEvent?.sessionId ?? "");
-    const cadCacheId = cadEvent?.sessionId || sid;
+    const sid = sessionId;
+    const cadCacheId = cadEvent?.sessionId ?? "";
     agentApi
       .confirmReview({
         sessionId: sid,
@@ -501,8 +514,13 @@ export default function ChatApp() {
         tempSpecIds: selectedTempSpecIds,
         orgId: localStorage.getItem("skn23_org_id") || "",
       })
-      .catch(() => {
-        pushAgent("분석 요청 중 오류가 발생했습니다.");
+      .catch((error) => {
+        if (selectedTempSpecIds.length > 0 && isStartReviewNotFound(error)) {
+          setSelectedTempSpecIds([]);
+          pushAgent("선택된 임시 시방서를 찾을 수 없어 시방서 선택을 해제했습니다. 다시 검토를 실행해 주세요.");
+        } else {
+          pushAgent("분석 요청 중 오류가 발생했습니다.");
+        }
         setAnalyzing(false);
       });
   };
@@ -535,7 +553,7 @@ export default function ChatApp() {
     setSessionId(ns.id);
     setSessions((p) => [ns, ...p]);
     clearReviewUiFully();
-    setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+    setMessages([]);
     setView("chat");
     runDrawReviewExtract();
   };
@@ -558,7 +576,7 @@ export default function ChatApp() {
             }))
         );
       } else {
-        setMessages([{ id: "1", sender: "agent", text: "CAD-Agent가 준비되었습니다. 오토캐드에서 분석을 시작해 주세요." }]);
+        setMessages([]);
       }
       setView("chat");
     }

@@ -236,13 +236,21 @@ export function ViolationPane({
       return { ent, idx, vid, isRes };
     });
 
-    const keyOf = (v: any) =>
-      `${v?.rule || ""}|||${v?.description || ""}|||${v?.suggestion || ""}`;
+    const keyOf = (row: any) => {
+      const v = row.ent?.violation;
+      return [
+        row.vid || "",
+        row.ent?.handle || "",
+        v?.rule || "",
+        v?.description || "",
+        v?.suggestion || "",
+      ].join("|||");
+    };
 
     const map = new Map<string, typeof rows>();
 
     for (const row of rows) {
-      const key = keyOf(row.ent.violation);
+      const key = keyOf(row);
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(row);
     }

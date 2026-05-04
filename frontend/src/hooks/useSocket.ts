@@ -103,7 +103,11 @@ export const useSocket = () => {
               changeMode:             "NONE",
               dirtyCount:             0,
               deltaCount:             0,
+              deltaSize:              0,
               currentSnapshotId:      snapshotId ?? null,
+              currentSnapshotPath:    data.payload?.currentSnapshotPath ?? data.payload?.current_snapshot_path ?? null,
+              latestDeltaPath:        null,
+              pendingAfterResync:     false,
               canReviewStaleSnapshot: false,
               lastError:              null,
             });
@@ -120,7 +124,11 @@ export const useSocket = () => {
             changeMode:             p.change_mode     ?? "NONE",
             dirtyCount:             p.dirty_count     ?? 0,
             deltaCount:             p.delta_count     ?? 0,
+            deltaSize:              p.delta_size      ?? 0,
             currentSnapshotId:      p.current_snapshot_id ?? null,
+            currentSnapshotPath:    p.current_snapshot_path ?? null,
+            latestDeltaPath:        p.latest_delta_path ?? null,
+            pendingAfterResync:     p.pending_after_resync ?? false,
             canReviewStaleSnapshot: p.can_review_stale_snapshot ?? false,
             lastError:              p.last_error      ?? null,
           });

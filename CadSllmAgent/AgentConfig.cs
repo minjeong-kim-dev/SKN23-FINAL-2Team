@@ -33,8 +33,12 @@ namespace CadSllmAgent
         public const int ExtractionEntityChunkSize = 800;
 
         // ── 플러그인 자동 업데이트 설정 ──────────────────────────────────
-        /// <summary>플러그인 자동 업데이트 활성화 여부 (false로 바꾸면 업데이트 체크 안 함)</summary>
+        /// <summary>플러그인 자동 업데이트 활성화 여부 (로컬 DEBUG 빌드에서는 업데이트 체크 안 함)</summary>
+#if DEBUG
+        public const bool AutoUpdateEnabled = false;
+#else
         public const bool AutoUpdateEnabled = true;
+#endif
 
         /// <summary>현재 설치 버전 정보가 기록된 파일명</summary>
         public const string VersionFileName = "version.txt";

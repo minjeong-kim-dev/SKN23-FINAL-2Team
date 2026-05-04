@@ -382,9 +382,11 @@ namespace CadSllmAgent.Services
             }
         }
 
-        public static async Task CommitAutoFixDeltaAsync(List<string> fixedHandles)
+        public static async Task CommitAutoFixDeltaAsync(List<string> fixedHandles, bool appended = false)
         {
-            var batch = new DirtyBatch { Modified = fixedHandles };
+            var batch = appended
+                ? new DirtyBatch { Appended = fixedHandles }
+                : new DirtyBatch { Modified = fixedHandles };
             var response = await ApiClient.SendDirtyBatchAsync(_drawingId, batch);
             await HandleNextModeAsync(batch, response);
         }

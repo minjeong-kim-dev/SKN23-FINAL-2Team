@@ -83,7 +83,11 @@ export interface DrawingState {
   changeMode:             DrawingChangeMode;
   dirtyCount:             number;
   deltaCount:             number;
+  deltaSize:              number;
   currentSnapshotId:      string | null;
+  currentSnapshotPath:    string | null;
+  latestDeltaPath:        string | null;
+  pendingAfterResync:     boolean;
   canReviewStaleSnapshot: boolean;
   lastError:              string | null;
 }
@@ -124,6 +128,7 @@ interface AgentState {
   setSelectedSpecIds: (ids: string[]) => void;
   setSelectedTempSpecIds: (ids: string[]) => void;
   setCadSessionId: (sessionId: string, unmappedLayers?: string[]) => void;
+  clearCadSessionId: () => void;
   setDomainMismatch: (info: DomainMismatchInfo) => void;
   clearDomainMismatch: () => void;
   clearCadUnmapped: () => void;
@@ -174,7 +179,7 @@ export const useAgentStore = create<AgentState>((set) => ({
           stepMs: payload.stepMs,
           totalMs: payload.totalMs,
         },
-        progressLogs: [...state.progressLogs, payload.message],
+        progressLogs: [...state.progressLogs, payload.message].slice(-5),
       };
     }),
   setReviewResults: (data) =>
@@ -198,6 +203,7 @@ export const useAgentStore = create<AgentState>((set) => ({
           : {}),
       },
     }),
+  clearCadSessionId: () => set({ cadEvent: null }),
   setDomainMismatch: (info) => set({ domainMismatch: info, isAnalyzing: false }),
   clearDomainMismatch: () => set({ domainMismatch: null }),
   clearCadUnmapped: () =>
