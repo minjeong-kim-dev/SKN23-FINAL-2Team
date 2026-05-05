@@ -262,14 +262,30 @@ namespace CadSllmAgent.Services
                 $"\n[CAD-Agent] 전체 {all.Count}개 엔티티 {total}회 분할 전송 완료. AI 쪽 세션: {sessionId}");
         }
 
+        public static async Task PostDebugLogAsync(string message, string drawingId = "", string sessionId = "")
+        {
+            try
+            {
+                var body = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    message,
+                    drawing_id = drawingId ?? "",
+                    session_id = sessionId ?? "",
+                }, _jsonOptions);
+                using var content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json");
+                await _httpClient.PostAsync("/api/v1/cad/drawings/debug/log", content);
+            }
+            catch { /* 디버그 전송 실패는 무시 */ }
+        }
+
         public static async Task<DirtyBatchResponse> SendDirtyBatchAsync(
-            string drawingId, DirtyBatch batch)
+            string drawingId, string sessionId, DirtyBatch batch)
         {
             try
             {
                 var body = new
                 {
-                    session_id    = DrawingRevisionTracker.CurrentCadSessionId,
+                    session_id    = sessionId,
                     org_id        = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId,
                     modified      = batch.Modified,
                     appended      = batch.Appended,

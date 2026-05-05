@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using Autodesk.AutoCAD.ApplicationServices;
 using Autodesk.AutoCAD.DatabaseServices;
 using CadSllmAgent.Extraction;
+using CadSllmAgent.Models;
 using AcApp = Autodesk.AutoCAD.ApplicationServices.Application;
 
 namespace CadSllmAgent.Services
@@ -39,6 +40,9 @@ namespace CadSllmAgent.Services
         private static readonly System.Collections.Concurrent.ConcurrentQueue<DirtyBatch>
             _retryQueue = new();
 
+        // Background worker: 동시 실행 1개만 허용
+        private static readonly SemaphoreSlim _workerSem = new SemaphoreSlim(1, 1);
+
         public static string CurrentCadSessionId => _currentCadSessionId;
 
         public static void SetDrawingContext(string sessionId, string drawingId)
@@ -50,7 +54,6 @@ namespace CadSllmAgent.Services
                 $"[DrawingRevisionTracker] context set session={_currentCadSessionId} drawingId={_drawingId}");
         }
 
-        // 기존 호환성 유지
         [Obsolete("Use SetDrawingContext(sessionId, drawingId) instead. MarkSnapshotCached does not set _drawingId and dirty events will be silently dropped.")]
         public static void MarkSnapshotCached(string sessionId)
         {
@@ -75,16 +78,29 @@ namespace CadSllmAgent.Services
 
         public static void UnhookDocumentEvents()
         {
-            if (_hookedDoc == null) return;
+            var doc = _hookedDoc;
+            _hookedDoc = null;
+            if (doc == null) return;
+
             try
             {
-                _hookedDoc.Database.ObjectModified -= OnObjectModified;
-                _hookedDoc.Database.ObjectAppended -= OnObjectAppended;
-                _hookedDoc.Database.ObjectErased   -= OnObjectErased;
-                _hookedDoc.CommandEnded            -= OnCommandEnded;
+                doc.CommandEnded -= OnCommandEnded;
             }
-            catch { }
-            _hookedDoc = null;
+            catch { /* AutoCAD shutdown/document dispose 중이면 무시 */ }
+
+            try
+            {
+                var db = doc.Database;
+                if (db == null) return;
+
+                db.ObjectModified -= OnObjectModified;
+                db.ObjectAppended -= OnObjectAppended;
+                db.ObjectErased   -= OnObjectErased;
+            }
+            catch
+            {
+                // AutoCAD 종료 시점에는 Document/Database가 이미 dispose될 수 있다.
+            }
         }
 
         public static void ResetForDocumentSwitch()
@@ -199,51 +215,164 @@ namespace CadSllmAgent.Services
             }
         }
 
+        // ── OnCommandEnded: UI 스레드는 FlushBatch 후 즉시 반환 ────────────────────
         private static async void OnCommandEnded(object sender, CommandEventArgs e)
         {
-            DirtyBatch? batch = null;
+            // OnCommandEnded 시점에 drawingId/sessionId 스냅샷 — background 처리 중 변경돼도 안전
+            var drawingId = _drawingId;
+            var sessionId = _currentCadSessionId;
+
+            var hasPending = HasPendingChanges();
+            var msg = $"OnCommandEnded cmd={e.GlobalCommandName} suppressDepth={_suppressDepth} " +
+                      $"drawingId={(string.IsNullOrWhiteSpace(drawingId) ? "(없음)" : drawingId)} hasPending={hasPending}";
+            _ = ApiClient.PostDebugLogAsync(msg, drawingId, sessionId);
+
+            if (Volatile.Read(ref _suppressDepth) > 0) return;
+            if (!HasPendingChanges()) return;
+            if (string.IsNullOrWhiteSpace(drawingId)) return;
+
+            var batch = FlushBatch();
+            if (!BatchHasChanges(batch))
+            {
+                _ = ApiClient.PostDebugLogAsync(
+                    "OnCommandEnded flushed empty batch — skip dirty upload",
+                    drawingId,
+                    sessionId);
+                return;
+            }
+
+            // UI 스레드 즉시 반환 — 네트워크 I/O 전체를 background worker에 위임
+            _ = Task.Run(async () => await RunBatchOnBackgroundAsync(drawingId, sessionId, batch));
+        }
+
+        private static bool BatchHasChanges(DirtyBatch batch)
+        {
+            return (batch.Modified?.Count ?? 0) > 0
+                || (batch.Appended?.Count ?? 0) > 0
+                || (batch.Erased?.Count ?? 0) > 0
+                || (batch.LayerAdded?.Count ?? 0) > 0
+                || (batch.LayerDeleted?.Count ?? 0) > 0;
+        }
+
+        // ── Background worker (SemaphoreSlim으로 동시 1개 보장) ──────────────────
+        private static async Task RunBatchOnBackgroundAsync(
+            string drawingId, string sessionId, DirtyBatch batch)
+        {
+            // Worker 이미 실행 중이면 retry queue에 보존 후 반환.
+            // 현재 worker가 끝날 때 queue를 재확인하여 kick하므로 유실 없음.
+            if (!await _workerSem.WaitAsync(0))
+            {
+                _retryQueue.Enqueue(batch);
+                return;
+            }
+
+            bool hadFailure = false;
             try
             {
-                if (Volatile.Read(ref _suppressDepth) > 0) return;
-                if (!HasPendingChanges()) return;
-                if (string.IsNullOrWhiteSpace(_drawingId)) return;
+                // 현재 batch를 queue 끝에 추가하여 drain loop로 통합 처리
+                _retryQueue.Enqueue(batch);
 
-                batch = FlushBatch();
-
-                // 재시도 큐에 남은 batch 먼저 전송
-                while (_retryQueue.TryDequeue(out var retryBatch))
+                while (_retryQueue.TryDequeue(out var current))
                 {
+                    if (!BatchHasChanges(current))
+                        continue;
+
                     try
                     {
-                        var retryResp = await ApiClient.SendDirtyBatchAsync(_drawingId, retryBatch);
-                        await HandleNextModeAsync(retryBatch, retryResp);
+                        var response = await ApiClient.SendDirtyBatchAsync(drawingId, sessionId, current);
+                        await HandleNextModeAsync(drawingId, sessionId, current, response);
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        _retryQueue.Enqueue(retryBatch);
+                        CadDebugLog.Exception("DrawingRevisionTracker.RunBatchOnBackgroundAsync (drain)", ex);
+                        _retryQueue.Enqueue(current); // 유실 방지
+                        hadFailure = true;
                         break;
                     }
                 }
-
-                var response = await ApiClient.SendDirtyBatchAsync(_drawingId, batch);
-                await HandleNextModeAsync(batch, response);
             }
             catch (Exception ex)
             {
-                CadDebugLog.Exception("DrawingRevisionTracker.OnCommandEnded", ex);
-                if (batch != null) _retryQueue.Enqueue(batch);
+                CadDebugLog.Exception("DrawingRevisionTracker.RunBatchOnBackgroundAsync", ex);
+                _retryQueue.Enqueue(batch);
+                hadFailure = true;
+            }
+            finally
+            {
+                _workerSem.Release();
+                // 처리 중 새로 쌓인 항목이 있고 실패가 없었으면 drain kick
+                // 실패한 경우엔 다음 CommandEnded 때 자동 재시도됨
+                if (!hadFailure && !_retryQueue.IsEmpty)
+                    _ = Task.Run(async () => await DrainRetryQueueAsync(drawingId, sessionId));
             }
         }
 
-        private static async Task HandleNextModeAsync(DirtyBatch batch, DirtyBatchResponse response)
+        // ── Retry drain: CommandEnded 없이도 queue 소진 보장 ────────────────────
+        private static async Task DrainRetryQueueAsync(string drawingId, string sessionId)
+        {
+            if (!await _workerSem.WaitAsync(0)) return; // 다른 worker가 이미 처리 중
+
+            bool hadFailure = false;
+            try
+            {
+                while (_retryQueue.TryDequeue(out var batch))
+                {
+                    if (!BatchHasChanges(batch))
+                        continue;
+
+                    try
+                    {
+                        var response = await ApiClient.SendDirtyBatchAsync(drawingId, sessionId, batch);
+                        await HandleNextModeAsync(drawingId, sessionId, batch, response);
+                    }
+                    catch (Exception ex)
+                    {
+                        CadDebugLog.Exception("DrawingRevisionTracker.DrainRetryQueueAsync", ex);
+                        _retryQueue.Enqueue(batch);
+                        hadFailure = true;
+                        break;
+                    }
+                }
+            }
+            finally
+            {
+                _workerSem.Release();
+                if (!hadFailure && !_retryQueue.IsEmpty)
+                    _ = Task.Run(async () => await DrainRetryQueueAsync(drawingId, sessionId));
+            }
+        }
+
+        // ── AutoCAD main context marshal helper ──────────────────────────────────
+        // AutoCAD DB 접근은 반드시 이 헬퍼를 통해 ExecuteInApplicationContext로 marshal
+        private static Task<T?> MarshalToAcContextAsync<T>(Func<T?> action) where T : class
+        {
+            var tcs = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                AcApp.DocumentManager.ExecuteInApplicationContext(_ =>
+                {
+                    try   { tcs.SetResult(action()); }
+                    catch (Exception ex) { tcs.SetException(ex); }
+                }, null);
+            }
+            catch (Exception ex)
+            {
+                tcs.SetException(ex);
+            }
+            return tcs.Task;
+        }
+
+        // ── HandleNextModeAsync (drawingId/sessionId 명시 인자) ──────────────────
+        private static async Task HandleNextModeAsync(
+            string drawingId, string sessionId, DirtyBatch batch, DirtyBatchResponse response)
         {
             switch (response.NextMode)
             {
                 case "INCREMENTAL":
-                    await HandleIncrementalAsync(batch, response);
+                    await HandleIncrementalAsync(drawingId, sessionId, batch, response);
                     break;
                 case "FULL_RESYNC":
-                    await HandleFullResyncAsync(response);
+                    await HandleFullResyncAsync(drawingId, sessionId, response);
                     break;
                 case "WAIT":
                     CadDebugLog.Info(
@@ -252,23 +381,86 @@ namespace CadSllmAgent.Services
             }
         }
 
+        // ── INCREMENTAL: ExtractByHandles는 main context marshal, 나머지는 background ──
         private static async Task HandleIncrementalAsync(
-            DirtyBatch batch, DirtyBatchResponse response)
+            string drawingId, string sessionId, DirtyBatch batch, DirtyBatchResponse response)
         {
-            if (string.IsNullOrEmpty(response.CurrentSnapshotId)) return;
+            if (string.IsNullOrEmpty(response.CurrentSnapshotId))
+            {
+                CadDebugLog.Error("[DrawingRevisionTracker] Incremental skipped: missing snapshot id — requeueing batch");
+                _ = ApiClient.PostDebugLogAsync(
+                    "Incremental skipped: missing snapshot id — requeueing batch",
+                    drawingId,
+                    sessionId);
+                _retryQueue.Enqueue(batch);
+                return;
+            }
 
             var allHandles = batch.Modified.Concat(batch.Appended).ToHashSet(
                 StringComparer.OrdinalIgnoreCase);
-            var doc = AcApp.DocumentManager.MdiActiveDocument;
-            if (doc == null) return;
-            var changedEntities = CadDataExtractor.ExtractByHandles(doc, allHandles);
+            _ = ApiClient.PostDebugLogAsync(
+                $"Incremental start modified={batch.Modified.Count} appended={batch.Appended.Count} erased={batch.Erased.Count} handles={allHandles.Count}",
+                drawingId,
+                sessionId);
 
-            var presign = await ApiClient.RequestDeltaPresignAsync(_drawingId);
-            if (presign == null) return;
+            List<CadEntity> changedEntities = new List<CadEntity>();
+            if (allHandles.Count > 0)
+            {
+                // AutoCAD DB 접근: main context로 marshal
+                var extractTask = MarshalToAcContextAsync(() =>
+                {
+                    var doc = AcApp.DocumentManager.MdiActiveDocument;
+                    if (doc == null) return null;
+                    using (doc.LockDocument())
+                        return CadDataExtractor.ExtractByHandles(doc, allHandles);
+                });
+                var completed = await Task.WhenAny(extractTask, Task.Delay(TimeSpan.FromSeconds(10)));
+                if (!ReferenceEquals(completed, extractTask))
+                {
+                    CadDebugLog.Error("[DrawingRevisionTracker] Incremental extract timeout — requeueing batch");
+                    _ = ApiClient.PostDebugLogAsync(
+                        "Incremental extract timeout — requeueing batch",
+                        drawingId,
+                        sessionId);
+                    _retryQueue.Enqueue(batch);
+                    return;
+                }
+
+                var extracted = await extractTask;
+                if (extracted == null)
+                {
+                    CadDebugLog.Error("[DrawingRevisionTracker] Incremental extract returned null — requeueing batch");
+                    _ = ApiClient.PostDebugLogAsync(
+                        "Incremental extract returned null — requeueing batch",
+                        drawingId,
+                        sessionId);
+                    _retryQueue.Enqueue(batch);
+                    return;
+                }
+                changedEntities = extracted;
+            }
+            _ = ApiClient.PostDebugLogAsync(
+                $"Incremental extracted entities={changedEntities.Count}",
+                drawingId,
+                sessionId);
+
+            // presign / S3 PUT / commit — background thread에서 실행
+            _ = ApiClient.PostDebugLogAsync("Incremental requesting delta presign", drawingId, sessionId);
+            var presign = await ApiClient.RequestDeltaPresignAsync(drawingId);
+            if (presign == null)
+            {
+                CadDebugLog.Error("[DrawingRevisionTracker] RequestDeltaPresignAsync failed — requeueing batch");
+                _ = ApiClient.PostDebugLogAsync(
+                    "RequestDeltaPresignAsync failed — requeueing batch",
+                    drawingId,
+                    sessionId);
+                _retryQueue.Enqueue(batch);
+                return;
+            }
 
             var delta = new
             {
-                drawing_id        = _drawingId,
+                drawing_id        = drawingId,
                 delta_id          = presign.DeltaId,
                 base_snapshot_id  = response.CurrentSnapshotId,
                 created_at        = DateTime.UtcNow.ToString("o"),
@@ -280,18 +472,19 @@ namespace CadSllmAgent.Services
                 layer_added       = batch.LayerAdded.Select(n => new { name = n }),
                 layer_deleted     = batch.LayerDeleted,
                 changed_counts    = new {
-                    modified     = batch.Modified.Count,
-                    appended     = batch.Appended.Count,
-                    erased       = batch.Erased.Count,
-                    layer_added  = batch.LayerAdded.Count,
+                    modified      = batch.Modified.Count,
+                    appended      = batch.Appended.Count,
+                    erased        = batch.Erased.Count,
+                    layer_added   = batch.LayerAdded.Count,
                     layer_deleted = batch.LayerDeleted.Count,
                 },
             };
 
             var deltaJson = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(delta);
+            _ = ApiClient.PostDebugLogAsync($"Incremental delta json size={deltaJson.Length}", drawingId, sessionId);
             await ApiClient.PutToS3Async(presign.UploadUrl, deltaJson);
 
-            bool ok = await ApiClient.CommitDeltaAsync(_drawingId, new DeltaCommitRequest
+            bool ok = await ApiClient.CommitDeltaAsync(drawingId, new DeltaCommitRequest
             {
                 DeltaId        = presign.DeltaId,
                 S3Key          = presign.S3Key,
@@ -306,21 +499,31 @@ namespace CadSllmAgent.Services
                     ["layer_added"]   = batch.LayerAdded,
                     ["layer_deleted"] = batch.LayerDeleted,
                 },
-                SessionId = _currentCadSessionId,
+                SessionId = sessionId,
                 OrgId     = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId,
             });
             if (!ok)
             {
                 CadDebugLog.Error("[DrawingRevisionTracker] CommitDeltaAsync failed — requeueing batch");
+                _ = ApiClient.PostDebugLogAsync(
+                    "CommitDeltaAsync failed — requeueing batch",
+                    drawingId,
+                    sessionId);
                 _retryQueue.Enqueue(batch);
+            }
+            else
+            {
+                _ = ApiClient.PostDebugLogAsync("CommitDeltaAsync ok", drawingId, sessionId);
             }
         }
 
-        private static async Task HandleFullResyncAsync(DirtyBatchResponse response)
+        // ── FULL_RESYNC: ExtractFull은 main context marshal, 나머지는 background ──
+        private static async Task HandleFullResyncAsync(
+            string drawingId, string sessionId, DirtyBatchResponse response)
         {
             using var startContent = new StringContent("{}", Encoding.UTF8, "application/json");
             using var startResp = await ApiClient._httpClient.PostAsync(
-                $"/api/v1/cad/drawings/{_drawingId}/resync/start", startContent);
+                $"/api/v1/cad/drawings/{drawingId}/resync/start", startContent);
             if (!startResp.IsSuccessStatusCode) return;
             var startJson = await startResp.Content.ReadAsStringAsync();
             var startResult = System.Text.Json.JsonSerializer.Deserialize<ResyncStartResponse>(
@@ -329,15 +532,23 @@ namespace CadSllmAgent.Services
 
             try
             {
-                var doc = AcApp.DocumentManager.MdiActiveDocument;
-                if (doc == null)
+                // AutoCAD DB 접근: main context로 marshal
+                var fullDrawing = await MarshalToAcContextAsync(() =>
                 {
-                    await CallResyncFailAsync(startResult.ResyncToken, "doc is null");
+                    var doc = AcApp.DocumentManager.MdiActiveDocument;
+                    if (doc == null) return null;
+                    using (doc.LockDocument())
+                        return CadDataExtractor.ExtractFull(doc);
+                });
+
+                if (fullDrawing == null)
+                {
+                    await CallResyncFailAsync(drawingId, startResult.ResyncToken, "doc is null");
                     return;
                 }
-                var fullDrawing = CadDataExtractor.ExtractFull(doc);
 
-                var presign = await ApiClient.RequestSnapshotPresignAsync(_drawingId);
+                // presign / S3 PUT / commit — background thread에서 실행
+                var presign = await ApiClient.RequestSnapshotPresignAsync(drawingId);
                 if (presign == null) throw new Exception("presign 실패");
 
                 var snapshotBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(fullDrawing);
@@ -345,7 +556,7 @@ namespace CadSllmAgent.Services
 
                 var revHash = Convert.ToHexString(
                     System.Security.Cryptography.SHA256.HashData(snapshotBytes))[..16];
-                bool committed = await ApiClient.CommitSnapshotAsync(_drawingId, new SnapshotCommitRequest
+                bool committed = await ApiClient.CommitSnapshotAsync(drawingId, new SnapshotCommitRequest
                 {
                     SnapshotId   = presign.SnapshotId,
                     S3Key        = presign.S3Key,
@@ -353,7 +564,7 @@ namespace CadSllmAgent.Services
                     EntityCount  = fullDrawing.Entities?.Count ?? 0,
                     RevisionHash = revHash,
                     ResyncToken  = startResult.ResyncToken,
-                    SessionId    = _currentCadSessionId,
+                    SessionId    = sessionId,
                     OrgId        = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId,
                 });
                 if (!committed)
@@ -362,11 +573,11 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("DrawingRevisionTracker.HandleFullResyncAsync", ex);
-                await CallResyncFailAsync(startResult!.ResyncToken, ex.Message);
+                await CallResyncFailAsync(drawingId, startResult!.ResyncToken, ex.Message);
             }
         }
 
-        private static async Task CallResyncFailAsync(string? token, string error)
+        private static async Task CallResyncFailAsync(string drawingId, string? token, string error)
         {
             try
             {
@@ -374,7 +585,7 @@ namespace CadSllmAgent.Services
                     new { resync_token = token, error }, ApiClient._jsonOptions);
                 using var content = new StringContent(body, Encoding.UTF8, "application/json");
                 await ApiClient._httpClient.PostAsync(
-                    $"/api/v1/cad/drawings/{_drawingId}/resync/fail", content);
+                    $"/api/v1/cad/drawings/{drawingId}/resync/fail", content);
             }
             catch (Exception ex)
             {
@@ -387,8 +598,10 @@ namespace CadSllmAgent.Services
             var batch = appended
                 ? new DirtyBatch { Appended = fixedHandles }
                 : new DirtyBatch { Modified = fixedHandles };
-            var response = await ApiClient.SendDirtyBatchAsync(_drawingId, batch);
-            await HandleNextModeAsync(batch, response);
+            var sessionId = _currentCadSessionId;
+            var drawingId = _drawingId;
+            var response = await ApiClient.SendDirtyBatchAsync(drawingId, sessionId, batch);
+            await HandleNextModeAsync(drawingId, sessionId, batch, response);
         }
     }
 }

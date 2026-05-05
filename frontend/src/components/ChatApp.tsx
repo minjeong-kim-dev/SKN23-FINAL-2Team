@@ -58,6 +58,7 @@ export default function ChatApp() {
     clearDomainMismatch,
     progressLine,
     setActiveObjectIds,
+    drawingState,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -427,6 +428,7 @@ export default function ChatApp() {
         .startReview({
           sessionId: sid,
           cadCacheId,
+          drawingId: drawingState?.drawingId || undefined,
           domain,
           activeObjectIds: activeObjectIds,
           reviewMode: mode,
@@ -475,15 +477,9 @@ export default function ChatApp() {
         ? `CAD에서 선택한 ${nSel}개 객체에 대해 시방·규정 위반이 있는지 검토해 주세요.`
         : "도면 전체에 대해 시방·규정 위반을 전수 검토해 주세요.";
 
-    pendingReviewRef.current = {
-      domain: domainCode,
-      mode,
-      prompt: defaultReview,
-    };
     clearResults();
     setResolved(new Set());
     setActiveTab("chat");
-    clearCadSessionId();
     setButtonReviewing(true);
     setAnalyzing(true);
     if (window.chrome?.webview) {
@@ -491,7 +487,38 @@ export default function ChatApp() {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_CAD_REVIEW" }));
       } catch { }
     }
-    sendMessage("EXTRACT_DATA", { domain: domainCode });
+
+    const canSkipExtract =
+      drawingState?.drawingId &&
+      drawingState?.currentSnapshotId &&
+      drawingState.changeMode !== "FULL_RESYNC_PENDING" &&
+      drawingState.changeMode !== "FULL_RESYNC_RUNNING";
+
+    if (canSkipExtract) {
+      // S3에 snapshot이 있으므로 CAD 재추출 없이 바로 검토 요청
+      const sid = sessionId;
+      const orgId = localStorage.getItem("skn23_org_id") || "";
+      agentApi.startReview({
+        sessionId: sid,
+        cadCacheId: cadEvent?.sessionId || sid,
+        drawingId: drawingState!.drawingId,
+        domain: domainCode,
+        activeObjectIds,
+        reviewMode: mode,
+        userPrompt: defaultReview,
+        specDocumentIds: selectedSpecIds,
+        tempSpecIds: selectedTempSpecIds,
+        orgId,
+      }).catch(() => {
+        pushAgent("분석 요청 중 오류가 발생했습니다.");
+        setAnalyzing(false);
+      });
+    } else {
+      // snapshot 없음 → CAD 전체 추출 필요
+      pendingReviewRef.current = { domain: domainCode, mode, prompt: defaultReview };
+      clearCadSessionId();
+      sendMessage("EXTRACT_DATA", { domain: domainCode });
+    }
   };
 
   const handleDomainContinue = () => {
@@ -507,6 +534,7 @@ export default function ChatApp() {
       .confirmReview({
         sessionId: sid,
         cadCacheId,
+        drawingId: drawingState?.drawingId || undefined,
         domain: domainMismatch.original_domain,
         activeObjectIds,
         reviewMode: (selectedSpecIds.length > 0 || selectedTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",
