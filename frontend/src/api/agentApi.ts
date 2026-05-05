@@ -19,6 +19,7 @@ import { getAgentApiHeaders } from "../utils/documentApiAuth";
 export interface AgentReviewRequest {
   sessionId: string;
   cadCacheId?: string;
+  drawingId?: string;
   domain: string;
   activeObjectIds: string[];
   specDocumentIds?: string[];
@@ -65,6 +66,7 @@ export const agentApi = {
       const serverPayload = {
         session_id: payload.sessionId,
         cad_cache_id: payload.cadCacheId || payload.sessionId,
+        drawing_id: payload.drawingId || undefined,
         domain: payload.domain,
         active_object_ids: payload.activeObjectIds,
         spec_document_ids: payload.specDocumentIds,

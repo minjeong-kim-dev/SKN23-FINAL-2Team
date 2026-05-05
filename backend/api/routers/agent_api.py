@@ -81,30 +81,37 @@ async def _load_drawing_for_review(
         _dss = DrawingStateService(redis=get_redis_client(), s3=_s3)
         state = await _dss.get_state(drawing_id)
 
+        print(
+            f"[S3_LOAD] drawing_id={drawing_id} status={state.status} change_mode={state.change_mode} "
+            f"snapshot_id={state.current_snapshot_id} delta_count={state.delta_count} delta_size={state.delta_size}"
+        )
+
         if state.change_mode in ("FULL_RESYNC_PENDING", "FULL_RESYNC_RUNNING"):
+            print(f"[S3_LOAD] drawing_id={drawing_id} ⛔ BLOCKED — change_mode={state.change_mode}")
             return None, True
 
         if state.delta_count > 0:
             try:
+                print(f"[S3_LOAD] drawing_id={drawing_id} delta_count={state.delta_count} → load_merged_drawing 시작")
                 data = await _dss.load_merged_drawing(drawing_id)
+                entity_count = len(data.get("entities") or data.get("elements") or [])
+                print(f"[S3_LOAD] drawing_id={drawing_id} ✅ snapshot+delta merge 완료 entities={entity_count}")
                 return data, False
             except ConflictError:
-                logging.warning(
-                    "[agent_api] drawing_id=%s ConflictError in _load_drawing_for_review"
-                    " — FULL_RESYNC_PENDING 전환됨",
-                    drawing_id,
-                )
+                print(f"[S3_LOAD] drawing_id={drawing_id} ⚠ ConflictError — FULL_RESYNC_PENDING 전환됨")
                 return None, True
 
         if state.current_snapshot_path:
+            print(f"[S3_LOAD] drawing_id={drawing_id} delta 없음 → snapshot 단독 로드 path={state.current_snapshot_path}")
             data = await _s3.load_json(state.current_snapshot_path)
+            entity_count = len(data.get("entities") or data.get("elements") or [])
+            print(f"[S3_LOAD] drawing_id={drawing_id} ✅ snapshot 로드 완료 entities={entity_count}")
             return data, False
 
+        print(f"[S3_LOAD] drawing_id={drawing_id} ❌ snapshot_path 없음 → 로드 실패")
+
     except Exception as _e:
-        logging.warning(
-            "[agent_api] _load_drawing_for_review drawing_id=%s session_id=%s error=%s",
-            drawing_id, session_id, _e,
-        )
+        print(f"[S3_LOAD] drawing_id={drawing_id} session_id={session_id} ❌ 예외={_e}")
 
     return None, False
 
@@ -469,6 +476,7 @@ async def run_agent_background_task(
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
             cache_key = cad_cache_id or session_id
+            _drawing_data_source = "payload" if runtime_drawing_data else "none"
 
             drawing_id_req = (drawing_id or "").strip()
             if drawing_id_req:
@@ -485,9 +493,18 @@ async def run_agent_background_task(
                     return
                 if _loaded:
                     runtime_drawing_data = _loaded  # payload drawing_data를 최신본으로 override
+                    _drawing_data_source = "s3_snapshot_or_merge"
 
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
+                if runtime_drawing_data:
+                    _drawing_data_source = "s3_legacy_cache"
+
+            _entity_count = len(runtime_drawing_data.get("entities") or runtime_drawing_data.get("elements") or [])
+            print(
+                f"[DRAWING_LOAD] session={session_id} drawing_id={drawing_id_req or '(none)'} "
+                f"source={_drawing_data_source} entities={_entity_count}"
+            )
             if _is_review_cancelled(session_id):
                 return
                 
@@ -1042,6 +1059,10 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
 
         # bbox: C# RevCloud/ZoomToEntity 양쪽 모두 null이면 완전히 무기능 → 반드시 채움
         _bbox = _bbox_from_entity(ent)
+        if _bbox is None and fix:
+            stored = (fix.get("proposed_fix") or {}).get("_entity_bbox")
+            if isinstance(stored, dict) and all(k in stored for k in ("x1", "y1", "x2", "y2")):
+                _bbox = stored
 
         annotated_entities.append({
             "handle": _handle,
