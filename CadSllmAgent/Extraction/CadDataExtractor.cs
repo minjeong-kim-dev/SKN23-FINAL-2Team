@@ -495,7 +495,17 @@ namespace CadSllmAgent.Extraction
         }
 
         /// <summary>전체 추출 (DrawingRevisionTracker 용 wrapper)</summary>
-        public static CadDrawingData ExtractFull(Document doc) => Extract();
+        /// LockDocument 범위 안에서 호출되므로 MdiActiveDocument == doc 이 보장되나
+        /// 명시적으로 doc 을 검증해 잘못된 컨텍스트에서의 호출을 조기 감지한다.
+        public static CadDrawingData ExtractFull(Document doc)
+        {
+            if (doc == null) throw new ArgumentNullException(nameof(doc));
+            if (!ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument))
+                throw new InvalidOperationException(
+                    "[CadDataExtractor] ExtractFull: doc is not MdiActiveDocument. " +
+                    "Call from within LockDocument + ExecuteInApplicationContext.");
+            return Extract();
+        }
 
         /// <summary>지정된 handle 집합에 해당하는 엔티티만 추출</summary>
         public static List<CadEntity> ExtractByHandles(Document doc, HashSet<string> handles)

@@ -44,6 +44,199 @@ _FIRE_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# ── Role scoring 상수 ───────────────────────────────────────────────────────
+_AUX_BBOX_PADDING  = 800.0   # aux text bbox 확장량 (drawing unit)
+_AUX_POINT_RADIUS  = 500.0   # aux text bbox 없는 경우 근접 반경
+_MIN_BLOCK_REPEAT  = 3       # 도면 내 블록 반복 횟수 임계값 (실제 설비 신호)
+
+_AUX_TEXT_RE = re.compile(
+    r"범례|기호|비고|내용|수량|일람|상세|설명|표제|도면목록|"
+    r"NOTE|SCHEDULE|TABLE|LEGEND|TITLE|SYMBOL|REMARK",
+    re.IGNORECASE,
+)
+
+
+def _parse_bbox(entity: dict) -> tuple[float, float, float, float] | None:
+    b = entity.get("bbox")
+    if not isinstance(b, dict):
+        return None
+    try:
+        if "x1" in b and "x2" in b:
+            return float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"])
+        if "min_x" in b and "max_x" in b:
+            return (
+                float(b["min_x"]), float(b["min_y"]),
+                float(b["max_x"]), float(b["max_y"]),
+            )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _expand_bbox(
+    bbox: tuple[float, float, float, float], padding: float
+) -> tuple[float, float, float, float]:
+    x1, y1, x2, y2 = bbox
+    return x1 - padding, y1 - padding, x2 + padding, y2 + padding
+
+
+def _bbox_contains_point(
+    bbox: tuple[float, float, float, float], pos: dict
+) -> bool:
+    try:
+        x = float(pos.get("x") or 0)
+        y = float(pos.get("y") or 0)
+    except (TypeError, ValueError):
+        return False
+    x1, y1 = min(bbox[0], bbox[2]), min(bbox[1], bbox[3])
+    x2, y2 = max(bbox[0], bbox[2]), max(bbox[1], bbox[3])
+    return x1 <= x <= x2 and y1 <= y <= y2
+
+
+def _bbox_overlaps(
+    a: tuple[float, float, float, float], b: tuple[float, float, float, float]
+) -> bool:
+    ax1, ay1 = min(a[0], a[2]), min(a[1], a[3])
+    ax2, ay2 = max(a[0], a[2]), max(a[1], a[3])
+    bx1, by1 = min(b[0], b[2]), min(b[1], b[3])
+    bx2, by2 = max(b[0], b[2]), max(b[1], b[3])
+    return not (ax2 < bx1 or bx2 < ax1 or ay2 < by1 or by2 < ay1)
+
+
+def _collect_aux_regions(
+    entities: list[dict],
+) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float]]]:
+    aux_bboxes: list[tuple[float, float, float, float]] = []
+    aux_points: list[tuple[float, float]] = []
+    for ent in entities:
+        raw_type = str(ent.get("raw_type") or ent.get("type") or "").upper()
+        if raw_type not in ("TEXT", "MTEXT", "MLEADER", "LEADER"):
+            continue
+        text = str(ent.get("text") or ent.get("content") or "")
+        if not _AUX_TEXT_RE.search(text):
+            continue
+        bbox = _parse_bbox(ent)
+        if bbox is not None:
+            aux_bboxes.append(_expand_bbox(bbox, _AUX_BBOX_PADDING))
+        else:
+            pos = ent.get("center") or ent.get("insert_point") or ent.get("position")
+            if isinstance(pos, dict):
+                try:
+                    aux_points.append((float(pos["x"]), float(pos["y"])))
+                except (KeyError, TypeError, ValueError):
+                    pass
+    return aux_bboxes, aux_points
+
+
+def _count_block_names(entities: list[dict]) -> dict[str, int]:
+    # 범례 심볼도 포함해 카운트한다. 범례에 동일 블록이 있으면 count가 1 증가하지만
+    # _MIN_BLOCK_REPEAT(3) 판정과 단독등장(1~2) 판정에 미치는 영향이 미미하다.
+    counts: dict[str, int] = {}
+    for ent in entities:
+        raw_type = str(ent.get("raw_type") or ent.get("type") or "").upper()
+        if raw_type not in ("INSERT", "BLOCK"):
+            continue
+        name = str(ent.get("block_name") or ent.get("name") or "")
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def _score_fire_object_role(
+    element: dict,
+    aux_bboxes: list[tuple[float, float, float, float]],
+    aux_points: list[tuple[float, float]],
+    block_counts: dict[str, int],
+) -> tuple[str, int, int]:
+    fire_category = element.get("fire_category", "unknown")
+    layer          = str(element.get("layer") or "")
+    block_name     = str(element.get("block_name") or "")
+    count          = block_counts.get(block_name, 0)
+    pos            = element.get("position") or {}
+    el_bbox        = _parse_bbox(element)
+
+    # ── detector_score ──────────────────────────────────────────────────────
+    detector_score = 0
+    if fire_category != "unknown":
+        detector_score += 2
+    if _has_fire_signal(layer):
+        detector_score += 1
+    if count >= _MIN_BLOCK_REPEAT:
+        detector_score += 1
+
+    # ── aux_score ───────────────────────────────────────────────────────────
+    aux_score = 0
+
+    # [+3] bbox 겹침 OR 내부 포함 (padded aux_bboxes 사용)
+    bbox_hit = False
+    for aux_bbox in aux_bboxes:
+        if el_bbox is not None and _bbox_overlaps(el_bbox, aux_bbox):
+            bbox_hit = True
+            break
+        elif isinstance(pos, dict) and _bbox_contains_point(aux_bbox, pos):
+            bbox_hit = True
+            break
+    if bbox_hit:
+        aux_score += 3
+
+    # [+2] bbox 없는 aux_point 근접 (bbox 히트가 없을 때만)
+    if not bbox_hit and isinstance(pos, dict):
+        try:
+            ex = float(pos.get("x") or 0)
+            ey = float(pos.get("y") or 0)
+        except (TypeError, ValueError):
+            ex, ey = 0.0, 0.0
+        for px, py in aux_points:
+            if math.hypot(ex - px, ey - py) <= _AUX_POINT_RADIUS:
+                aux_score += 2
+                break
+
+    # [+1] layer에 aux 키워드
+    if _AUX_TEXT_RE.search(layer):
+        aux_score += 1
+
+    # [+1] 도면 전체에 1~2회만 등장
+    if 1 <= count <= 2:
+        aux_score += 1
+
+    # ── role 판정 ────────────────────────────────────────────────────────────
+    if aux_score >= 5:
+        role = "fire_aux"
+    elif aux_score >= 3 and detector_score < 3:
+        role = "fire_aux"
+    elif aux_score >= 3 and detector_score >= 3:
+        role = "unknown_fire_symbol"
+    elif fire_category != "unknown" and detector_score >= 2 and aux_score < 3:
+        role = "fire_equipment"
+    else:
+        role = "unknown_fire_symbol"
+
+    return role, detector_score, aux_score
+
+
+def _assign_fire_object_roles(
+    elements: list[dict],
+    aux_bboxes: list[tuple[float, float, float, float]],
+    aux_points: list[tuple[float, float]],
+    block_counts: dict[str, int],
+) -> None:
+    for element in elements:
+        raw_type = str(element.get("raw_type") or "").upper()
+        if raw_type not in ("INSERT", "BLOCK"):
+            element["fire_object_role"] = None
+            continue
+        role, det_score, aux_score = _score_fire_object_role(
+            element, aux_bboxes, aux_points, block_counts
+        )
+        element["fire_object_role"] = role
+        element["_detector_score"]  = det_score
+        element["_aux_score"]       = aux_score
+
+
+def _include_in_topology(el: dict) -> bool:
+    role = el.get("fire_object_role")
+    return role is None or role == "fire_equipment"
+
 
 def _infer_fire_category(layer: str, raw_type: str, block_name: str = "", resolved_type: str = "") -> str:
     text = f"{layer} {raw_type} {block_name} {resolved_type}"
@@ -108,6 +301,7 @@ def _compute_nearest_distances(elements: list, fire_category: str, limit_mm: flo
         el for el in elements
         if isinstance(el, dict)
         and el.get("fire_category") == fire_category
+        and _include_in_topology(el)
         and isinstance(el.get("position"), dict)
     ]
     raw_count = len(targets)
@@ -217,7 +411,7 @@ class ParserAgent:
         skipped_arch = 0
         for ent in entities:
             handle     = str(ent.get("handle") or ent.get("object_id") or "")
-            raw_type   = str(ent.get("type") or "")
+            raw_type   = str(ent.get("raw_type") or ent.get("type") or "")
             layer      = str(ent.get("layer") or "")
             block_name = str(ent.get("block_name") or "")
             attrs      = ent.get("attributes") or ent.get("metadata") or {}
@@ -254,6 +448,7 @@ class ParserAgent:
                 "type":                   resolved_type,
                 "raw_type":               raw_type,
                 "layer":                  layer,
+                "block_name":             block_name,
                 "fire_category":          fire_category,
                 "position":               position,
                 "bbox":                   ent.get("bbox"),
@@ -273,6 +468,16 @@ class ParserAgent:
                 skipped_arch,
                 len(elements),
             )
+
+        # Two-pass: fire_object_role 할당
+        aux_bboxes, aux_points = _collect_aux_regions(entities)
+        block_counts = _count_block_names(entities)
+        _assign_fire_object_roles(elements, aux_bboxes, aux_points, block_counts)
+        logging.debug(
+            "[FireParserAgent] role_scoring: aux_bboxes=%d aux_points=%d",
+            len(aux_bboxes), len(aux_points),
+        )
+
         logging.debug("[FireParserAgent] parse() elements=%d", len(elements))
         return {
             "elements": elements,

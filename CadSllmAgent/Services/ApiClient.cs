@@ -550,6 +550,9 @@ namespace CadSllmAgent.Services
         public List<string> Erased       { get; set; } = new();
         public List<string> LayerAdded   { get; set; } = new();
         public List<string> LayerDeleted { get; set; } = new();
+        // 생성 시점의 drawing/session 컨텍스트 — 도면 전환 후 drain 시에도 올바른 ID 사용을 보장
+        public string DrawingId  { get; set; } = "";
+        public string SessionId  { get; set; } = "";
     }
 
     public class DirtyBatchResponse

@@ -561,11 +561,18 @@ class DrawingStateService:
                 f"[MERGE] drawing={drawing_id} ⚠ stale delta {stale_count}개 제거 "
                 f"(base_snapshot_id 불일치) valid={len(valid_pairs)}"
             )
+            # deltaSize도 재계산 — stale 제거 후 inflate 방지 (compaction 임계치에 영향)
+            # 이미 메모리에 로드된 valid_pairs의 직렬화 크기로 근사 계산
+            import json as _json
+            recalculated_size = sum(
+                len(_json.dumps(d, ensure_ascii=False).encode()) for _, d in valid_pairs
+            )
             pipe = self._redis.pipeline()
             pipe.delete(f"drawing:{drawing_id}:deltaPaths")
             for p, _ in valid_pairs:
                 pipe.rpush(f"drawing:{drawing_id}:deltaPaths", p)
             pipe.set(f"drawing:{drawing_id}:deltaCount", str(len(valid_pairs)), ex=STATUS_TTL)
+            pipe.set(f"drawing:{drawing_id}:deltaSize", str(recalculated_size), ex=STATUS_TTL)
             await pipe.execute()
 
         if not valid_pairs:

@@ -171,7 +171,7 @@ namespace CadSllmAgent.Services
             }
         }
 
-        private static DirtyBatch FlushBatch()
+        private static DirtyBatch FlushBatch(string drawingId, string sessionId)
         {
             lock (_gate)
             {
@@ -190,6 +190,8 @@ namespace CadSllmAgent.Services
                     Erased        = erased,
                     LayerAdded    = new List<string>(_addedLayerNames),
                     LayerDeleted  = new List<string>(_deletedLayerNames),
+                    DrawingId     = drawingId,
+                    SessionId     = sessionId,
                 };
                 ClearAllSets();
                 return batch;
@@ -231,7 +233,8 @@ namespace CadSllmAgent.Services
             if (!HasPendingChanges()) return;
             if (string.IsNullOrWhiteSpace(drawingId)) return;
 
-            var batch = FlushBatch();
+            // drawingId/sessionId를 배치에 심어 drain 중 도면 전환이 발생해도 올바른 ID 사용
+            var batch = FlushBatch(drawingId, sessionId);
             if (!BatchHasChanges(batch))
             {
                 _ = ApiClient.PostDebugLogAsync(
@@ -242,7 +245,7 @@ namespace CadSllmAgent.Services
             }
 
             // UI 스레드 즉시 반환 — 네트워크 I/O 전체를 background worker에 위임
-            _ = Task.Run(async () => await RunBatchOnBackgroundAsync(drawingId, sessionId, batch));
+            _ = Task.Run(async () => await RunBatchOnBackgroundAsync(batch));
         }
 
         private static bool BatchHasChanges(DirtyBatch batch)
@@ -255,8 +258,8 @@ namespace CadSllmAgent.Services
         }
 
         // ── Background worker (SemaphoreSlim으로 동시 1개 보장) ──────────────────
-        private static async Task RunBatchOnBackgroundAsync(
-            string drawingId, string sessionId, DirtyBatch batch)
+        // 각 batch는 생성 시점의 DrawingId/SessionId를 포함하므로 도면 전환 후에도 안전
+        private static async Task RunBatchOnBackgroundAsync(DirtyBatch batch)
         {
             // Worker 이미 실행 중이면 retry queue에 보존 후 반환.
             // 현재 worker가 끝날 때 queue를 재확인하여 kick하므로 유실 없음.
@@ -279,8 +282,11 @@ namespace CadSllmAgent.Services
 
                     try
                     {
-                        var response = await ApiClient.SendDirtyBatchAsync(drawingId, sessionId, current);
-                        await HandleNextModeAsync(drawingId, sessionId, current, response);
+                        // batch 자체의 DrawingId/SessionId 사용 — drain 중 도면 전환 무관
+                        var response = await ApiClient.SendDirtyBatchAsync(
+                            current.DrawingId, current.SessionId, current);
+                        await HandleNextModeAsync(
+                            current.DrawingId, current.SessionId, current, response);
                     }
                     catch (Exception ex)
                     {
@@ -303,12 +309,12 @@ namespace CadSllmAgent.Services
                 // 처리 중 새로 쌓인 항목이 있고 실패가 없었으면 drain kick
                 // 실패한 경우엔 다음 CommandEnded 때 자동 재시도됨
                 if (!hadFailure && !_retryQueue.IsEmpty)
-                    _ = Task.Run(async () => await DrainRetryQueueAsync(drawingId, sessionId));
+                    _ = Task.Run(DrainRetryQueueAsync);
             }
         }
 
         // ── Retry drain: CommandEnded 없이도 queue 소진 보장 ────────────────────
-        private static async Task DrainRetryQueueAsync(string drawingId, string sessionId)
+        private static async Task DrainRetryQueueAsync()
         {
             if (!await _workerSem.WaitAsync(0)) return; // 다른 worker가 이미 처리 중
 
@@ -322,8 +328,10 @@ namespace CadSllmAgent.Services
 
                     try
                     {
-                        var response = await ApiClient.SendDirtyBatchAsync(drawingId, sessionId, batch);
-                        await HandleNextModeAsync(drawingId, sessionId, batch, response);
+                        var response = await ApiClient.SendDirtyBatchAsync(
+                            batch.DrawingId, batch.SessionId, batch);
+                        await HandleNextModeAsync(
+                            batch.DrawingId, batch.SessionId, batch, response);
                     }
                     catch (Exception ex)
                     {
@@ -338,7 +346,7 @@ namespace CadSllmAgent.Services
             {
                 _workerSem.Release();
                 if (!hadFailure && !_retryQueue.IsEmpty)
-                    _ = Task.Run(async () => await DrainRetryQueueAsync(drawingId, sessionId));
+                    _ = Task.Run(DrainRetryQueueAsync);
             }
         }
 
@@ -519,15 +527,26 @@ namespace CadSllmAgent.Services
 
             try
             {
-                // AutoCAD DB 접근: main context로 marshal
-                var fullDrawing = await MarshalToAcContextAsync(() =>
+                // AutoCAD DB 접근: main context로 marshal (60s 타임아웃 — modal dialog 등 AutoCAD가 응답 불가 상태 대비)
+                var marshalTask = MarshalToAcContextAsync(() =>
                 {
                     var doc = AcApp.DocumentManager.MdiActiveDocument;
                     if (doc == null) return null;
                     using (doc.LockDocument())
                         return CadDataExtractor.ExtractFull(doc);
                 });
+                var completedTask = await Task.WhenAny(marshalTask, Task.Delay(TimeSpan.FromSeconds(60)));
+                if (!ReferenceEquals(completedTask, marshalTask))
+                {
+                    CadDebugLog.Error("[DrawingRevisionTracker] FullResync extract timeout (60s) — calling resync fail");
+                    _ = ApiClient.PostDebugLogAsync(
+                        "FullResync extract timeout (60s) — calling resync fail",
+                        drawingId, sessionId);
+                    await CallResyncFailAsync(drawingId, startResult.ResyncToken, "extract timeout (60s)");
+                    return;
+                }
 
+                var fullDrawing = await marshalTask;
                 if (fullDrawing == null)
                 {
                     await CallResyncFailAsync(drawingId, startResult.ResyncToken, "doc is null");
@@ -580,15 +599,13 @@ namespace CadSllmAgent.Services
             }
         }
 
-        public static async Task CommitAutoFixDeltaAsync(List<string> fixedHandles, bool appended = false)
+        // SocketMessageHandler 에서 auto-fix 완료 후 호출 — semaphore 보호된 background worker로 라우팅
+        public static Task CommitAutoFixDeltaAsync(List<string> fixedHandles, bool appended = false)
         {
             var batch = appended
-                ? new DirtyBatch { Appended = fixedHandles }
-                : new DirtyBatch { Modified = fixedHandles };
-            var sessionId = _currentCadSessionId;
-            var drawingId = _drawingId;
-            var response = await ApiClient.SendDirtyBatchAsync(drawingId, sessionId, batch);
-            await HandleNextModeAsync(drawingId, sessionId, batch, response);
+                ? new DirtyBatch { Appended = fixedHandles, DrawingId = _drawingId, SessionId = _currentCadSessionId }
+                : new DirtyBatch { Modified = fixedHandles, DrawingId = _drawingId, SessionId = _currentCadSessionId };
+            return Task.Run(() => RunBatchOnBackgroundAsync(batch));
         }
     }
 }
