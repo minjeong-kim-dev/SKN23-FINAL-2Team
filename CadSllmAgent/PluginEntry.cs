@@ -98,6 +98,7 @@ namespace CadSllmAgent
             {
                 AcApp.Idle -= Application_Idle;
 
+                SafeTaskDispatcher.CaptureUiDispatcher();
                 CadDataExtractor.HookSelectionEvents();
 
                 // 플러그인 자동 업데이트 체크 (논블로킹 — 실패해도 플러그인 동작에 영향 없음)
@@ -146,12 +147,14 @@ namespace CadSllmAgent
             _menuRetryTimer.AutoReset = false;
             _menuRetryTimer.Elapsed += (s, args) =>
             {
-                try
+                SafeTaskDispatcher.EnqueueSafeTask(() =>
                 {
-                    // UI 스레드에서 실행해야 함
-                    AcApp.Idle += MenuRetry_Idle;
-                }
-                catch { }
+                    try
+                    {
+                        AcApp.Idle += MenuRetry_Idle;
+                    }
+                    catch { }
+                });
             };
             _menuRetryTimer.Start();
         }

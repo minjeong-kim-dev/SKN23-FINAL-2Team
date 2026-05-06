@@ -35,6 +35,8 @@ namespace CadSllmAgent.UI
         /// </summary>
         public static void ShowWithAgent(string agentId)
         {
+            if (DispatchIfNeeded(() => ShowWithAgent(agentId))) return;
+
             _lastAgent = agentId;
 
             if (!_isOn)
@@ -56,6 +58,8 @@ namespace CadSllmAgent.UI
         /// <summary>팔레트를 연다. 이미 열려있으면 무시.</summary>
         public static void Show()
         {
+            if (DispatchIfNeeded(Show)) return;
+
             if (_isOn) return;
             OpenPalette();
         }
@@ -63,6 +67,8 @@ namespace CadSllmAgent.UI
         /// <summary>팔레트 ON/OFF 토글.</summary>
         public static void Toggle()
         {
+            if (DispatchIfNeeded(Toggle)) return;
+
             if (_isOn) ClosePalette();
             else
             {
@@ -79,6 +85,7 @@ namespace CadSllmAgent.UI
         {
             try
             {
+                SafeTaskDispatcher.CaptureUiDispatcher();
                 if (_ps == null)
                 {
                     _ps = new PaletteSet(
@@ -99,6 +106,7 @@ namespace CadSllmAgent.UI
                     };
 
                     _webView = new WebView2();
+                    SafeTaskDispatcher.CaptureUiDispatcher(_webView.Dispatcher);
 
                     _webView.CoreWebView2InitializationCompleted += (s, e) =>
                     {
@@ -308,6 +316,14 @@ namespace CadSllmAgent.UI
         private static void SetOn()  => _isOn = true;
         private static void SetOff() => _isOn = false;
 
+        private static bool DispatchIfNeeded(Action action)
+        {
+            var dispatcher = _webView?.Dispatcher ?? System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.CheckAccess()) return false;
+            dispatcher.InvokeAsync(action);
+            return true;
+        }
+
         // ── 유틸 ─────────────────────────────────────────────────────
 
         /// <summary>현재 활성 DWG 파일명을 반환한다.</summary>
@@ -356,7 +372,13 @@ namespace CadSllmAgent.UI
         /// <summary>React(WebView2)에 JSON 메시지를 직접 전송한다.</summary>
         public static void PostMessage(string json)
         {
-            try { _webView?.CoreWebView2?.PostWebMessageAsString(json); }
+            if (_webView == null) return;
+            if (!_webView.Dispatcher.CheckAccess())
+            {
+                _webView.Dispatcher.InvokeAsync(() => PostMessage(json));
+                return;
+            }
+            try { _webView.CoreWebView2?.PostWebMessageAsString(json); }
             catch (System.Exception ex) { Log($"[PostMessage 오류]: {ex.Message}"); }
         }
 
@@ -436,7 +458,11 @@ namespace CadSllmAgent.UI
 
             try
             {
-                AcApp.Idle += OnIdleOnce;
+                SafeTaskDispatcher.EnqueueSafeTask(() =>
+                {
+                    try { AcApp.Idle += OnIdleOnce; }
+                    catch { }
+                });
             }
             catch (Exception ex)
             {

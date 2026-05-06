@@ -43,14 +43,15 @@ namespace CadSllmAgent.Services
             _pendingEntities = new List<AnnotatedEntity>();
         }
 
-        // 파이썬 서버에서 메시지가 오면 호출될 함수
         public static void HandleMessage(string jsonMessage)
         {
-            Document? doc = AcApp.DocumentManager.MdiActiveDocument;
-            Editor? ed = doc?.Editor;
-
-            try
+            SafeTaskDispatcher.EnqueueSafeTask(() =>
             {
+                Document? doc = AcApp.DocumentManager.MdiActiveDocument;
+                Editor? ed = doc?.Editor;
+
+                try
+                {
                 using var jsonDoc = JsonDocument.Parse(jsonMessage);
                 JsonElement root = jsonDoc.RootElement;
                 // CRIT-8: action 필드 없으면 KeyNotFoundException → TryGetProperty로 방어
@@ -116,8 +117,8 @@ namespace CadSllmAgent.Services
                 var jm = jsonMessage ?? "";
                 var preview = jm.Length > 200 ? jm.Substring(0, 200) + "…" : jm;
                 CadDebugLog.Exception("SocketMessageHandler.HandleMessage: " + preview, ex);
-                ed?.WriteMessage($"\n[CAD-Agent] 메시지 처리 오류: {ex.Message} (자세한 내용: CADAGENTLOG)");
             }
+            });
         }
 
         private static void HandleExtractData(Editor? ed, string domainType = "pipe")

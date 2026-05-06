@@ -89,6 +89,8 @@ class Device(Base):
     is_active = Column(Boolean, default=True)
     first_seen = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True), onupdate=func.now())
+    hostname = Column(String(200), nullable=True)
+    os_user = Column(String(100), nullable=True)
     display_name = Column(Text)
 
 

@@ -15,6 +15,7 @@ const STATUS_CONFIG: Record<DrawingStatus, { label: string; colorClass: string }
 };
 
 export function isReviewButtonDisabled(status: DrawingStatus, canReviewStale: boolean): boolean {
+  if (status === "INCREMENTAL_PENDING") return true;
   if (status === "FULL_RESYNC_RUNNING") return true;
   if (status === "FULL_RESYNC_PENDING") return true;
   if (status === "RESYNC_FAILED" && !canReviewStale) return true;

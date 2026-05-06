@@ -346,7 +346,7 @@ class AgentService:
                 or "죄송합니다. 답변을 생성하지 못했습니다."
             )
 
-            if session_id and (summary_text or recent_chat or True):
+            if session_id and (summary_text or recent_chat):
                 try:
                     async with SessionLocal() as db:
                         from sqlalchemy import text as _text

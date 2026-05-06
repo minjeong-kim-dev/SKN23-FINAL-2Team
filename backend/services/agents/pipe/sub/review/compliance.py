@@ -593,6 +593,18 @@ _WATER_EVIDENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GAS_METER_FIRE_CLEARANCE_RE = re.compile(
+    r"(?:가스\s*(?:계량기|미터)|gas\s*meter|meter).*(?:화기|점화|불꽃|fire|ignition)|"
+    r"(?:화기|점화|불꽃|fire|ignition).*(?:가스\s*(?:계량기|미터)|gas\s*meter|meter)",
+    re.IGNORECASE,
+)
+_METER_EVIDENCE_RE = re.compile(
+    r"계량기|미터|METER|GM\b|GAS\s*METER",
+    re.IGNORECASE,
+)
+_LINE_LIKE_RAW_TYPES = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
+_TEXT_RAW_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER"})
+
 
 def _element_domain_text(el: dict | None) -> str:
     """Return searchable object text used to confirm domain on nonstandard layers."""
@@ -626,6 +638,64 @@ def _element_domain_text(el: dict | None) -> str:
 
 def _domain_matches(layer: str, el: dict | None, pattern: re.Pattern) -> bool:
     return bool(pattern.search(layer or "") or pattern.search(_element_domain_text(el)))
+
+
+def _has_gas_meter_object_evidence(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+
+    raw = str(el.get("raw_type") or el.get("type") or "").upper()
+    if raw in _LINE_LIKE_RAW_TYPES or raw in _TEXT_RAW_TYPES:
+        return False
+
+    text = _element_domain_text(el)
+    return bool(_GAS_EVIDENCE_RE.search(text) and _METER_EVIDENCE_RE.search(text))
+
+
+def _filter_unsupported_gas_meter_fire_clearance(
+    violations: list,
+    handle_to_el: dict[str, dict],
+) -> list:
+    """Drop gas-meter/fire clearance claims attached to generic linework.
+
+    The 2 m gas-meter/fire rule needs a gas meter target. On project drawings,
+    layer names like L2/L6 are often user-defined, so a nearby gas label must
+    not turn a polyline symbol/frame into a gas meter clearance violation.
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+
+        joined = " ".join(
+            str(v.get(k) or "")
+            for k in (
+                "reference_rule",
+                "reason",
+                "violation_type",
+                "required_value",
+                "current_value",
+            )
+        )
+        if not _GAS_METER_FIRE_CLEARANCE_RE.search(joined):
+            clean.append(v)
+            continue
+
+        eq_id = str(v.get("equipment_id") or "")
+        el = handle_to_el.get(eq_id)
+        if _has_gas_meter_object_evidence(el):
+            clean.append(v)
+            continue
+
+        logging.warning(
+            "[ComplianceAgent] gas-meter/fire clearance removed: unsupported "
+            "target equipment_id=%s raw_type=%s layer=%s",
+            eq_id,
+            (el or {}).get("raw_type") or (el or {}).get("type"),
+            (el or {}).get("layer"),
+        )
+    return clean
 
 
 def _evidence_row(handle_to_evidence: dict[str, object], eq_id: str) -> tuple[str, dict | None]:
@@ -807,6 +877,7 @@ class ComplianceAgent:
             result = _validate_violations(result)
             result = _filter_domain_mismatch(result, _handle_to_evidence)
             result = _filter_missing_slope_claims(result, _handle_to_el)
+            result = _filter_unsupported_gas_meter_fire_clearance(result, _handle_to_el)
             return _inject_confidence(result, _handle_to_el)
 
         # 청크 분할도 slim된 elements 기준으로 수행
@@ -875,6 +946,7 @@ class ComplianceAgent:
         validated = _validate_violations(deduped)
         filtered = _filter_domain_mismatch(validated, _handle_to_evidence)
         filtered = _filter_missing_slope_claims(filtered, _handle_to_el)
+        filtered = _filter_unsupported_gas_meter_fire_clearance(filtered, _handle_to_el)
         return _inject_confidence(filtered, _handle_to_el)
 
     async def check_compliance(
@@ -950,11 +1022,10 @@ class ComplianceAgent:
             try:
                 d = json.loads(result)
             except Exception:
-                if settings.CAD_JSON_DEBUG:
-                    logging.getLogger(__name__).info(
-                        "[ComplianceAgent] json.loads fail raw_head=%r",
-                        (result or "")[:400],
-                    )
+                logging.getLogger(__name__).warning(
+                    "[ComplianceAgent] json.loads fail raw_head=%r",
+                    (result or "")[:400],
+                )
                 return []
             if settings.CAD_JSON_DEBUG and isinstance(d, dict):
                 viols2 = d.get("violations", [])

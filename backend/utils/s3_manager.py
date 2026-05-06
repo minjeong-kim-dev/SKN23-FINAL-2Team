@@ -132,7 +132,6 @@ class S3Manager:
 
     def head_object_size(self, s3_key: str) -> int | None:
         """S3 객체 존재 여부와 크기 반환. 없으면 None."""
-        from botocore.exceptions import ClientError
         try:
             resp = self.s3_client.head_object(Bucket=self.bucket_name, Key=s3_key)
             return resp["ContentLength"]

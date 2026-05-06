@@ -73,6 +73,8 @@ def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -
 
 _PIPE_TEXT_RAW = frozenset({"TEXT", "MTEXT", "MLEADER"})
 _PIPE_LINE_RAW = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
+_PIPE_SYMBOL_RAW = _PIPE_LINE_RAW | frozenset({"CIRCLE", "ELLIPSE"})
+_GENERIC_LAYER_RE = _re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", _re.IGNORECASE)
 _PIPE_LABEL_RE = _re.compile(
     r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*A?)$|"
     r"레듀샤|휴즈콕|밸브|VALVE|COCK|REDUCER",
@@ -88,6 +90,11 @@ _TITLE_TEXT_FALLBACK_RE = _re.compile(
     r"평면도|도면명|도면번호|축척|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
     _re.IGNORECASE,
 )
+
+
+_USER_SYMBOL_CLUSTER_PAD_MM = 35.0
+_USER_SYMBOL_CLUSTER_MAX_MM = 1400.0
+_USER_SYMBOL_MEMBER_MAX_MM = 1200.0
 
 
 def _xy(point: dict | None) -> tuple[float, float] | None:
@@ -143,6 +150,208 @@ def _distance_to_pipe_line(point: tuple[float, float], el: dict) -> float:
     return _point_to_segment_distance(point, _xy(el.get("start")), _xy(el.get("end")))
 
 
+def _polyline_symbol_like(el: dict, unit_factor: float) -> bool:
+    raw = str(el.get("raw_type") or "").upper()
+    if raw not in {"POLYLINE", "LWPOLYLINE"}:
+        return False
+    if bool(el.get("is_closed")):
+        return True
+    try:
+        if float(el.get("area") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    vertices = el.get("vertices") or []
+    if len(vertices) < 4:
+        return False
+    bbox = el.get("bbox") or {}
+    try:
+        if "x1" in bbox:
+            w = abs(float(bbox["x2"]) - float(bbox["x1"])) * unit_factor
+            h = abs(float(bbox["y2"]) - float(bbox["y1"])) * unit_factor
+        elif "min_x" in bbox:
+            w = abs(float(bbox["max_x"]) - float(bbox["min_x"])) * unit_factor
+            h = abs(float(bbox["max_y"]) - float(bbox["min_y"])) * unit_factor
+        else:
+            pts = [_xy(v) for v in vertices if isinstance(v, dict)]
+            pts = [p for p in pts if p]
+            if len(pts) < 4:
+                return False
+            w = (max(p[0] for p in pts) - min(p[0] for p in pts)) * unit_factor
+            h = (max(p[1] for p in pts) - min(p[1] for p in pts)) * unit_factor
+    except (KeyError, TypeError, ValueError):
+        return False
+    if min(w, h) < 20.0:
+        return False
+    return max(w, h) / max(min(w, h), 1e-9) < 8.0
+
+
+def _bbox_from_points(points: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    pts = [p for p in points if p is not None]
+    if not pts:
+        return None
+    return (
+        min(p[0] for p in pts),
+        min(p[1] for p in pts),
+        max(p[0] for p in pts),
+        max(p[1] for p in pts),
+    )
+
+
+def _element_bbox(el: dict) -> tuple[float, float, float, float] | None:
+    bbox = el.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            if "x1" in bbox:
+                return float(bbox["x1"]), float(bbox["y1"]), float(bbox["x2"]), float(bbox["y2"])
+            if "min_x" in bbox:
+                return float(bbox["min_x"]), float(bbox["min_y"]), float(bbox["max_x"]), float(bbox["max_y"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    raw = str(el.get("raw_type") or "").upper()
+    if raw in {"LINE", "ARC"}:
+        return _bbox_from_points([p for p in (_xy(el.get("start")), _xy(el.get("end"))) if p])
+    if raw in {"POLYLINE", "LWPOLYLINE", "SPLINE"}:
+        pts = [
+            p for p in (_xy(v) for v in (el.get("vertices") or el.get("fit_points") or []) if isinstance(v, dict))
+            if p
+        ]
+        return _bbox_from_points(pts)
+    if raw in {"CIRCLE", "ELLIPSE"}:
+        center = _xy(el.get("center")) or _element_position(el)
+        try:
+            r = float(el.get("radius") or 0)
+        except (TypeError, ValueError):
+            r = 0.0
+        if center and r > 0:
+            return center[0] - r, center[1] - r, center[0] + r, center[1] + r
+
+    p = _element_position(el)
+    if p:
+        return p[0], p[1], p[0], p[1]
+    return None
+
+
+def _bbox_merge(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+
+
+def _bbox_near(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    pad: float,
+) -> bool:
+    return not (
+        a[2] + pad < b[0]
+        or b[2] + pad < a[0]
+        or a[3] + pad < b[1]
+        or b[3] + pad < a[1]
+    )
+
+
+def _bbox_max_dim_mm(bbox: tuple[float, float, float, float], unit_factor: float) -> float:
+    return max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1])) * unit_factor
+
+
+def _is_user_drawn_symbol_candidate(el: dict, unit_factor: float) -> bool:
+    raw = str(el.get("raw_type") or "").upper()
+    if raw not in _PIPE_SYMBOL_RAW or not el.get("handle"):
+        return False
+    if bool(el.get("flag_for_piping_agent")):
+        return False
+    if str(el.get("layer_role") or "").lower() in {"arch", "aux"}:
+        return False
+
+    bbox = _element_bbox(el)
+    if not bbox:
+        return False
+    max_dim = _bbox_max_dim_mm(bbox, unit_factor)
+    if max_dim > _USER_SYMBOL_MEMBER_MAX_MM:
+        return False
+
+    layer = str(el.get("layer") or "").strip()
+    if _GENERIC_LAYER_RE.match(layer):
+        return True
+    if raw in {"CIRCLE", "ELLIPSE"}:
+        return True
+    if _polyline_symbol_like(el, unit_factor):
+        return True
+    return str(el.get("source_attributes") or "").lower() == "text_extracted"
+
+
+def _mark_user_drawn_pipe_symbols(elements: list[dict], unit_factor: float) -> int:
+    """Mark compact user-drawn pipe symbols before topology building.
+
+    Some projects draw valve/meter symbols as loose LINE/POLYLINE/CIRCLE pieces
+    on layers such as L2/L6 instead of using INSERT blocks. Keep them available
+    as pipe-domain context, but exclude them from pipe-run continuity topology.
+    """
+    candidates: list[tuple[dict, tuple[float, float, float, float]]] = []
+    for el in elements or []:
+        if not isinstance(el, dict) or el.get("exclude_from_pipe_topology"):
+            continue
+        if not _is_user_drawn_symbol_candidate(el, unit_factor):
+            continue
+        bbox = _element_bbox(el)
+        if bbox:
+            candidates.append((el, bbox))
+
+    if not candidates:
+        return 0
+
+    pad = _USER_SYMBOL_CLUSTER_PAD_MM / max(unit_factor, 1e-9)
+    seen: set[int] = set()
+    marked = 0
+    for i in range(len(candidates)):
+        if i in seen:
+            continue
+        stack = [i]
+        seen.add(i)
+        comp: list[int] = []
+        cluster_bbox = candidates[i][1]
+        while stack:
+            idx = stack.pop()
+            comp.append(idx)
+            cluster_bbox = _bbox_merge(cluster_bbox, candidates[idx][1])
+            for j, (_, other_bbox) in enumerate(candidates):
+                if j in seen:
+                    continue
+                if _bbox_near(candidates[idx][1], other_bbox, pad):
+                    seen.add(j)
+                    stack.append(j)
+
+        max_dim = _bbox_max_dim_mm(cluster_bbox, unit_factor)
+        if max_dim > _USER_SYMBOL_CLUSTER_MAX_MM:
+            continue
+
+        comp_elements = [candidates[idx][0] for idx in comp]
+        has_shape = any(
+            str(el.get("raw_type") or "").upper() in {"CIRCLE", "ELLIPSE"}
+            or _polyline_symbol_like(el, unit_factor)
+            for el in comp_elements
+        )
+        has_generic = any(_GENERIC_LAYER_RE.match(str(el.get("layer") or "").strip()) for el in comp_elements)
+        if len(comp_elements) < 2 and not has_shape:
+            continue
+        if len(comp_elements) < 3 and not (has_shape or has_generic):
+            continue
+
+        group_id = f"user_pipe_symbol:{marked + 1}"
+        for el in comp_elements:
+            el["geometry_role"] = "pipe_symbol"
+            el["connectivity_role"] = "symbol"
+            el["exclude_from_pipe_topology"] = True
+            el["symbol_group_id"] = group_id
+            el["symbol_detection_reason"] = "compact_user_drawn_layer_symbol"
+            marked += 1
+
+    return marked
+
+
 def _enrich_nearby_pipe_lines_from_text(elements: list[dict], unit_factor: float) -> int:
     """Propagate nearby TEXT/MTEXT/MLEADER pipe labels to line-like pipe elements."""
     if not elements:
@@ -152,6 +361,11 @@ def _enrich_nearby_pipe_lines_from_text(elements: list[dict], unit_factor: float
         if str(e.get("raw_type") or "").upper() in _PIPE_LINE_RAW
         and e.get("handle")
         and str(e.get("layer_role") or "").lower() not in {"arch", "aux"}
+        and not (
+            _GENERIC_LAYER_RE.match(str(e.get("layer") or "").strip())
+            and _polyline_symbol_like(e, unit_factor)
+            and not e.get("flag_for_piping_agent")
+        )
     ]
     if not line_like:
         return 0
@@ -454,6 +668,12 @@ class PipeWorkflowHandler:
                         "[WorkflowHandler] TEXT/MLEADER pipe attributes propagated to %d line elements",
                         _text_enriched,
                     )
+                _symbol_marked = _mark_user_drawn_pipe_symbols(elements, _unit_factor)
+                if _symbol_marked:
+                    logging.info(
+                        "[WorkflowHandler] user-drawn pipe symbol pieces excluded from topology: %d",
+                        _symbol_marked,
+                    )
 
                 # #4 멀티쿼리: domain_hint + drawing_title + TEX 키워드 통합
                 domain_hint    = _drawing_data.get("domain_hint") or None
@@ -556,11 +776,12 @@ class PipeWorkflowHandler:
 
                 # topology 결과 주입
                 parsed["pipe_topology"] = topology
+                _topo_summary = topology.get("summary") or {}
                 logging.info(
                     "[WorkflowHandler] topology runs=%d unconnected=%d blocks=%d | parallel=%.2fs",
-                    topology["summary"]["run_count"],
-                    topology["summary"]["unconnected_lines"],
-                    topology["summary"]["block_count"],
+                    _topo_summary.get("run_count", 0),
+                    _topo_summary.get("unconnected_lines", 0),
+                    _topo_summary.get("block_count", 0),
                     t_parallel,
                 )
 

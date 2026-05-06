@@ -12,6 +12,7 @@ const RECONNECT_DELAY_MS = 3_000;
 
 /** Redis `drawing:{id}` 키 — 팔레트 리마운트 후에도 USER_CHAT에서 복구 */
 export const LAST_CAD_SESSION_STORAGE_KEY = "skn23_last_cad_session_id";
+export type SocketConnectionStatus = "connecting" | "connected" | "disconnected";
 
 export const useSocket = () => {
   const ws = useRef<WebSocket | null>(null);
@@ -19,6 +20,7 @@ export const useSocket = () => {
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connId = useRef(0);
   const [isConnected, setIsConnected] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<SocketConnectionStatus>("connecting");
   const analysisStartedAt = useRef<number | null>(null);
 
   const setAnalyzing       = useAgentStore((state) => state.setAnalyzing);
@@ -48,6 +50,7 @@ export const useSocket = () => {
     clearTimers();
 
     const myId = ++connId.current;
+    setConnectionStatus("connecting");
     const socket = new WebSocket(WS_URL);
     ws.current = socket;
 
@@ -55,6 +58,7 @@ export const useSocket = () => {
       if (connId.current !== myId) { socket.close(); return; }
       console.log("[React] WebSocket 연결 성공");
       setIsConnected(true);
+      setConnectionStatus("connected");
       pingTimer.current = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ action: "PING" }));
@@ -64,7 +68,12 @@ export const useSocket = () => {
 
     socket.onmessage = (event) => {
       if (connId.current !== myId) return;
-      const data = JSON.parse(event.data);
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
 
       switch (data.action) {
         case "PONG":
@@ -277,6 +286,40 @@ export const useSocket = () => {
           break;
         }
 
+        case "DRAWING_RESYNC": {
+          const t = Date.now();
+          addMessage({
+            id: `sync-${t}`,
+            ts: t,
+            sender: "agent",
+            text: data.message ?? data.payload?.message ?? "도면 변경사항 저장 또는 재동기화가 진행 중입니다. 완료 후 다시 시도해 주세요.",
+            timestamp: new Date().toISOString(),
+          });
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
+          break;
+        }
+
+        case "CAD_DISCONNECTED": {
+          const isReviewWaiting = useAgentStore.getState().isAnalyzing;
+          if (!isReviewWaiting) {
+            break;
+          }
+          const t = Date.now();
+          addMessage({
+            id: `cad-off-${t}`,
+            ts: t,
+            sender: "agent",
+            text: data.message ?? data.payload?.message ?? "AutoCAD 플러그인이 연결되어 있지 않습니다. CAD Agent를 다시 연결한 뒤 검토해 주세요.",
+            timestamp: new Date().toISOString(),
+          });
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
+          break;
+        }
+
         case "REVIEW_CANCELLED": {
           setPipelineProgress(null);
           setAnalyzing(false);
@@ -363,13 +406,34 @@ export const useSocket = () => {
     socket.onclose = () => {
       if (connId.current !== myId) return;
       console.log("[React] WebSocket 연결 끊김 — 3초 후 재연결 시도");
+      if (useAgentStore.getState().isAnalyzing) {
+        const t = Date.now();
+        addMessage({
+          id: `ws-close-${t}`,
+          ts: t,
+          sender: "agent",
+          text: "서버 연결이 끊겨 진행 중인 요청을 중단했습니다. 연결이 복구되면 다시 시도해 주세요.",
+          timestamp: new Date().toISOString(),
+        });
+      }
+      setPipelineProgress(null);
+      setAnalyzing(false);
+      analysisStartedAt.current = null;
       setIsConnected(false);
+      setConnectionStatus("disconnected");
       clearTimers();
-      reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY_MS);
+      reconnectTimer.current = setTimeout(() => {
+        setConnectionStatus("connecting");
+        connect();
+      }, RECONNECT_DELAY_MS);
     };
 
     socket.onerror = () => {
+      setPipelineProgress(null);
+      setAnalyzing(false);
+      analysisStartedAt.current = null;
       setIsConnected(false);
+      setConnectionStatus("disconnected");
       socket.close();
     };
   }, [
@@ -415,5 +479,5 @@ export const useSocket = () => {
     }
   }, []);
 
-  return { sendMessage, isConnected };
+  return { sendMessage, isConnected, connectionStatus };
 };

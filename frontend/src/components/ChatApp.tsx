@@ -19,7 +19,7 @@ import ChatMessageRow from "./chat/ChatMessageRow";
 import { Header, TabBar, InputBar } from "./chat/ChatLayout";
 import { ViolationPane } from "./cad/ViolationReview";
 import UnmappedLayersModal from "./cad/UnmappedLayersModal";
-import { isAgentApiRegistered } from "../utils/documentApiAuth";
+import { getDocumentApiHeaders, isAgentApiRegistered } from "../utils/documentApiAuth";
 
 type View = "idle" | "sessions" | "chat";
 type TabId = "chat" | "violations";
@@ -37,8 +37,37 @@ const fmtDate = (iso: string) => {
 const isStartReviewNotFound = (error: unknown) =>
   (error as any)?.response?.status === 404;
 
+const startReviewErrorDetail = (error: unknown) => {
+  const detail = (error as any)?.response?.data?.detail;
+  return typeof detail === "string" && detail.trim() ? detail.trim() : "";
+};
+
+const DOCUMENT_API_BASE =
+  ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
+    "http://localhost:8000") + "/api/v1/documents";
+
+const filterExistingTempSpecIds = async (ids: string[]) => {
+  const orgId = localStorage.getItem("skn23_org_id") || "";
+  const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+  if (!orgId || uniqueIds.length === 0) return [];
+
+  try {
+    const res = await fetch(`${DOCUMENT_API_BASE}/temp?org_id=${encodeURIComponent(orgId)}`, {
+      headers: { ...getDocumentApiHeaders() },
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const existing = new Set(
+      (data.documents || []).map((doc: { id?: unknown }) => String(doc.id || "")),
+    );
+    return uniqueIds.filter((id) => existing.has(id));
+  } catch {
+    return [];
+  }
+};
+
 export default function ChatApp() {
-  const { sendMessage, isConnected } = useSocket();
+  const { sendMessage, isConnected, connectionStatus } = useSocket();
   const {
     messages: chat,
     reviewResults: violations,
@@ -84,6 +113,12 @@ export default function ChatApp() {
     mode: "KEC_ONLY" | "HYBRID";
     prompt: string;
   } | null>(null);
+  // drawingReviewBlocked 해제 시 자동 검토 시작을 위한 펜딩 파라미터
+  const pendingReviewOnReadyRef = useRef<{
+    domain: string;
+    mode: "KEC_ONLY" | "HYBRID";
+    prompt: string;
+  } | null>(null);
 
   const pendingFixCount = (violations as any[]).filter(
     (v) =>
@@ -92,6 +127,15 @@ export default function ChatApp() {
       !resolved.has(String(v.violation.id)),
   ).length;
   const selectedObjectCount = activeObjectIds?.length || 0;
+  const drawingReviewBlocked =
+    drawingState?.changeMode === "INCREMENTAL_PENDING" ||
+    drawingState?.changeMode === "FULL_RESYNC_PENDING" ||
+    drawingState?.changeMode === "FULL_RESYNC_RUNNING" ||
+    drawingState?.status === "INCREMENTAL_PENDING" ||
+    drawingState?.status === "FULL_RESYNC_PENDING" ||
+    drawingState?.status === "FULL_RESYNC_RUNNING" ||
+    (drawingState?.status === "RESYNC_FAILED" && !drawingState.canReviewStaleSnapshot);
+  const reviewButtonDisabled = !isConnected;
 
   const isApiRegistered = () => isAgentApiRegistered();
 
@@ -131,15 +175,20 @@ export default function ChatApp() {
 
   useEffect(() => {
     if (!reviewing) {
+      pendingReviewRef.current = null;
       setButtonReviewing(false);
       setChatGenerating(false);
     }
   }, [reviewing]);
 
   const clearReviewUiFully = useCallback(() => {
+    pendingReviewRef.current = null;
+    pendingReviewOnReadyRef.current = null;
     clearResults();
     setResolved(new Set());
     setActiveTab("chat");
+    setButtonReviewing(false);
+    setChatGenerating(false);
     if (window.chrome?.webview) {
       try {
         window.chrome.webview.postMessage(JSON.stringify({ action: "CLEAR_CAD_REVIEW" }));
@@ -166,6 +215,7 @@ export default function ChatApp() {
       setAgent(id);
       setDwg(file);
       clearReviewUiFully();
+      setSelectedTempSpecIds([]);
       
       // 즉시 채팅창으로 이동하여 체감 속도 향상
       setView("chat");
@@ -181,7 +231,7 @@ export default function ChatApp() {
         console.error("세션 목록 로드 실패:", e);
       }
     },
-    [clearReviewUiFully, setMessages],
+    [clearReviewUiFully, setMessages, setSelectedTempSpecIds],
   );
 
   useEffect(() => {
@@ -219,7 +269,7 @@ export default function ChatApp() {
           const ids = (msg.payload.documents as { temp_document_id?: string }[])
             .map((d) => d.temp_document_id)
             .filter((id): id is string => !!id);
-          setSelectedTempSpecIds(ids);
+          void filterExistingTempSpecIds(ids).then(setSelectedTempSpecIds);
         }
         if (msg.action === "CAD_ANALYZE_COMPLETE" && msg.session_id) {
           const id = String(msg.session_id).trim();
@@ -244,7 +294,7 @@ export default function ChatApp() {
         if (msg.action === "SHOW_VIOLATION_DETAIL") {
           const vid = msg.payload?.violation_id;
           if (vid) {
-            useAgentStore.getState().setSelectedViolationId(String(vid));
+            (useAgentStore.getState() as any).setSelectedViolationId?.(String(vid));
             setActiveTab("violations");
           }
         }
@@ -369,6 +419,7 @@ export default function ChatApp() {
 
   const cancelReview = useCallback(() => {
     pendingReviewRef.current = null;
+    pendingReviewOnReadyRef.current = null;
     let cadSid = (cadEvent?.sessionId || "").trim();
     if (!cadSid) {
       try {
@@ -424,6 +475,9 @@ export default function ChatApp() {
           return;
         }
       }
+      const latestStore = useAgentStore.getState();
+      const requestSpecIds = latestStore.selectedSpecIds;
+      const requestTempSpecIds = latestStore.selectedTempSpecIds;
       agentApi
         .startReview({
           sessionId: sid,
@@ -433,12 +487,12 @@ export default function ChatApp() {
           activeObjectIds: activeObjectIds,
           reviewMode: mode,
           userPrompt: prompt,
-          specDocumentIds: selectedSpecIds,
-          tempSpecIds: selectedTempSpecIds,
+          specDocumentIds: requestSpecIds,
+          tempSpecIds: requestTempSpecIds,
           orgId: localStorage.getItem("skn23_org_id") || "",
         })
         .catch((error) => {
-          if (selectedTempSpecIds.length > 0 && isStartReviewNotFound(error)) {
+          if (requestTempSpecIds.length > 0 && isStartReviewNotFound(error)) {
             setSelectedTempSpecIds([]);
             pushAgent("선택된 임시 시방서를 찾을 수 없어 시방서 선택을 해제했습니다. 다시 검토를 실행해 주세요.");
           } else {
@@ -461,7 +515,7 @@ export default function ChatApp() {
     clearCadSessionId,
   ]);
 
-  const runDrawReviewExtract = () => {
+  const runDrawReviewExtract = async (preferredSessionId?: string) => {
     const domainMap: Record<string, string> = {
       전기: "elec",
       배관: "pipe",
@@ -469,13 +523,24 @@ export default function ChatApp() {
       소방: "fire",
     };
     const domainCode = domainMap[agent] || "elec";
-    const hasSpecs = selectedSpecIds.length > 0 || selectedTempSpecIds.length > 0;
+    const latestStore = useAgentStore.getState();
+    const requestSpecIds = latestStore.selectedSpecIds;
+    const requestTempSpecIds = latestStore.selectedTempSpecIds;
+    const hasSpecs = requestSpecIds.length > 0 || requestTempSpecIds.length > 0;
     const mode = hasSpecs ? "HYBRID" : "KEC_ONLY";
     const nSel = activeObjectIds?.length || 0;
     const defaultReview =
       nSel > 0
         ? `CAD에서 선택한 ${nSel}개 객체에 대해 시방·규정 위반이 있는지 검토해 주세요.`
         : "도면 전체에 대해 시방·규정 위반을 전수 검토해 주세요.";
+
+    if (drawingReviewBlocked) {
+      pendingReviewOnReadyRef.current = { domain: domainCode, mode, prompt: defaultReview };
+      setButtonReviewing(false);
+      setAnalyzing(false);
+      pushAgent("도면 변경사항 저장 또는 재동기화가 진행 중입니다. 완료되면 자동으로 검토를 시작합니다.");
+      return;
+    }
 
     clearResults();
     setResolved(new Set());
@@ -491,26 +556,42 @@ export default function ChatApp() {
     const canSkipExtract =
       drawingState?.drawingId &&
       drawingState?.currentSnapshotId &&
+      drawingState.changeMode !== "INCREMENTAL_PENDING" &&
       drawingState.changeMode !== "FULL_RESYNC_PENDING" &&
       drawingState.changeMode !== "FULL_RESYNC_RUNNING";
 
     if (canSkipExtract) {
       // S3에 snapshot이 있으므로 CAD 재추출 없이 바로 검토 요청
-      const sid = sessionId;
+      let sid = (preferredSessionId || sessionId || "").trim();
+      if (!sid) {
+        try {
+          const ns = await createSession(agent, dwg);
+          sid = ns.id;
+          setSessionId(sid);
+          setSessions((p) => [ns, ...p]);
+        } catch {
+          pushAgent("세션 생성에 실패했습니다.");
+          setButtonReviewing(false);
+          setAnalyzing(false);
+          return;
+        }
+      }
       const orgId = localStorage.getItem("skn23_org_id") || "";
       agentApi.startReview({
         sessionId: sid,
-        cadCacheId: cadEvent?.sessionId || sid,
+        cadCacheId: cadEvent?.sessionId || undefined,
         drawingId: drawingState!.drawingId,
         domain: domainCode,
         activeObjectIds,
         reviewMode: mode,
         userPrompt: defaultReview,
-        specDocumentIds: selectedSpecIds,
-        tempSpecIds: selectedTempSpecIds,
+        specDocumentIds: requestSpecIds,
+        tempSpecIds: requestTempSpecIds,
         orgId,
-      }).catch(() => {
-        pushAgent("분석 요청 중 오류가 발생했습니다.");
+      }).catch((error) => {
+        const detail = startReviewErrorDetail(error);
+        pushAgent(detail ? `분석 요청 중 오류가 발생했습니다: ${detail}` : "분석 요청 중 오류가 발생했습니다.");
+        setButtonReviewing(false);
         setAnalyzing(false);
       });
     } else {
@@ -521,15 +602,45 @@ export default function ChatApp() {
     }
   };
 
-  const handleDomainContinue = () => {
+  useEffect(() => {
+    if (drawingReviewBlocked || !pendingReviewOnReadyRef.current) return;
+    pendingReviewOnReadyRef.current = null;
+    void runDrawReviewExtract(sessionId);
+  }, [
+    drawingReviewBlocked,
+    drawingState?.changeMode,
+    drawingState?.status,
+    drawingState?.currentSnapshotId,
+    sessionId,
+  ]);
+
+  const handleDomainContinue = async () => {
     if (!domainMismatch) return;
     clearDomainMismatch();
+    clearResults();
+    setResolved(new Set());
     setButtonReviewing(true);
     setAnalyzing(true);
     pushAgent(`${domainMismatch.original_domain_kr} 에이전트로 계속 진행합니다...`);
 
-    const sid = sessionId;
+    let sid = sessionId;
+    if (!sid) {
+      try {
+        const ns = await createSession(agent, dwg);
+        sid = ns.id;
+        setSessionId(sid);
+        setSessions((p) => [ns, ...p]);
+      } catch {
+        pushAgent("세션 생성에 실패했습니다.");
+        setButtonReviewing(false);
+        setAnalyzing(false);
+        return;
+      }
+    }
     const cadCacheId = cadEvent?.sessionId ?? "";
+    const latestStore = useAgentStore.getState();
+    const requestSpecIds = latestStore.selectedSpecIds;
+    const requestTempSpecIds = latestStore.selectedTempSpecIds;
     agentApi
       .confirmReview({
         sessionId: sid,
@@ -537,13 +648,13 @@ export default function ChatApp() {
         drawingId: drawingState?.drawingId || undefined,
         domain: domainMismatch.original_domain,
         activeObjectIds,
-        reviewMode: (selectedSpecIds.length > 0 || selectedTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",
-        specDocumentIds: selectedSpecIds,
-        tempSpecIds: selectedTempSpecIds,
+        reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",
+        specDocumentIds: requestSpecIds,
+        tempSpecIds: requestTempSpecIds,
         orgId: localStorage.getItem("skn23_org_id") || "",
       })
       .catch((error) => {
-        if (selectedTempSpecIds.length > 0 && isStartReviewNotFound(error)) {
+        if (requestTempSpecIds.length > 0 && isStartReviewNotFound(error)) {
           setSelectedTempSpecIds([]);
           pushAgent("선택된 임시 시방서를 찾을 수 없어 시방서 선택을 해제했습니다. 다시 검토를 실행해 주세요.");
         } else {
@@ -568,6 +679,7 @@ export default function ChatApp() {
     setSessionId("");
     setInput("");
     clearReviewUiFully();
+    setSelectedTempSpecIds([]);
     setMessages([]);
     setView("chat");
   };
@@ -581,9 +693,10 @@ export default function ChatApp() {
     setSessionId(ns.id);
     setSessions((p) => [ns, ...p]);
     clearReviewUiFully();
+    setSelectedTempSpecIds([]);
     setMessages([]);
     setView("chat");
-    runDrawReviewExtract();
+    void runDrawReviewExtract(ns.id);
   };
 
   const startReview = async (fromListSessionId?: string) => {
@@ -608,7 +721,7 @@ export default function ChatApp() {
       }
       setView("chat");
     }
-    runDrawReviewExtract();
+    void runDrawReviewExtract(fromListSessionId || sessionId);
   };
 
   const getViolationId = (item: any) =>
@@ -736,7 +849,7 @@ export default function ChatApp() {
             text: "선택하신 레이어·블록명 매핑을 저장했습니다. 분석을 이어서 진행합니다.",
           });
           // 매핑 저장 후 자동으로 분석 재시작
-          runDrawReviewExtract();
+          void runDrawReviewExtract();
         }}
       />
 
@@ -757,6 +870,8 @@ export default function ChatApp() {
             onAgentChange={(id: string) => openAgent(id, dwg)}
             onClearSelection={handleClearSelection}
             onNewChat={() => void newSession()}
+            isConnected={isConnected}
+            connectionStatus={connectionStatus}
           />
           <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2">
             {sessions.length === 0 && (
@@ -827,6 +942,7 @@ export default function ChatApp() {
             }}
             onNewChat={() => void newSession()}
             isConnected={isConnected}
+            connectionStatus={connectionStatus}
           />
           <TabBar 
             activeTab={activeTab} 
@@ -901,7 +1017,7 @@ export default function ChatApp() {
                         if (reviewing || buttonReviewing) cancelReview();
                         else startReview();
                       }}
-                      disabled={!isConnected}
+                      disabled={reviewButtonDisabled}
                       className="flex h-7 min-w-20 items-center justify-center gap-1.5 rounded-lg bg-[#0b4a94] px-3.5 text-center text-[13px] font-semibold text-white shadow-md transition-all hover:scale-[1.02] hover:bg-[#0d59b0] active:scale-95 disabled:pointer-events-none disabled:opacity-50"
                     >
                       {reviewing || buttonReviewing

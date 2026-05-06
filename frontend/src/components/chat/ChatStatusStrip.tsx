@@ -88,7 +88,10 @@ function useThinkingLines(agentName: string) {
   const t0 = clientWaitStart ?? Date.now();
   const stepIdx =
     clientLines.length > 0
-      ? Math.floor((Date.now() - t0) / CLIENT_STATUS_ROTATE_MS) % clientLines.length
+      ? Math.min(
+          Math.floor((Date.now() - t0) / CLIENT_STATUS_ROTATE_MS),
+          clientLines.length - 1,
+        )
       : 0;
 
   return {
