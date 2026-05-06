@@ -14,21 +14,6 @@ import re as _re
 import time
 from typing import Any
 
-# ── 디버그 JSON 저장 디렉토리 ───────────────────────────────────────────
-_DEBUG_DIR = r"C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\SKN23-FINAL\SKN23-FINAL-2TEAM\backend\services\agents\elec"
-
-
-def _save_debug(filename: str, data: Any) -> None:
-    """pipeline 중간 결과를 JSON 파일로 저장하는 디버그 헬퍼."""
-    try:
-        os.makedirs(_DEBUG_DIR, exist_ok=True)
-        path = os.path.join(_DEBUG_DIR, filename)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2, default=str)
-        logging.debug("[ElecDebug] 저장 완료: %s", path)
-    except Exception as e:
-        logging.warning("[ElecDebug] 저장 실패 %s: %s", filename, e)
-
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.services.agents.common.base_workflow_handler import BaseWorkflowHandler
@@ -105,6 +90,7 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 spec_guid=context.get("spec_guid"),
                 org_id=context.get("org_id"),
                 domain="elec",
+                limit=args.get("limit", 5),
             )
             logging.info("[ElecDebug] call_query_agent chunks=%d", len(result) if isinstance(result, list) else 0)
             return {"agent": "query", "result": result}

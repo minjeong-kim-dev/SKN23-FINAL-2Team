@@ -14,6 +14,18 @@ export interface MessageSource {
   url?: string;
 }
 
+export interface SuggestedQuery {
+  label: string;
+  query: string;
+}
+
+export interface ResponseMeta {
+  answer_type?: string;
+  used_rag?: boolean;
+  suggested_queries?: SuggestedQuery[];
+  [key: string]: unknown;
+}
+
 export interface Message {
   id: string;
   sender: "user" | "agent" | "system";
@@ -26,6 +38,8 @@ export interface Message {
   streaming?: boolean;                 // true이면 ChatBubble이 타이핑 효과 적용
   thinkingLogs?: string[];             // 분석 과정 로그 (영구 보관용)
   thinkingTime?: number;               // 분석에 걸린 시간 (초)
+  response_meta?: ResponseMeta;        // 백엔드 response_meta (suggested_queries 등)
+  domain?: string;                     // 메시지 발신 시 도메인 ("elec" 등)
 }
 
 export interface Violation {

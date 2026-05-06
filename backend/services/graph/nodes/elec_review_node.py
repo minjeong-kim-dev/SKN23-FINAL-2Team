@@ -224,8 +224,7 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         or rm.get("spec_guid")
         or se.get("spec_guid")
     )
-    active_ids_list = [str(x) for x in (state.get("active_object_ids") or []) if x]
-    active_ids = set(active_ids_list)
+    active_ids = set(state.get("active_object_ids") or [])
     pending_fixes_in = state.get("pending_fixes") or []
 
     # ── 1. 의도 분석 (Router) ──────────────────────────────────────────
@@ -252,7 +251,6 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         "org_id":             org_id,
         "spec_guid":          spec_guid,
         "active_object_ids":  active_ids,
-        "active_object_ids_ordered": active_ids_list,
         "retrieved_laws":     list(state.get("retrieved_laws") or []),
         "current_drawing_id": current_drawing_id,
         "drawing_loaded":     has_drawing,
@@ -470,7 +468,24 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
             intent,
             len(tool_calls.strip()),
         )
-        return await _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
+        # ── [RAG 강제 라우팅]
+        # LLM이 tool_choice=auto 상황에서 법규/시방서 질문을 직접 답변해버리는 것을 방지합니다.
+        # 인사·단순 응답만 direct로 허용하고, 나머지 answer 질의는 call_query_agent로 강제 라우팅합니다.
+        if intent == "answer":
+            _GREET_MSGS = (
+                "안녕", "고마워", "감사", "반가", "수고", "잘 부탁",
+                "hello", "hi", "thanks", "bye", "응", "네", "알겠",
+            )
+            _msg_l = message.strip().lower()
+            _is_greeting = any(k in _msg_l for k in _GREET_MSGS) and len(_msg_l) <= 30
+            if not _is_greeting:
+                logging.info("[ElectricNode] answer 의도 직답 감지 → call_query_agent 강제 라우팅")
+                print(f"[ElectricNode ROUTE] 직답 차단 → call_query_agent 강제 라우팅 (msg={message[:40]}...)")
+                tool_calls = [_make_fallback_call(message, has_drawing, "answer", list(active_ids))]
+            else:
+                return await _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
+        else:
+            return await _format_state(state, [{"agent": "direct", "result": tool_calls.strip()}])
 
     if not isinstance(tool_calls, list) or not tool_calls:
         logging.warning(
@@ -479,6 +494,26 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
             intent,
         )
         tool_calls = [_make_fallback_call(message, has_drawing, intent, list(active_ids))]
+
+    # [RAG 안정화] UI 표시 질의와 내부 검색 질의를 분리합니다.
+    # - suggested_queries/query: 사용자가 보는 짧은 질의
+    # - call_query_agent query: 내부 retrieval 전용 확장 질의(anchor 포함)
+    for tc in tool_calls:
+        if tc.get("function", {}).get("name") == "call_query_agent":
+            args_str = tc["function"].get("arguments", "{}")
+            try:
+                args = json.loads(args_str)
+                display_query = str(args.get("display_query") or args.get("query") or message or "").strip()
+                retrieval_query = _expand_retrieval_query(display_query)
+                args["display_query"] = display_query
+                args["retrieval_query"] = retrieval_query
+                # 기존 query_agent 호환성을 위해 실제 검색 query에는 확장 질의를 넣습니다.
+                args["query"] = retrieval_query
+                args["limit"] = 15 if _is_broad_rag_query(display_query) else int(args.get("limit") or 5)
+                tc["function"]["arguments"] = json.dumps(args, ensure_ascii=False)
+                print(f"[ElectricNode RAG] display_query={display_query[:80]} | retrieval_query={retrieval_query[:120]} | limit={args['limit']}")
+            except Exception as exc:
+                logging.debug("[ElectricNode] query anchor injection skipped: %s", exc)
 
     tool_names = [c["function"]["name"] for c in tool_calls]
     print(f"[ElectricNode TRACK]  선택된 tool: {tool_names}")
@@ -515,6 +550,7 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
     mapping_status = "매핑 완료"   if is_mapped      else "매핑 미완료"
     pending_status = f"수정 대기 {len(pending)}건" if pending else "수정 대기 없음"
 
+    # 도면 설비 목록 힌트
     equipment_hint = ""
     if drawing_loaded and term_map:
         sample = list(term_map.items())[:10]
@@ -522,6 +558,7 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         more   = f"\n  ... 외 {len(term_map) - 10}건" if len(term_map) > 10 else ""
         equipment_hint = f"\n\n[도면 설비 목록 (매핑 후, 최대 10건)]\n{lines}{more}"
 
+    # 수정 대기 항목 힌트
     pending_hint = ""
     if pending:
         lines = "\n".join(
@@ -534,27 +571,29 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
 
     drawing_id_hint = f"\n도면 ID: {drawing_id}" if drawing_id else ""
 
+    # 도면 컨텍스트 및 포커스 정보
     dd = context.get("drawing_data") or {}
     focus_ctx = ""
-    if dd.get("context_mode") == CONTEXT_MODE_FULL_WITH_FOCUS:
+    if dd.get("context_mode") == "full_with_focus": # 기존 상수 사용 시 해당 상수로 변경
         fe = dd.get("focus_extraction") or {}
         n = int(fe.get("entity_count") or 0)
         focus_ctx = (
-            f"\n\n[도면 컨텍스트] JSON에 `entities`는 전체 도면, `focus_extraction`은 사용자가 선택한 구간 스냅샷"
-            f"({n}엔티티)입니다. 위반·수정 판단은 active_object_ids·focus_extraction을 우선하고, "
-            f"주변·연결 관계는 전체 entities에서 확인하세요."
+            f"\n\n[도면 컨텍스트] JSON의 `entities`는 전체 도면, `focus_extraction`은 사용자 선택 구간 스냅샷({n}개 객체)입니다. "
+            f"진단 시 active_object_ids와 focus_extraction을 우선 대조하고, 연결 관계는 전체 entities에서 확인하세요."
         )
 
+    # 라우터 의도에 따른 지시문
     intent = context.get("intent") or "answer"
-    intent_line = (
-        "사용자 의도(라우터): 일반 Q&A/인사/규정 조회 — "
-        "인사나 일상 대화(안녕, 고마워 등)에는 도구 없이 직접 짧은 텍스트로만 답하세요. "
-        "전기설비 법규·시방서·설계 기준 등 기술 질문이면 call_query_agent를 쓰세요. "
-        "call_review_agent(전수 검토)는 ‘도면 검토/위반/전수’를 명시할 때만 쓰세요."
-        if intent == "answer"
-        else
-        f"사용자 의도(라우터): {intent} — review면 전수/위반 분석, action이면 call_action_agent로 선택 객체 수정 검토."
-    )
+    if intent == "answer":
+        intent_line = (
+            "사용자 의도: 일반 질의 및 규정 조회. "
+            "일상 대화는 직접 답하되, 법규·시방서·설계 기준 관련 질문은 반드시 call_query_agent를 사용하세요. "
+            "도면 전체에 대한 위반 분석 요청 시에만 call_review_agent를 호출합니다."
+        )
+    else:
+        intent_line = f"사용자 의도: {intent}. 의도에 따라 검토(review) 또는 수정 실행(action) 도구를 선택하세요."
+
+    active_count = len(context.get('active_object_ids') or [])
 
     return (
         f"당신은 60년 경력의 전기 전문 엔지니어 AI 에이전트입니다.\n"
@@ -566,19 +605,19 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"{pending_hint}"
         f"\n\n[대화 메모리]\n{memory_text}"
         f"\n\n[도구 선택 기준]\n"
-        f"반드시 올바른 JSON 형식을 유지해주세요."
-        f"- call_query_agent  : 시방서·규정·기준 정보 조회 요청\n"
-        f"- call_review_agent : 도면 검토 및 위반사항 분석 요청\n"
-        f"  ※ target_id: 설비 id 하나, 또는 'ALL'. 사용자가 드로잉에서 객체만 골랐으면 "
-        f"컨텍스트의 raw_layout_data가 그 엔티티만 담는 경우가 있으니 ALL로 둬도 그 범위만 검토됨.\n"
-        f"- call_action_agent : 수정 지시 실행. 사용자가 원본 도면을 '수정', '변경', '교체', '옮기기', '그리기', '추가하기' 등을 요청하면 즉시 이 도구를 사용하여 수정/생성 명령을 생성하세요.\n"
-        f"  * 중요: 현재 선택된 객체({len(context.get('active_object_ids') or [])}개)가 있다면 이 도구를 사용하여 즉시 처리하세요.\n\n"
+        f"반드시 올바른 JSON 형식을 유지하고 하나의 도구만 선택하세요.\n"
+        f"- call_query_agent: 행정적 안내나 연락처 정보는 무시하고, 진단에 즉시 활용 가능한 수치(치수, 거리, 전압 등)와 강제 조항만 시방서에서 추출하세요.\n"
+        f"- call_review_agent : 확보된 시방서 기준과 도면의 'raw_layout_data'를 비교하여 위반 사항 및 설계 부적합 분석.\n"
+        f"  ※ target_id: 설비 ID 또는 'ALL'. 사용자 선택 범위가 있다면 그 범위를 우선 검토함.\n"
+        f"- call_action_agent : 도면 수정/변경/교체/이동/추가 지시 실행. 현재 선택된 객체({active_count}개)가 있다면 즉시 처리.\n\n"
         f"[주의사항 - 환각 방지]\n"
-        f"1. 도면의 '표(Table)', '주석(Note)', '도면 범례'에 포함된 선(Line)이나 텍스트는 분석하지 마세요.\n"
-        f"2. 전선 속성(굵기, 재질 등)이 없는 일반 선을 보고 '굵기가 0이다'라고 분석하는 것은 환각입니다. 확실한 전선 객체만 검토하세요.\n"
-        f"3. 동일한 회로에서 발생하는 인접한 위반 사항들은 하나로 통합하여 요약 보고하세요.\n\n"
-        f"[답변 형식] 도구 없이 직접 답할 때는 마크다운(### 소제목, - 글머리, **강조**)으로, "
-        f"조항을 `---` 한 줄로만 이어 붙이지 말고 소제목·목록으로 구분하세요.\n\n"
+        f"1. 도면 틀(Title Block)이나 범례의 일반 정보는 무시하되, '설계 주석(Note)'이나 '시공 지침'에 명시된 기술적 수치는 반드시 분석에 포함하세요.\n"
+        f"2. 전선 속성이 없는 단순 선을 보고 '굵기 0'으로 판단하는 것은 환각입니다. 명확한 속성(Spec)이 부여된 객체만 검토하세요.\n"
+        f"3. 모든 진단은 추측이 아닌 call_query_agent를 통해 확인된 실제 시방서/법규의 수치를 근거로 수행하세요.\n"
+        f"4. 동일 회로 내 인접한 위반 사항들은 하나로 통합하여 요약 보고하세요.\n\n"
+        f"[답변 형식]\n"
+        f"도구 없이 직접 답할 때는 마크다운(### 소제목, - 목록, **강조**)을 사용하세요. "
+        f"규정 조항 등은 나열하지 말고 소제목으로 구분하여 가독성을 높여 답변하세요.\n\n"
         f"반드시 하나의 도구를 선택하세요."
     )
 
@@ -698,12 +737,309 @@ def _spec_text_to_readable_markdown(s: str) -> str:
     return "\n\n".join(blocks)
 
 
+
+def _strip_html(s: str) -> str:
+    """HTML 태그(<br>, <p>, <div> 등)를 제거하고 줄바꿈/공백을 정리합니다."""
+    if not s:
+        return s
+    s = re.sub(r"<br\s*/?>|</?p>|</?div>|</?li>|</?tr>|</?td>|</?th>", "\n", s, flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]+>", "", s)
+    s = (
+        s.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", '"')
+    )
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _detect_answer_style(user_request: str) -> str:
+    """사용자 질문에 맞춰 RAG 답변 형식을 분기합니다."""
+    q = (user_request or "").strip()
+    q_lower = q.lower()
+    if any(k in q for k in (
+        "rule JSON", "rule json", "rule_json",
+        "자동 검토 rule", "JSON으로 변환", "json으로 변환",
+        "자동 판정 조건", "자동판정", "CAD 판정",
+        "자동 검토 가능", "자동검토 가능", "자동 검토 rule 기준",
+    )):
+        return "auto_review_report"
+    if any(k in q for k in ("도면", "검토", "위반", "판정", "자동검토", "표로", "표 형식", "테이블")) or "cad" in q_lower:
+        return "review_table"
+    if any(k in q for k in ("정리", "요약", "한눈에", "정돈", "레포트", "보고서", "리포트")):
+        return "structured_summary"
+    if any(k in q for k in ("색상", "생상", "상별", "이격거리", "거리", "수치", "얼마", "기준값", "규격")):
+        return "focused_detail"
+    if any(k in q for k in ("설명", "알려", "뭐야", "무엇", "대해")):
+        return "simple_explain"
+    return "structured_summary"
+
+
+def _style_instruction(answer_style: str) -> str:
+    if answer_style == "focused_detail":
+        return (
+            "[답변 형식 - focused_detail]\n"
+            "표를 만들지 마세요. 사용자가 물은 특정 항목만 간결하게 정리하세요.\n"
+            "반드시 다음 섹션을 빠짐없이 포함하세요:\n\n"
+            "### 핵심 기준\n"
+            "- 기준명/조항: 검색 결과에 있는 명칭과 조항만 작성\n"
+            "- 적용 대상: 검색 결과에 있는 범위만 작성\n\n"
+            "### 세부 내용\n"
+            "- 필요한 값을 항목별 bullet로 작성\n"
+            "- 색상/수치/거리 등은 한 줄씩 분리. 실제 수치/색상을 본문에 직접 명시하세요. '표 참조' 같은 회피성 문구 금지.\n\n"
+            "### 적용 및 주의사항\n"
+            "- 예외, 기존 전선 허용, 표시 방법 등 검색 결과에 있는 내용만 작성\n"
+        )
+    if answer_style == "structured_summary":
+        return (
+            "[답변 형식 - structured_summary]\n"
+            "섹션과 bullet 중심의 리포트 형식으로 정리하세요.\n"
+            "반드시 아래의 4개 섹션을 정확한 이름으로 빠짐없이 포함하세요:\n\n"
+            "### 기준 요약\n"
+            "- 기준명:\n"
+            "- 적용범위:\n"
+            "- 핵심 원칙:\n\n"
+            "### 주요 기준\n"
+            "- 검색 결과의 핵심 기준을 항목별로 상세 정리\n"
+            "- 실제 색상/수치/기준값이 검색 결과에 있으면 반드시 답변 본문에 직접 포함하고, '표 참조'만 쓰지 마세요.\n\n"
+            "### CAD 검토 가능성\n"
+            "- 자동 검토 가능:\n"
+            "- 부분 가능:\n"
+            "- 도면만으로 판단 불가:\n\n"
+            "### 적용 및 주의사항\n"
+            "- 예외/주의사항/추가 확인 필요 사항\n"
+        )
+    if answer_style == "review_table":
+        return (
+            "[답변 형식 - cad_review]\n"
+            "CAD 검토에 쓰기 위한 표 형식으로 작성하세요.\n"
+            "반드시 아래의 4개 섹션을 정확한 이름으로 빠짐없이 포함하세요:\n\n"
+            "### 설계·시공 기준\n"
+            "- 요약된 원칙을 짧게 적고, 아래 표를 작성하세요.\n"
+            "| 항목 | 적용 대상 | 조건 | 요구사항 | 정량 기준 | 예외/주의 |\n"
+            "|---|---|---|---|---|---|\n"
+            "| 검색 결과 기반 | ... | ... | 실제 값 명시 | 수치/정량값 또는 없음 | ... |\n\n"
+            "### CAD 검토 포인트\n"
+            "- CAD 판정을 위해 추출해야 할 속성(레이어, 블록, 텍스트, 색상 등)과 판정 로직을 명시하세요.\n\n"
+            "### 자동 판정 가능 여부\n"
+            "- 가능 / 부분 가능 / 불가 로 구분하여 항목별로 작성\n\n"
+            "### 한계\n"
+            "- 도면만으로는 파악할 수 없는 현장 시공적 한계나 정보 부족 사항을 반드시 적으세요.\n"
+        )
+    if answer_style == "auto_review_report":
+        return (
+            "[답변 형식 - auto_validation]\n"
+            "설계자/CAD 검토자가 읽는 '자동 검토 가능 조건 리포트'를 작성하세요.\n"
+            "JSON, dict, 배열, 내부 데이터 구조를 절대 출력하지 마세요.\n"
+            "반드시 아래의 5개 섹션을 정확한 이름으로 빠짐없이 포함하세요:\n\n"
+            "### 자동 검토 가능 항목\n"
+            "- 검색 결과에서 CAD로 자동 확인 가능한 항목을 bullet로 나열\n\n"
+            "### CAD 판정 방식\n"
+            "- 각 항목을 어떤 CAD 속성(Color Index, RGB, Layer Name, Block Attribute, Text Annotation 등)으로 판정하는지 구체적으로 작성\n\n"
+            "### 자동 판정 가능 여부\n"
+            "| 항목 | 가능 여부 |\n"
+            "|---|---|\n"
+            "| 항목명 | 가능 / 부분 가능 / 불가 |\n\n"
+            "### 필요 CAD 데이터\n"
+            "- 판정에 필요한 CAD 객체 속성 목록\n\n"
+            "### 한계\n"
+            "- CAD 속성만으로 판단 불가한 사항을 반드시 작성\n"
+        )
+    return (
+        "[답변 형식 - simple_explain]\n"
+        "표를 만들지 마세요. 설명형으로 답하되, 반드시 아래의 3개 섹션을 정확한 이름으로 빠짐없이 포함하세요:\n\n"
+        "### 개요\n"
+        "- 사용자가 물은 기준의 목적과 적용범위를 간단히 설명\n\n"
+        "### 핵심 내용\n"
+        "- 검색 결과에 있는 기준만 bullet로 정리\n"
+        "- 실제 색상/수치/기준값이 검색 결과에 있으면 답변에 직접 명시하세요.\n\n"
+        "### 주의사항\n"
+        "- 예외 또는 추가 확인 사항 작성\n"
+    )
+
+
+def _build_rag_answer_prompt(*, user_request: str, context_text: str, answer_style: str) -> str:
+    return (
+        "당신은 전기설비 법규·시방서·설계기준을 근거 기반으로 정리하는 최고 수준의 엔지니어링 AI입니다.\n"
+        "아래 [검색 결과]에 실제로 포함된 내용만 근거로 사용자의 질문에 답하되, 반드시 주어진 답변 형식과 섹션을 준수하세요.\n\n"
+        "[절대 규칙 - Synthesis Consistency]\n"
+        "1. 지정된 섹션 제목(###)은 하나라도 누락해서는 안 됩니다.\n"
+        "2. 검색 결과에 실제 데이터가 있으면 '표 참조', '관련 규정을 확인하세요' 같은 회피성 문구 대신 본문에 직접 통합하세요.\n"
+        "3. 검색 결과에 없는 수치, 예외, 조항, 기준명, 표 내용을 창작하지 마세요.\n"
+        "4. 표/별표/조항 번호를 제시할 때는 검색 결과에 포함된 실제 기준값을 함께 제시하세요.\n"
+        "5. 문서 표지, 목차, 작성기관, 연락처, 위원 명단은 질문과 무관하므로 제외하세요.\n"
+        "6. '충분히', '적절히', '고려한다' 같은 추상 표현은 판정 기준처럼 쓰지 마세요.\n"
+        "7. HTML 태그(<br>, <p>, <div>, <span> 등) 금지. 마크다운만 사용하세요.\n\n"
+        f"{_style_instruction(answer_style)}\n"
+        f"[검색 결과]\n{context_text}\n\n"
+        f"사용자 질문: {user_request}"
+    )
+
+
+def _clean_followup_base(user_request: str) -> str:
+    """후속 버튼 질의의 기준 주제를 원문에서 최대한 보존해서 추출합니다."""
+    base = (user_request or "전기설비 기준").strip()
+    remove_patterns = [
+        r"\s*리포트\s*형식으로\s*정리\s*$",
+        r"\s*보고서\s*형식으로\s*정리\s*$",
+        r"\s*CAD\s*검토\s*기준\s*(중심으로)?\s*(설명|정리)?\s*$",
+        r"\s*도면\s*검토\s*기준\s*(으로)?\s*(설명|정리)?\s*$",
+        r"\s*자동\s*검토\s*rule\s*(기준으로)?\s*변환\s*$",
+        r"\s*자동\s*판정\s*조건\s*(으로)?\s*변환\s*$",
+        r"\s*자동\s*검토\s*가능\s*조건\s*(으로)?\s*정리\s*$",
+        r"\s*rule\s*JSON\s*(으로)?\s*변환\s*$",
+        r"\s*JSON\s*(으로)?\s*변환\s*$",
+        r"\s*정리\s*$",
+        r"\s*요약\s*$",
+        r"\s*설명\s*$",
+    ]
+    for pat in remove_patterns:
+        base = re.sub(pat, "", base, flags=re.IGNORECASE).strip()
+    base = re.sub(r"\s*(에\s*대해|에\s*대한|관련|기준을|기준|에\s*관해)\s*$", "", base).strip()
+    return base or (user_request or "전기설비 기준").strip() or "전기설비 기준"
+
+
+def _is_broad_rag_query(query: str) -> bool:
+    """설명/정리/검토 기준처럼 넓게 묻는 질의는 더 많은 chunk를 가져옵니다."""
+    q = (query or "").lower()
+    return any(k in q for k in (
+        "정리", "설명", "요약", "리포트", "보고서", "기준", "무엇", "대해",
+        "검토 기준", "자동 판정", "자동 검토", "cad 판정", "rule", "규정", "시방",
+        "explain", "summary", "report", "review", "validation", "criteria",
+    ))
+
+
+def _add_anchor_if_matched(topic: str, triggers: tuple[str, ...], anchors: list[str], bucket: list[str]) -> None:
+    t = topic.lower()
+    if any(k.lower() in t for k in triggers):
+        bucket.extend(anchors)
+
+
+def _build_search_anchor_from_topic(topic: str) -> str:
+    """주제별 검색 anchor를 동적으로 붙입니다.
+
+    주제를 특정 문구로 대체하지 않고, 내부 검색 정확도를 높이기 위한 보조 키워드만 반환합니다.
+    완전히 매칭되지 않는 주제는 빈 문자열을 반환하여 semantic retrieval을 그대로 사용합니다.
+    """
+    topic = topic or ""
+    anchors: list[str] = []
+
+    _add_anchor_if_matched(topic,
+        ("전선식별", "전선 식별", "상별", "색상", "생상", "보호도체", "중성선", "phase", "conductor", "color", "colour", "컬러", "도체"),
+        ["KEC 121.2", "표 121.2-1", "KS C IEC 60445", "전선 색상", "상선", "중성선", "보호도체", "L1", "L2", "L3", "N", "PE"], anchors)
+    _add_anchor_if_matched(topic,
+        ("이격", "거리", "간격", "분리", "clearance", "spacing", "separation"),
+        ["이격거리", "최소 이격거리", "전선 간 이격", "설치 간격", "안전거리"], anchors)
+    _add_anchor_if_matched(topic,
+        ("내진", "지진", "정착", "앵커", "재현주기", "성능목표", "seismic", "anchor"),
+        ["내진성능목표", "재현주기", "기능수행", "인명보호", "설비등급", "시설물 관리등급", "정착부"], anchors)
+    _add_anchor_if_matched(topic,
+        ("접지", "보호접지", "등전위", "접지선", "ground", "grounding", "earthing", "bonding"),
+        ["접지", "보호도체", "PE", "등전위", "접지저항", "접지선"], anchors)
+    _add_anchor_if_matched(topic,
+        ("배선", "전로", "케이블", "전선관", "배관", "트레이", "tray", "cable", "conduit", "raceway"),
+        ["배선", "전로", "케이블", "전선관", "케이블 트레이", "시공 기준"], anchors)
+    _add_anchor_if_matched(topic,
+        ("변압기", "트랜스", "transformer", "용량 선정", "수변전"),
+        ["변압기", "정격용량", "부하율", "수변전설비", "변압기 용량", "보호장치"], anchors)
+    _add_anchor_if_matched(topic,
+        ("mccb", "차단기", "배선용 차단기", "차단 용량", "차단전류", "보호협조", "breaker", "breaking capacity", "icu", "ics"),
+        ["MCCB", "차단기", "차단용량", "정격전류", "단락전류", "Icu", "Ics", "보호협조"], anchors)
+    _add_anchor_if_matched(topic,
+        ("허용전류", "전류용량", "ampacity", "도체 단면적", "전선 굵기", "케이블 굵기"),
+        ["허용전류", "전선 굵기", "도체 단면적", "케이블 허용전류", "보정계수", "온도 보정"], anchors)
+    _add_anchor_if_matched(topic,
+        ("전압강하", "전압 강하", "voltage drop"),
+        ["전압강하", "전압 강하율", "전선 길이", "부하전류", "허용 전압강하"], anchors)
+    _add_anchor_if_matched(topic,
+        ("피뢰", "피뢰기", "서지", "spd", "surge", "lightning"),
+        ["피뢰기", "서지보호장치", "SPD", "접지", "뇌보호", "서지"], anchors)
+    _add_anchor_if_matched(topic,
+        ("ups", "무정전", "비상전원", "예비전원", "발전기", "generator", "emergency power"),
+        ["UPS", "무정전전원장치", "비상전원", "예비전원", "발전기", "축전지", "절체"], anchors)
+    _add_anchor_if_matched(topic,
+        ("조도", "조명", "illumination", "lighting", "lux"),
+        ["조도", "조명설비", "조도 기준", "lux", "비상조명", "등기구"], anchors)
+    _add_anchor_if_matched(topic,
+        ("방폭", "폭발위험", "위험장소", "explosion", "hazardous"),
+        ["방폭", "폭발위험장소", "위험장소", "방폭전기설비", "방폭 등급"], anchors)
+    _add_anchor_if_matched(topic,
+        ("전력품질", "고조파", "역률", "무효전력", "power quality", "harmonic", "power factor"),
+        ["전력품질", "고조파", "역률", "무효전력", "전압변동", "플리커"], anchors)
+
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for a in anchors:
+        if a and a not in seen:
+            seen.add(a)
+            uniq.append(a)
+    return " ".join(uniq)
+
+
+def _expand_retrieval_query(display_query: str) -> str:
+    """사용자에게 보이는 질의는 보존하고, 내부 검색 query에만 anchor를 붙입니다."""
+    q = (display_query or "").strip()
+    anchor = _build_search_anchor_from_topic(q)
+    if anchor and anchor not in q:
+        return f"{q} {anchor}".strip()
+    return q
+
+
+def _make_followup_query(topic: str, intent_suffix: str) -> str:
+    """버튼에 표시/전송되는 질의는 짧고 자연스럽게 유지합니다.
+
+    검색 anchor는 _run_electric()에서 내부 retrieval_query로만 확장합니다.
+    """
+    topic = (topic or "전기설비 기준").strip()
+    return f"{topic} {intent_suffix}".strip()
+
+
+def _build_suggested_queries(user_request: str, answer_style: str) -> list[dict[str, str]]:
+    """프론트에서 버튼/칩으로 렌더링할 추천 질의 목록을 생성합니다.
+
+    - query: 사용자가 보게 될 짧은 후속 질의
+    - retrieval_query: 내부 검색용 확장 질의(프론트가 무시해도 백엔드에서 재확장 가능)
+    """
+    topic = _clean_followup_base(user_request)
+    suggestions: list[dict[str, str]] = []
+
+    def item(label: str, suffix: str) -> dict[str, str]:
+        display_query = _make_followup_query(topic, suffix)
+        return {
+            "label": label,
+            "query": display_query,
+            "display_query": display_query,
+            "retrieval_query": _expand_retrieval_query(display_query),
+        }
+
+    if answer_style != "structured_summary":
+        suggestions.append(item("리포트 형식으로 보기", "리포트 형식으로 정리"))
+    if answer_style != "review_table":
+        suggestions.append(item("도면 검토 기준으로 보기", "CAD 검토 기준 중심으로 정리"))
+    if answer_style != "auto_review_report":
+        suggestions.append(item("자동 판정 조건으로 변환", "자동 검토 가능 조건으로 정리"))
+    return suggestions[:3]
+
+def _format_suggested_queries_block(suggested_queries: list[dict[str, str]]) -> str:
+    """프론트 버튼 미구현 상태에서도 사용자가 클릭형 작업을 인지할 수 있도록 하단 섹션을 붙입니다."""
+    if not suggested_queries:
+        return ""
+    lines = ["\n\n### 관련 작업"]
+    for item in suggested_queries:
+        label = str(item.get("label") or "").strip()
+        query = str(item.get("query") or "").strip()
+        if label and query:
+            lines.append(f"- [{label}](chat-action://send?query={query})")
+    return "\n".join(lines)
+
 def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 5) -> str:
     out_parts: list[str] = []
     n = 0
     for r in chunks:
         if not isinstance(r, dict): continue
-        content = (r.get("content") or "").strip()
+        content = _strip_html((r.get("content") or "").strip())
         if not content: continue
         n += 1
         if n > max_chunks: break
@@ -726,6 +1062,8 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
     final_message                     = ""
     current_step: CurrentStep         = "agent_completed"
     response_meta: dict[str, Any]     = {}
+    # 사용자 원문 질문: RAG 답변 스타일 분기/추천 질의 생성에 사용
+    user_request: str = str(state.get("user_request") or "").strip()
 
     for block in (workflow_results if isinstance(workflow_results, list) else []):
         agent  = block.get("agent")
@@ -736,24 +1074,36 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             ch_list = [r for r in result if isinstance(r, dict) and (r.get("content") or "").strip()]
             if ch_list:
                 context_text = _rag_chunks_to_readable_markdown(ch_list)
-                prompt = (
-                    f"다음은 검색된 전기 시방서 및 규정 내용입니다. 이 정보를 바탕으로 사용자의 질문에 자연스럽고 친절하게 요약된 답변을 작성해주세요.\n"
-                    f"답변은 Markdown 형식을 사용하여 보기 좋게 정리해주세요.\n\n"
-                    f"[검색 결과]\n{context_text}\n\n"
-                    f"사용자 질문: {state.get('user_request')}"
+                answer_style = _detect_answer_style(user_request)
+                print(f"[RAG DEBUG] answer_style: {answer_style}")
+                prompt = _build_rag_answer_prompt(
+                    user_request=user_request,
+                    context_text=context_text,
+                    answer_style=answer_style,
                 )
-                summary = await llm_service.generate_answer([{"role": "user", "content": prompt}])
-                final_message = summary if isinstance(summary, str) else context_text
+                try:
+                    summary = await llm_service.generate_answer([{"role": "user", "content": prompt}])
+                    final_message = summary if isinstance(summary, str) and summary.strip() else context_text
+                except Exception as exc:
+                    logging.warning("[ElectricNode] RAG summary generation failed: %s", exc, exc_info=True)
+                    final_message = context_text
             else:
+                answer_style = _detect_answer_style(user_request)
                 final_message = "관련 시방 조항을 찾지 못했습니다."
             
             current_step   = "query_completed"
             retrieved_laws = _to_law_references(result)
             meta_rows = [_chunk_to_meta_row(r) for r in result if isinstance(r, dict)]
+            answer_style = _detect_answer_style(user_request)
+            suggested_queries = _build_suggested_queries(user_request, answer_style) if ch_list else []
+            final_message = _strip_html(final_message)
+            # suggested_queries는 response_meta로만 전달하고, 본문에는 markdown 링크를 붙이지 않습니다.
             final_message += _format_rag_footer(meta_rows, n_chunks=len(result))
             response_meta = {
                 "answer_type": "rag_query",
                 "used_rag": bool(result),
+                "answer_style": answer_style,
+                "suggested_queries": suggested_queries,
                 "retrieval": _retrieval_block_compact(meta_rows),
             }
 
@@ -833,6 +1183,8 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
 
     if (not violations) and pending_fixes:
         violations = _violations_from_pending_fixes(pending_fixes)
+
+    final_message = _strip_html(final_message)
 
     review_result: ReviewResult = {
         "is_violation":    len(violations) > 0,
