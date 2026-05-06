@@ -8,6 +8,7 @@ Description : 도메인별 agent 실행 요청을 받고 LangGraph review workfl
 import time
 import json
 import logging
+from uuid import UUID
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
@@ -244,6 +245,14 @@ async def start_agent_review(
     auth_org_id: str = Depends(get_authenticated_org_id),
 ):
     try:
+        body.session_id = (body.session_id or "").strip()
+        if not body.session_id:
+            raise HTTPException(status_code=400, detail="session_id is required")
+        try:
+            UUID(body.session_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="session_id must be a valid UUID")
+
         _clear_review_cancel(body.session_id)
         try:
             state = await load_agent_state(db, body.session_id)

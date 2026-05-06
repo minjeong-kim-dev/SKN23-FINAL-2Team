@@ -108,6 +108,8 @@ export default function ChatApp() {
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
+  const sessionIdRef = useRef("");
+  const reviewTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReviewRef = useRef<{
     domain: string;
     mode: "KEC_ONLY" | "HYBRID";
@@ -119,6 +121,10 @@ export default function ChatApp() {
     mode: "KEC_ONLY" | "HYBRID";
     prompt: string;
   } | null>(null);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
 
   const pendingFixCount = (violations as any[]).filter(
     (v) =>
@@ -178,6 +184,10 @@ export default function ChatApp() {
       pendingReviewRef.current = null;
       setButtonReviewing(false);
       setChatGenerating(false);
+      if (reviewTimeoutRef.current !== null) {
+        clearTimeout(reviewTimeoutRef.current);
+        reviewTimeoutRef.current = null;
+      }
     }
   }, [reviewing]);
 
@@ -553,6 +563,16 @@ export default function ChatApp() {
       } catch { }
     }
 
+    if (
+      drawingState?.changeMode === "FULL_RESYNC_PENDING" ||
+      drawingState?.changeMode === "FULL_RESYNC_RUNNING"
+    ) {
+      pushAgent("도면 전체 재동기화가 필요하거나 진행 중입니다. 완료 후 다시 검토해 주세요.");
+      setAnalyzing(false);
+      setButtonReviewing(false);
+      return;
+    }
+
     const canSkipExtract =
       drawingState?.drawingId &&
       drawingState?.currentSnapshotId &&
@@ -594,6 +614,14 @@ export default function ChatApp() {
         setButtonReviewing(false);
         setAnalyzing(false);
       });
+      // WebSocket REVIEW_COMPLETE가 오지 않을 경우 버튼이 무한 spinner 상태로 굳는 것 방지
+      if (reviewTimeoutRef.current !== null) clearTimeout(reviewTimeoutRef.current);
+      reviewTimeoutRef.current = setTimeout(() => {
+        reviewTimeoutRef.current = null;
+        setButtonReviewing(false);
+        setAnalyzing(false);
+        pushAgent("검토 응답 대기 시간이 초과되었습니다. 다시 시도해 주세요.");
+      }, 60_000);
     } else {
       // snapshot 없음 → CAD 전체 추출 필요
       pendingReviewRef.current = { domain: domainCode, mode, prompt: defaultReview };
@@ -690,6 +718,7 @@ export default function ChatApp() {
     if (!isConnected) return;
     if (!agent || agent === "자유질의") return;
     const ns = await createSession(agent, dwg);
+    sessionIdRef.current = ns.id;
     setSessionId(ns.id);
     setSessions((p) => [ns, ...p]);
     clearReviewUiFully();
