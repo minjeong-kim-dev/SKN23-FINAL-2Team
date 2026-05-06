@@ -44,6 +44,10 @@ ELEC_SUB_AGENT_TOOLS = [
                     "query": {
                         "type": "string",
                         "description": "검색할 전기 규정이나 스펙 쿼리 (예: 케이블 허용 전류 기준)",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "반환할 검색 결과 최대 개수 (기본 5, 포괄적 질의 시 10으로 늘리세요)",
                     }
                 },
                 "required": ["query"],

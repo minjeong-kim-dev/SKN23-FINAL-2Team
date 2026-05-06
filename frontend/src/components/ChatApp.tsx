@@ -970,7 +970,11 @@ export default function ChatApp() {
                 </div>
               )}
               {chat.map((m, i) => (
-                <ChatMessageRow key={`${m.id}-${i}`} message={m} />
+                <ChatMessageRow
+                  key={`${m.id}-${i}`}
+                  message={m}
+                  onSuggestQuery={(query) => void send(query)}
+                />
               ))}
               {reviewing && (
                 <div className="px-2" aria-live="polite">

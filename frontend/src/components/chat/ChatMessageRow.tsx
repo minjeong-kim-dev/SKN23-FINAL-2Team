@@ -194,7 +194,13 @@ function ThinkingProcess({ logs, time }: { logs?: string[]; time?: number }) {
   );
 }
 
-export default function ChatMessageRow({ message: m }: { message: Message }) {
+export default function ChatMessageRow({
+  message: m,
+  onSuggestQuery,
+}: {
+  message: Message;
+  onSuggestQuery?: (query: string) => void;
+}) {
   const wall = getMessageTimeMs(m);
   const timeStr = wall != null ? formatMessageWallTime(wall) : null;
   const { displayed, done } = useTypewriter(m.text, m.streaming === true);
@@ -216,6 +222,12 @@ export default function ChatMessageRow({ message: m }: { message: Message }) {
   }
 
   if (m.sender === "agent") {
+    // elec 도메인일 때만 suggested_queries 버튼 사용
+    const isElec = m.domain === "elec";
+    const suggestedQueries = isElec
+      ? (m.response_meta?.suggested_queries ?? [])
+      : [];
+
     return (
       <div className="flex w-full items-start gap-2.5 px-1.5">
         <Avatar />
@@ -230,6 +242,20 @@ export default function ChatMessageRow({ message: m }: { message: Message }) {
                 <span className="inline-block w-0.5 h-3.5 ml-0.5 bg-sky-400 align-middle animate-[blink_0.8s_step-end_infinite]" />
               )}
             </div>
+            {/* elec 도메인 후속 질의 버튼 */}
+            {suggestedQueries.length > 0 && onSuggestQuery && (
+              <div className="mt-3 flex flex-wrap gap-2 border-t border-slate-700/40 pt-3">
+                {suggestedQueries.map((item: { label: string; query: string }) => (
+                  <button
+                    key={item.label}
+                    onClick={() => onSuggestQuery(item.query)}
+                    className="rounded-md border border-blue-500/30 bg-blue-500/10 px-3 py-1 text-[11.5px] text-blue-300 transition hover:bg-blue-500/20 hover:text-blue-200 hover:border-blue-400/50"
+                  >
+                    {item.label} ›
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
           <div className="flex items-center gap-2 pl-1">
             {timeStr && (

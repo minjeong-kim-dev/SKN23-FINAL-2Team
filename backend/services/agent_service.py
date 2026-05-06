@@ -346,6 +346,9 @@ class AgentService:
                 or "죄송합니다. 답변을 생성하지 못했습니다."
             )
 
+            # response_meta를 미리 추출 (session_id 유무와 무관하게 항상 반환)
+            resp_m = result_dict.get("response_meta") or {}
+
             if session_id and (summary_text or recent_chat):
                 try:
                     async with SessionLocal() as db:
@@ -426,11 +429,19 @@ class AgentService:
                 except Exception as e:
                     logger.warning("[Chat] REVIEW_RESULT 브로드캐스트 실패: %s", e)
 
-            return ai_response
+            return {
+                "message":       ai_response,
+                "response_meta": resp_m if isinstance(resp_m, dict) else {},
+                "domain":        str(domain),
+            }
 
         except Exception as e:
             print(f"[LLM Error in chat] {str(e)}")
-            return "AI 모델(sLLM)과 통신하는 중 문제가 발생했습니다."
+            return {
+                "message":       "AI 모델(sLLM)과 통신하는 중 문제가 발생했습니다.",
+                "response_meta": {},
+                "domain":        str(domain),
+            }
 
     # --- 내부 헬퍼 메서드 ---
     def _build_initial_state(self, domain, state, payload) -> dict:

@@ -160,7 +160,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
         await websocket.send_json(make_ws_message("ANALYSIS_STARTED"))
 
         try:
-            ai_response = await agent_service.chat(
+            chat_result = await agent_service.chat(
                 domain, chat_session_id, user_text,
                 active_object_ids=active_object_ids,
                 cad_session_id=cad_session_id,
@@ -177,12 +177,27 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
             )
             return
 
-        if not isinstance(ai_response, str):
-            ai_response = str(ai_response) if ai_response else "응답을 생성하지 못했습니다."
+        # chat()은 {"message": str, "response_meta": dict, "domain": str} dict를 반환
+        if isinstance(chat_result, dict):
+            ai_response    = chat_result.get("message") or "응답을 생성하지 못했습니다."
+            response_meta  = chat_result.get("response_meta") or {}
+            msg_domain     = chat_result.get("domain") or domain
+        else:
+            # 하위 호환 — 문자열 그대로인 경우
+            ai_response   = str(chat_result) if chat_result else "응답을 생성하지 못했습니다."
+            response_meta = {}
+            msg_domain    = domain
 
         await websocket.send_json(
-            make_ws_message("CHAT_RESPONSE", {"message": ai_response})
-            | {"message": ai_response}
+            make_ws_message("CHAT_RESPONSE", {
+                "message":       ai_response,
+                "response_meta": response_meta,
+                "domain":        msg_domain,
+            }) | {
+                "message":       ai_response,
+                "response_meta": response_meta,
+                "domain":        msg_domain,
+            }
         )
 
         try:
