@@ -115,11 +115,11 @@ namespace CadSllmAgent.Review
                 }
 
                 tr.Commit();
-                doc.Editor.WriteMessage($"\n[RevCloud] 위반 항목 표시 완료 (AI_REVIEW 레이어)\n");
+                doc.Editor?.WriteMessage($"\n[RevCloud] 위반 항목 표시 완료 (AI_REVIEW 레이어)\n");
             }
             catch (System.Exception ex)
             {
-                doc.Editor.WriteMessage($"\n[RevCloud 오류] {ex.Message}\n{ex.StackTrace}\n");
+                doc.Editor?.WriteMessage($"\n[RevCloud 오류] {ex.Message}\n{ex.StackTrace}\n");
                 System.Windows.Forms.MessageBox.Show(
                     $"RevCloud 오류:\n{ex.Message}\n\n{ex.StackTrace}",
                     "CAD-Agent Error", System.Windows.Forms.MessageBoxButtons.OK,
@@ -142,7 +142,8 @@ namespace CadSllmAgent.Review
             foreach (ObjectId id in btr)
             {
                 var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                if (ent == null || ent.Layer != ReviewLayer) continue;
+                if (ent == null) continue;
+                if (ent.Layer != ReviewLayer && ent.Layer != ReviewLayerLow) continue;
 
                 var xd = ent.GetXDataForApplication(XDataApp);
                 if (xd == null) continue;

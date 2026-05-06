@@ -494,6 +494,46 @@ namespace CadSllmAgent.Extraction
             return result;
         }
 
+        /// <summary>전체 추출 (DrawingRevisionTracker 용 wrapper)</summary>
+        public static CadDrawingData ExtractFull(Document doc) => Extract();
+
+        /// <summary>지정된 handle 집합에 해당하는 엔티티만 추출</summary>
+        public static List<CadEntity> ExtractByHandles(Document doc, HashSet<string> handles)
+        {
+            if (handles.Count == 0) return new List<CadEntity>();
+
+            var result = new List<CadEntity>();
+            using var tr = doc.Database.TransactionManager.StartTransaction();
+
+            foreach (var handleStr in handles)
+            {
+                if (string.IsNullOrWhiteSpace(handleStr)) continue;
+
+                try
+                {
+                    if (!long.TryParse(handleStr, System.Globalization.NumberStyles.HexNumber, null, out var h))
+                        continue;
+
+                    var objId = doc.Database.GetObjectId(false, new Handle(h), 0);
+                    if (objId.IsNull) continue;
+
+                    if (tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent)
+                    {
+                        var cadEnt = BuildCadEntity(tr, ent);
+                        if (cadEnt != null)
+                            result.Add(cadEnt);
+                    }
+                }
+                catch
+                {
+                    // 삭제되었거나 현재 DB에서 찾을 수 없는 handle은 delta의 erased/dirty 정보로 처리된다.
+                }
+            }
+
+            tr.Commit();
+            return result;
+        }
+
         public static string ToJson(CadDrawingData data) =>
             JsonSerializer.Serialize(data, new JsonSerializerOptions
             {

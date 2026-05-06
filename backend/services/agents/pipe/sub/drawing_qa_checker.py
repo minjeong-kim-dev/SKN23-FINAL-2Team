@@ -16,6 +16,7 @@ _LINE_TYPES = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
 _TEXT_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER"})
 _MIN_DANGLING_LENGTH_MM = 300.0
 _ORPHAN_ANNOTATION_NEAR_MM = 180.0
+_QA_FIX_LAYER = "AI_PIPE_QA_FIX"
 
 
 def _raw_type(el: dict) -> str:
@@ -138,6 +139,42 @@ def _is_arch_or_aux(el: dict) -> bool:
     return str(el.get("layer_role") or "").lower() in {"arch", "aux"}
 
 
+def _fix_point(point: dict | None) -> dict[str, float] | None:
+    if not isinstance(point, dict):
+        return None
+    try:
+        return {"x": round(float(point["x"]), 3), "y": round(float(point["y"]), 3)}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _pipe_layer(el: dict, fallback: str = _QA_FIX_LAYER) -> str:
+    layer = str(el.get("layer") or "").strip()
+    if layer and layer.upper() not in {"0", "DEFPOINTS"}:
+        return layer
+    return fallback
+
+
+def _create_line_fix(
+    *,
+    start: dict | None,
+    end: dict | None,
+    layer: str,
+    reason: str,
+) -> dict[str, Any] | None:
+    s = _fix_point(start)
+    e = _fix_point(end)
+    if not s or not e:
+        return None
+    return {
+        "type": "CREATE_ENTITY",
+        "new_start": s,
+        "new_end": e,
+        "new_layer": layer or _QA_FIX_LAYER,
+        "reason": reason,
+    }
+
+
 def _issue(
     *,
     equipment_id: str,
@@ -148,9 +185,12 @@ def _issue(
     confidence_score: float,
     position: dict[str, float] | None = None,
     related_handles: list[str] | None = None,
+    group_id: str | None = None,
+    display_object_id: str | None = None,
     confidence_reason: str = "",
+    proposed_action: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    issue = {
         "equipment_id": equipment_id,
         "issue_type": issue_type,
         "violation_type": issue_type,
@@ -163,11 +203,16 @@ def _issue(
         "confidence_score": round(confidence_score, 3),
         "confidence_reason": confidence_reason or "drawing_qa",
         "_source": "drawing_qa",
-        "proposed_action": {
+        "proposed_action": proposed_action or {
             "type": "MANUAL_REVIEW",
             "reason": "도면 작성 의도 확인 후 배관 끝점/주석/접속부를 수정하세요.",
         },
     }
+    if group_id:
+        issue["group_id"] = group_id
+    if display_object_id:
+        issue["display_object_id"] = display_object_id
+    return issue
 
 
 def run_drawing_qa_checks(
@@ -220,6 +265,12 @@ def run_drawing_qa_checks(
         gap_mm = float(gap.get("gap_mm") or 0)
         if gap_mm <= 0:
             continue
+        proposed = _create_line_fix(
+            start=gap.get("from_point"),
+            end=gap.get("to_point"),
+            layer=_pipe_layer(ea),
+            reason="끊어진 배관 끝점 사이에 연결 선분을 생성합니다.",
+        )
         issues.append(_issue(
             equipment_id=ha,
             issue_type="drawing_quality_pipe_gap",
@@ -232,7 +283,10 @@ def run_drawing_qa_checks(
             confidence_score=0.80,
             position=_position(ea),
             related_handles=[ha, hb],
+            group_id=f"pipe_gap:{ha}:{hb}",
+            display_object_id=f"{ha} <-> {hb}",
             confidence_reason="topology_broken_gap",
+            proposed_action=proposed,
         ))
 
     for item in topology.get("connection_mismatches", []) or []:
@@ -247,6 +301,12 @@ def run_drawing_qa_checks(
         offset_mm = float(item.get("offset_mm") or 0)
         if offset_mm <= 0:
             continue
+        proposed = _create_line_fix(
+            start=item.get("endpoint"),
+            end=item.get("nearest_point"),
+            layer=_pipe_layer(ea),
+            reason="접속점과 대상 배관 사이에 짧은 연결 선분을 생성합니다.",
+        )
         issues.append(_issue(
             equipment_id=ha,
             issue_type="drawing_quality_connection_mismatch",
@@ -258,7 +318,10 @@ def run_drawing_qa_checks(
             confidence_score=0.78,
             position=_position(ea),
             related_handles=[ha, hb],
+            group_id=f"pipe_connection:{ha}:{hb}",
+            display_object_id=f"{ha} <-> {hb}",
             confidence_reason="topology_connection_mismatch",
+            proposed_action=proposed,
         ))
 
     # 3) Dangling single-line runs. Keep confidence lower unless explicit pipe

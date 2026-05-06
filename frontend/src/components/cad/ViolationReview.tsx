@@ -236,13 +236,21 @@ export function ViolationPane({
       return { ent, idx, vid, isRes };
     });
 
-    const keyOf = (v: any) =>
-      `${v?.rule || ""}|||${v?.description || ""}|||${v?.suggestion || ""}`;
+    const keyOf = (row: any) => {
+      const v = row.ent?.violation;
+      return [
+        row.vid || "",
+        row.ent?.handle || "",
+        v?.rule || "",
+        v?.description || "",
+        v?.suggestion || "",
+      ].join("|||");
+    };
 
     const map = new Map<string, typeof rows>();
 
     for (const row of rows) {
-      const key = keyOf(row.ent.violation);
+      const key = keyOf(row);
       if (!map.has(key)) map.set(key, []);
       map.get(key)!.push(row);
     }
@@ -431,7 +439,17 @@ export function ViolationPane({
                       )}
                     </div>
 
-                    <Eye className="h-4 w-4 shrink-0 text-blue-400" />
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onZoom(first.ent);
+                      }}
+                      className="rounded p-0.5 text-blue-400 hover:text-blue-300 hover:bg-blue-400/10 transition-colors"
+                      title="줌인"
+                    >
+                      <Eye className="h-4 w-4 shrink-0" />
+                    </button>
                   </div>
 
                   {reviewListMode === "completed" ? (

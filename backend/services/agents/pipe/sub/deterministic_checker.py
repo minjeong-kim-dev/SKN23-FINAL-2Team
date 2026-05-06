@@ -331,7 +331,8 @@ def run_deterministic_checks(
         for b2 in blocks[i + 1:]:
             p2 = b2.get("position") or b2.get("insert_point")
             d = _dist2d(p1, p2)
-            if d <= _DUP_POSITION_TOL_MM * unit_factor:
+            d_mm = d * unit_factor
+            if d_mm <= _DUP_POSITION_TOL_MM:
                 key = tuple(sorted([b1["handle"], b2["handle"]]))
                 if key in dup_pairs:
                     continue
@@ -341,9 +342,9 @@ def run_deterministic_checks(
                     violation_type="duplicate_equipment_position",
                     reason=(
                         f"블록 위치 중복 — {b1['handle']!r}와 {b2['handle']!r}가 "
-                        f"{d:.1f}mm 이내 동일 좌표에 배치됨. 중복 삽입 오류로 의심됩니다."
+                        f"{d_mm:.1f}mm 이내 동일 좌표에 배치됨. 중복 삽입 오류로 의심됩니다."
                     ),
-                    current_value=f"블록 간 거리 {d:.1f}mm",
+                    current_value=f"블록 간 거리 {d_mm:.1f}mm",
                     required_value=f"{_DUP_POSITION_TOL_MM}mm 초과 (위치 분리 필요)",
                     reference_rule="설비 배치 원칙 — 동일 위치에 두 설비를 중복 배치하면 안 됨",
                     confidence_score=1.0,

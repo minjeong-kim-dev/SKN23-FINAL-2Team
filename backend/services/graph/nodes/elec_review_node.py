@@ -224,7 +224,8 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         or rm.get("spec_guid")
         or se.get("spec_guid")
     )
-    active_ids = set(state.get("active_object_ids") or [])
+    active_ids_list = [str(x) for x in (state.get("active_object_ids") or []) if x]
+    active_ids = set(active_ids_list)
     pending_fixes_in = state.get("pending_fixes") or []
 
     # ── 1. 의도 분석 (Router) ──────────────────────────────────────────
@@ -251,6 +252,7 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         "org_id":             org_id,
         "spec_guid":          spec_guid,
         "active_object_ids":  active_ids,
+        "active_object_ids_ordered": active_ids_list,
         "retrieved_laws":     list(state.get("retrieved_laws") or []),
         "current_drawing_id": current_drawing_id,
         "drawing_loaded":     has_drawing,

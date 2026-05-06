@@ -9,6 +9,7 @@ Modification History:
     - 2026-04-17 (김민정) : 리뷰 파이프라인에서 규정 검색 시 user_request 활용하도록 수정
     - 2026-04-19 (김민정) : llm_client 제거 및 서브 에이전트 초기화 로직 수정
     - 2026-04-23       : piping 방식과 동일하게 통일 (AsyncSession, tool 파싱, 리뷰 파이프라인)
+    - 2026-05-04       : Signal-to-Candidate 파이프라인 적용 (nearest_distances 기반 spacing_observed, applied_threshold 힌트)
 """
 
 import asyncio
@@ -25,6 +26,10 @@ from backend.services.agents.fire.sub.review.report import ReportAgent
 from backend.services.agents.fire.sub.review.revision import RevisionAgent
 from backend.services.agents.fire.sub.action import ActionAgent
 from backend.services.agents.fire.rag_engine import FireRagEngine
+from backend.services.agents.fire.sub.signal_extractor import SignalExtractor
+from backend.services.agents.fire.sub.candidate_generator import CandidateGenerator
+from backend.services.agents.fire.sub.query_builder import QueryBuilder
+from backend.services.agents.fire.rule_slots.rule_slot import load_rule_slots
 
 
 # ── 낙서/노이즈 엔티티 감지 ──────────────────────────────────────────────────
@@ -32,9 +37,6 @@ from backend.services.agents.fire.rag_engine import FireRagEngine
 # 타입 자체로 비설비임이 확실한 것만 잡는다
 _NOISE_RAW_TYPES: frozenset[str] = frozenset({"DIMENSION", "HATCH", "VIEWPORT"})
 _TEXT_TYPES: frozenset[str] = frozenset({"MTEXT", "TEXT", "ATTDEF"})
-_SPRINKLER_RULE_KEYWORDS: tuple[str, ...] = (
-    "스프링클러", "헤드", "살수", "방호반경", "간격", "2.3"
-)
 
 
 def _detect_noise_entities(elements: list) -> list:
@@ -86,52 +88,8 @@ def _build_spacing_candidate_violations(
     *,
     limit: int = 20,
 ) -> list:
-    """
-    LLM이 누락하거나 rate limit으로 실패해도, Parser가 계산한 최근접 헤드 간격 후보를
-    RAG 근거가 있는 경우에만 spacing_error로 보강한다.
-    """
-    if not candidates or not rag_results:
-        return []
-
-    rule_text = ""
-    for result in rag_results:
-        content = str((result or {}).get("content") or "")
-        if any(k in content for k in _SPRINKLER_RULE_KEYWORDS):
-            rule_text = content[:500].replace("\n", " ")
-            break
-    if not rule_text:
-        return []
-
-    existing_keys = {
-        (str(v.get("equipment_id") or ""), str(v.get("violation_type") or ""))
-        for v in existing_violations or []
-        if isinstance(v, dict)
-    }
-
-    out: list[dict] = []
-    for item in sorted(candidates, key=lambda x: x.get("distance_mm") or 0, reverse=True):
-        head = str(item.get("head") or "")
-        if not head or (head, "spacing_error") in existing_keys:
-            continue
-        dist = float(item.get("distance_mm") or 0)
-        limit_mm = float(item.get("limit_mm") or 2300.0)
-        nearest = str(item.get("nearest_head") or "")
-        out.append({
-            "equipment_id": head,
-            "handle": head,
-            "violation_type": "spacing_error",
-            "reference_rule": rule_text,
-            "current_value": f"최근접 헤드({nearest})와의 거리 {dist / 1000:.2f}m",
-            "required_value": f"{limit_mm / 1000:.1f}m 이하",
-            "reason": (
-                "가장 가까운 스프링클러 헤드와의 거리가 기준을 초과한 후보입니다. "
-                "전체 pairwise 최대거리가 아니라 최근접 거리 기준으로 판정했습니다."
-            ),
-            "severity": "CRITICAL",
-        })
-        if len(out) >= limit:
-            break
-    return out
+    # CandidateGenerator 경로가 spacing 위반을 전담하므로 비활성화.
+    return []
 
 
 def _build_compact_review_payload(parsed: dict, spacing_candidates: list) -> dict:
@@ -162,7 +120,7 @@ def _build_compact_review_payload(parsed: dict, spacing_candidates: list) -> dic
             continue
         handle = str(el.get("handle") or el.get("id") or "")
         category = str(el.get("fire_category") or "")
-        if category in {"sprinkler", "detector", "hydrant", "pump", "alarm", "panel", "pipe"} or handle in candidate_heads:
+        if category in {"sprinkler", "detector", "hydrant", "extinguisher", "pump", "alarm", "panel", "pipe"} or handle in candidate_heads:
             compact_elements.append(el)
 
     if candidate_heads:
@@ -173,10 +131,15 @@ def _build_compact_review_payload(parsed: dict, spacing_candidates: list) -> dic
         ]
 
     # 전체 pairwise 배열은 크고, 서로 다른 구역의 원거리 쌍을 포함하므로 LLM 근거에서 제외한다.
+    # sprinkler만 flat alias(nearest_sprinkler_distances)를 추가로 주입하는 이유:
+    # compliance.py 시스템 프롬프트가 fire_topology.sprinkler.nearest_distances(중첩)와
+    # 함께 flat 키도 참고할 수 있도록 구형 호환성을 유지하는 것.
+    # extinguisher 등 다른 설비는 중첩 구조(fire_topology.extinguisher.*)만 사용한다.
+    _spr = fire_topology.get("sprinkler") or {}
     fire_topology["sprinkler_spacings"] = []
     fire_topology["spacing_violation_candidates"] = list(spacing_candidates or [])[:20]
     fire_topology["nearest_sprinkler_distances"] = list(
-        fire_topology.get("nearest_sprinkler_distances") or []
+        _spr.get("nearest_distances") or []
     )[:80]
 
     compact = {
@@ -205,6 +168,10 @@ class FireWorkflowHandler:
         self.revision_agent   = RevisionAgent()
         self.action_agent     = ActionAgent()
         self.rag_engine       = FireRagEngine(db)
+        _rule_slots = load_rule_slots()
+        self.signal_extractor    = SignalExtractor()
+        self.candidate_generator = CandidateGenerator(rule_slots=_rule_slots)
+        self.query_builder       = QueryBuilder()
 
     async def handle_tool_calls(
         self, tool_calls: list, context: Dict[str, Any]
@@ -245,6 +212,16 @@ class FireWorkflowHandler:
                 )
                 elements = parsed.get("elements", [])
 
+                # 2a. Signal-to-Candidate 파이프라인 (Stage 1~3)
+                signals    = self.signal_extractor.extract(parsed)
+                candidates = self.candidate_generator.generate(signals)
+                candidate_queries = self.query_builder.build_queries(candidates)
+
+                logging.info(
+                    "[FireWorkflow] signals=%d candidates=%d candidate_queries=%d",
+                    len(signals), len(candidates), len(candidate_queries),
+                )
+
                 if not elements:
                     logging.warning(
                         "[FireWorkflowHandler] 파싱된 요소 없음 — "
@@ -261,9 +238,14 @@ class FireWorkflowHandler:
                         effective_target = "ALL"
 
                 fire_topology = parsed.get("fire_topology") or {}
-                sprinkler_spacings = fire_topology.get("sprinkler_spacings") or []
-                nearest_spacings = fire_topology.get("nearest_sprinkler_distances") or []
-                spacing_candidates = fire_topology.get("spacing_violation_candidates") or []
+                _spr_topo = fire_topology.get("sprinkler") or {}
+                nearest_spacings   = _spr_topo.get("nearest_distances") or []
+                spacing_candidates = (
+                    (_spr_topo.get("violation_candidates") or []) +
+                    ((fire_topology.get("detector") or {}).get("violation_candidates") or []) +
+                    ((fire_topology.get("extinguisher") or {}).get("violation_candidates") or []) +
+                    ((fire_topology.get("hydrant") or {}).get("violation_candidates") or [])
+                )
                 sprinkler_count = len([
                     el for el in elements
                     if isinstance(el, dict) and el.get("fire_category") == "sprinkler"
@@ -271,43 +253,39 @@ class FireWorkflowHandler:
 
                 # 3. 소방 법규 RAG 검색 (소방 전용 멀티쿼리 엔진)
                 review_scope = "선택 영역" if active_ids else "전체 도면"
-                if spacing_candidates or sprinkler_count >= 2:
-                    query_text = (
-                        "스프링클러 헤드 간격 헤드와 헤드 사이 거리 "
-                        "2.3m 이하 살수반경 방호반경 NFSC"
+                if candidate_queries:
+                    # 후보 기반 멀티쿼리: FIRE_SUB_QUERIES 고정 8개 대신 후보 타입 쿼리만 사용
+                    query_text = candidate_queries[0]
+                    rag_results = await self.rag_engine.retrieve(
+                        query_text,
+                        spec_guid=context.get("spec_guid"),
+                        org_id=context.get("org_id"),
+                        extra_queries=candidate_queries[1:] or None,
+                        final_limit=8,
+                        include_default_queries=False,
                     )
                 else:
+                    # 후보 없음 → 기존 폴백 쿼리
                     query_text = (
                         f"{review_scope} 소방 설비 도면 법규 검토 기준"
                         if effective_target == "ALL"
                         else f"{effective_target} 소방 설비 기준"
                     )
-                rag_results = await self.rag_engine.retrieve(
-                    query_text,
-                    spec_guid=context.get("spec_guid"),
-                    org_id=context.get("org_id"),
-                    extra_queries=[
-                        "스프링클러 헤드 간격 헤드와 헤드 사이 거리 기준 NFSC",
-                        "스프링클러 살수반경 방호반경 헤드 배치 기준",
-                    ] if sprinkler_count >= 2 else None,
-                    final_limit=8,
-                )
-                if sprinkler_count >= 2:
-                    sprinkler_keywords = ("스프링클러", "헤드", "살수", "방호반경", "간격", "2.3")
-                    preferred = [
-                        r for r in rag_results
-                        if any(k in str((r or {}).get("content") or "") for k in sprinkler_keywords)
-                    ]
-                    if preferred:
-                        rag_results = preferred[:3]
+                    rag_results = await self.rag_engine.retrieve(
+                        query_text,
+                        spec_guid=context.get("spec_guid"),
+                        org_id=context.get("org_id"),
+                        final_limit=8,
+                        include_default_queries=True,
+                    )
                 rag_preview = ""
                 if rag_results:
                     first = rag_results[0] if isinstance(rag_results[0], dict) else {}
                     rag_preview = str(first.get("content") or "")[:300].replace("\n", " ")
-                logging.warning(
+                logging.debug(
                     "[FireDebug] target=%s query=%s org_id=%s spec_guid=%s "
-                    "elements=%d sprinkler=%d unique_sprinkler=%s spacings=%d nearest=%d candidates=%d "
-                    "max_spacing=%s max_nearest=%s "
+                    "elements=%d sprinkler=%d unique_sprinkler=%s nearest=%d candidates=%d "
+                    "max_nearest=%s "
                     "rag_count=%d rag_first=%s",
                     effective_target,
                     query_text,
@@ -315,12 +293,10 @@ class FireWorkflowHandler:
                     context.get("spec_guid"),
                     len(elements),
                     sprinkler_count,
-                    fire_topology.get("unique_sprinkler_count"),
-                    len(sprinkler_spacings),
+                    _spr_topo.get("unique_count"),
                     len(nearest_spacings),
                     len(spacing_candidates),
-                    fire_topology.get("max_spacing_mm"),
-                    fire_topology.get("max_nearest_spacing_mm"),
+                    max((_x.get("distance_mm") or 0 for _x in nearest_spacings), default=None),
                     len(rag_results or []),
                     rag_preview,
                 )
@@ -334,7 +310,7 @@ class FireWorkflowHandler:
                     for el in elements
                     if isinstance(el, dict) and el.get("fire_category") == "sprinkler"
                 ][:10]
-                logging.warning(
+                logging.debug(
                     "[FireDebug] sprinkler_heads_sample=%s nearest_top10=%s",
                     sprinkler_head_sample,
                     nearest_spacings[:10],
@@ -357,15 +333,35 @@ class FireWorkflowHandler:
                             parsed,
                             spacing_candidates,
                         )
-                        logging.warning(
-                            "[FireDebug] compact_payload elements=%d nearest=%d candidates=%d",
+                        # numeric_violation=True 후보에 대해 재판단 금지 힌트 생성
+                        hard_candidates = [c for c in candidates if c.numeric_violation]
+                        candidates_hint = ""
+                        if hard_candidates:
+                            lines = ["\n\n[코드 사전 계산 결과 — 재판단 금지]"]
+                            for c in hard_candidates:
+                                ev = c.evidence
+                                threshold_str = (
+                                    f"{c.applied_threshold}mm"
+                                    if c.applied_threshold is not None
+                                    else "기준 미확인"
+                                )
+                                lines.append(
+                                    f"  {c.candidate_id}: 실측값 {ev.observed_value}mm "
+                                    f"— 기준 {threshold_str} 초과 위반 확정. "
+                                    "NFSC 조항 인용 및 reason 작성만 하십시오."
+                                )
+                            candidates_hint = "\n".join(lines)
+                        logging.debug(
+                            "[FireDebug] compact_payload elements=%d nearest=%d candidates=%d hard=%d",
                             len(compliance_parsed.get("elements") or []),
                             len((compliance_parsed.get("fire_topology") or {}).get("nearest_sprinkler_distances") or []),
                             len((compliance_parsed.get("fire_topology") or {}).get("spacing_violation_candidates") or []),
+                            len(hard_candidates),
                         )
                         violations = await asyncio.wait_for(
                             self.compliance_agent.check_compliance_parsed(
-                                effective_target, spec_context, compliance_parsed
+                                effective_target, spec_context, compliance_parsed,
+                                candidates_hint=candidates_hint,
                             ),
                             timeout=120.0,
                         )
@@ -374,18 +370,6 @@ class FireWorkflowHandler:
                             "[FireWorkflowHandler] compliance 검증 타임아웃(120s) — 빈 violations 반환"
                         )
                         violations = []
-
-                spacing_fallbacks = _build_spacing_candidate_violations(
-                    spacing_candidates,
-                    rag_results,
-                    violations,
-                )
-                if spacing_fallbacks:
-                    logging.warning(
-                        "[FireWorkflowHandler] 스프링클러 최근접 간격 후보 %d건을 규칙 기반으로 보강",
-                        len(spacing_fallbacks),
-                    )
-                    violations = violations + spacing_fallbacks
 
                 # 4-1. 낙서/노이즈 자동 위반 추가는 비활성화.
                 # TEXT/MTEXT/HATCH는 일반 도면 주석·해치로 정상 사용되는 경우가 많아
@@ -398,7 +382,7 @@ class FireWorkflowHandler:
 
                 # 6. 수정 대안 계산
                 current_layout = {
-                    el["id"]: el.get("position", {})
+                    (el.get("id") or ""): el.get("position", {})
                     for el in elements
                 }
                 fixes = self.revision_agent.calculate_fix(violations, current_layout)

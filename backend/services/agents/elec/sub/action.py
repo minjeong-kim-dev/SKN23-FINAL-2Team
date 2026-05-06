@@ -43,6 +43,76 @@ def _classify_elec_category(entity: dict) -> str:
             return cat
     return "UNKNOWN"
 
+
+_ELEC_LAYER_KW_RE = re.compile(r"(?:\ub808\uc774\uc5b4|layer)", re.IGNORECASE)
+_ELEC_LAYER_SELECTION_RE = re.compile(r"(?:\uc120\ud0dd|selected)", re.IGNORECASE)
+_ELEC_LAYER_PATTERNS = [
+    re.compile(
+        r"(?:\ub808\uc774\uc5b4|layer).{0,24}?([A-Za-z][A-Za-z0-9_-]{1,})\s*(?:\ub85c|\uc73c\ub85c|to|\ubcc0\uacbd|\ubc14\uafd4|\uad50\uccb4)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:\ub808\uc774\uc5b4|layer)\s*[:=]\s*([A-Za-z][A-Za-z0-9_-]{1,})", re.IGNORECASE),
+    re.compile(r"(?:to|->|=>)\s*([A-Za-z][A-Za-z0-9_-]{1,})", re.IGNORECASE),
+    re.compile(r"([A-Za-z][A-Za-z0-9_-]{1,})\s*(?:\ub85c|\uc73c\ub85c)\s*(?:\ubc14\uafd4|\ubcc0\uacbd|\uad50\uccb4)", re.IGNORECASE),
+]
+
+
+def _extract_elec_layer_change(user_request: str) -> str | None:
+    text = (user_request or "").strip()
+    if not text:
+        return None
+    for pattern in _ELEC_LAYER_PATTERNS:
+        match = pattern.search(text)
+        if match:
+            candidate = match.group(1).strip()
+            if len(candidate) >= 2:
+                return candidate
+    return None
+
+
+def _selected_layer_fix_for_elec(context: dict, active_ids: set[str]) -> dict | None:
+    user_request = (context.get("user_request") or "").strip()
+    layer_name = _extract_elec_layer_change(user_request)
+    layer_kw_present = bool(_ELEC_LAYER_KW_RE.search(user_request))
+    selection_mentioned = bool(_ELEC_LAYER_SELECTION_RE.search(user_request))
+
+    if not (layer_kw_present or selection_mentioned or layer_name):
+        return None
+    if not active_ids:
+        return {
+            "analysis": "No selected objects",
+            "fixes": [],
+            "message": "선택된 객체가 없습니다. AutoCAD에서 객체를 선택한 뒤 다시 요청해 주세요.",
+        }
+    if not layer_name:
+        return None
+
+    active_ids_ordered = [str(x) for x in (context.get("active_object_ids_ordered") or []) if x]
+    handles = [h for h in active_ids_ordered if h in active_ids] or sorted(active_ids)
+    logging.info(
+        "[ElecActionAgent] deterministic layer change layer=%s handles=%d",
+        layer_name,
+        len(handles),
+    )
+    return {
+        "analysis": f"선택 객체 {len(handles)}개 레이어를 [{layer_name}]로 변경합니다.",
+        "fixes": [{
+            "handle": handles[0],
+            "type": "MULTI_LAYER",
+            "reason": f"사용자 레이어 변경 요청: {user_request}",
+            "action": "LAYER",
+            "auto_fix": {
+                "type": "LAYER",
+                "new_layer": layer_name,
+                "target_handles": handles,
+            },
+        }],
+        "message": (
+            f"선택 객체 {len(handles)}개의 레이어를 [{layer_name}]로 변경합니다. "
+            "수정 후보를 확인한 뒤 승인해 주세요."
+        ),
+    }
+
 # ── 객체 타입별 허용 fix 유형 안내 (LLM 판단 기준) ───────────────────────────
 _TYPE_FIX_GUIDE = """\
 [객체 타입별 수정 타입 제약]
@@ -136,6 +206,10 @@ class ActionAgent:
         else:
             selected    = all_elements
             surrounding = []
+
+        layer_fast_result = _selected_layer_fix_for_elec(context, active_ids)
+        if layer_fast_result is not None:
+            return layer_fast_result
 
         if not selected:
             logging.info("[ActionAgent] 분석 대상 없음")

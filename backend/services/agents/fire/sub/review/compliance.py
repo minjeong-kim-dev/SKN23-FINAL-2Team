@@ -48,6 +48,8 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 �
     - fire_topology.detector.violation_candidates    : 기준(4500mm) 초과 후보
     - fire_topology.hydrant.nearest_distances        : 각 소화전의 최근접 소화전 거리
     - fire_topology.hydrant.violation_candidates     : 기준(25000mm) 초과 후보
+    - fire_topology.extinguisher.nearest_distances   : 각 소화기의 최근접 소화기 거리
+    - fire_topology.extinguisher.violation_candidates: 기준(20000mm) 초과 후보 (NFSC 보행거리 20m)
     - violation_candidates가 비어 있으면 해당 설비의 간격 위반을 보고하지 마십시오.
 
 [검증 지침]
@@ -137,7 +139,11 @@ def _split_elements_by_json_size(elements: list) -> list[list]:
     return chunks
 class ComplianceAgent:
     async def check_compliance_parsed(
-        self, target_id: str, spec_context: str, parsed: dict
+        self,
+        target_id: str,
+        spec_context: str,
+        parsed: dict,
+        candidates_hint: str = "",
     ) -> list:
         """
         파싱 dict 전체에 대해 — 한 번에 컨텍스트 한도를 넘으면 elements 를 나눠
@@ -156,7 +162,10 @@ class ComplianceAgent:
             and spec_n <= _MAX_SPEC_CONTEXT_CHARS
             and (lay_n + spec_n) < 70_000
         ):
-            return await self.check_compliance(target_id, spec_context, layout_str)
+            return await self.check_compliance(
+                target_id, spec_context, layout_str,
+                extra_user_suffix=candidates_hint,
+            )
 
         parts = _split_elements_by_json_size(elements)
         total = len(parts)
@@ -186,12 +195,14 @@ class ComplianceAgent:
                         if isinstance(el_chunk[0], dict)
                         else None
                     ) or target_id
-                info = (
+                chunk_suffix = (
                     f"\n(검토 구간: {k + 1}/{total} 청크 — 이 JSON elements 안의 설비만 평가. "
                     f"다른 구간은 별도 병렬 호출.)"
                 )
+                # candidates_hint는 모든 청크에 전달: 확정 위반 후보가 어느 청크에 있을지 알 수 없음
+                extra = candidates_hint + chunk_suffix
                 return await self.check_compliance(
-                    t_id, spec_context, sub_str, extra_user_suffix=info
+                    t_id, spec_context, sub_str, extra_user_suffix=extra
                 )
 
         chunk_results = await asyncio.gather(

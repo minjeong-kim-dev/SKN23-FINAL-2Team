@@ -27,13 +27,13 @@ namespace CadSllmAgent.Services
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public class ApiClient
     {
-        private static readonly HttpClient _httpClient = new HttpClient
+        internal static readonly HttpClient _httpClient = new HttpClient
         {
             BaseAddress = new Uri(AgentConfig.BackendBaseUrl),
             Timeout = TimeSpan.FromMinutes(5)
         };
 
-        private static readonly JsonSerializerOptions _jsonOptions = new JsonSerializerOptions
+        internal static readonly JsonSerializerOptions _jsonOptions = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
             DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
@@ -103,6 +103,8 @@ namespace CadSllmAgent.Services
             var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
             var activeIds = CadDataExtractor.GetActiveSelectionHandles();
             var sessionId = Guid.NewGuid().ToString();
+            var dwgNameC = AcApp.DocumentManager.MdiActiveDocument?.Name ?? "";
+            var computedDrawingIdC = ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, dwgNameC);
             var all = fullDrawing.Entities ?? new List<CadEntity>();
             int total = (int)Math.Ceiling(all.Count / (double)ExtractionEntityChunkSize);
             CadDrawingData? focus0 = focusDrawing;
@@ -148,6 +150,7 @@ namespace CadSllmAgent.Services
 
                 var payload = new
                 {
+                    drawing_id = computedDrawingIdC,
                     drawing_data = part,
                     focus_drawing_data = (i == 0 && hasFocus) ? focus0 : null,
                     active_object_ids = activeIds,
@@ -241,7 +244,8 @@ namespace CadSllmAgent.Services
 
             try
             {
-                DrawingRevisionTracker.MarkSnapshotCached(sessionId);
+                DrawingRevisionTracker.SetDrawingContext(sessionId, computedDrawingIdC);
+                DrawingRevisionTracker.HookDocumentEvents(forceRehook: true);
                 var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = sessionId };
                 AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
             }
@@ -258,6 +262,171 @@ namespace CadSllmAgent.Services
                 $"\n[CAD-Agent] 전체 {all.Count}개 엔티티 {total}회 분할 전송 완료. AI 쪽 세션: {sessionId}");
         }
 
+        public static async Task PostDebugLogAsync(string message, string drawingId = "", string sessionId = "")
+        {
+            try
+            {
+                var body = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    message,
+                    drawing_id = drawingId ?? "",
+                    session_id = sessionId ?? "",
+                }, _jsonOptions);
+                using var content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json");
+                await _httpClient.PostAsync("/api/v1/cad/drawings/debug/log", content);
+            }
+            catch { /* 디버그 전송 실패는 무시 */ }
+        }
+
+        public static async Task<DirtyBatchResponse> SendDirtyBatchAsync(
+            string drawingId, string sessionId, DirtyBatch batch)
+        {
+            try
+            {
+                var body = new
+                {
+                    session_id    = sessionId,
+                    org_id        = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId,
+                    modified      = batch.Modified,
+                    appended      = batch.Appended,
+                    erased        = batch.Erased,
+                    layer_added   = batch.LayerAdded,
+                    layer_deleted = batch.LayerDeleted,
+                };
+                var content = new StringContent(
+                    System.Text.Json.JsonSerializer.Serialize(body, _jsonOptions),
+                    System.Text.Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.PostAsync(
+                    $"/api/v1/cad/drawings/{drawingId}/dirty/bulk", content);
+                resp.EnsureSuccessStatusCode();
+                var json = await resp.Content.ReadAsStringAsync();
+                return System.Text.Json.JsonSerializer.Deserialize<DirtyBatchResponse>(json, _jsonOptions)
+                       ?? new DirtyBatchResponse { NextMode = "WAIT" };
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ApiClient.SendDirtyBatchAsync", ex);
+                return new DirtyBatchResponse { NextMode = "WAIT", Reason = ex.Message };
+            }
+        }
+
+        public static async Task<SnapshotPresignResponse?> RequestSnapshotPresignAsync(
+            string drawingId)
+        {
+            try
+            {
+                var body    = new { org_id = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId };
+                var content = new StringContent(
+                    System.Text.Json.JsonSerializer.Serialize(body, _jsonOptions),
+                    System.Text.Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.PostAsync(
+                    $"/api/v1/cad/drawings/{drawingId}/snapshots/presign", content);
+                resp.EnsureSuccessStatusCode();
+                var json = await resp.Content.ReadAsStringAsync();
+                return System.Text.Json.JsonSerializer.Deserialize<SnapshotPresignResponse>(json, _jsonOptions);
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ApiClient.RequestSnapshotPresignAsync", ex);
+                return null;
+            }
+        }
+
+        public static async Task<bool> CommitSnapshotAsync(
+            string drawingId, SnapshotCommitRequest req)
+        {
+            try
+            {
+                var content = new StringContent(
+                    System.Text.Json.JsonSerializer.Serialize(req, _jsonOptions),
+                    System.Text.Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.PostAsync(
+                    $"/api/v1/cad/drawings/{drawingId}/snapshots/commit", content);
+                return resp.IsSuccessStatusCode;
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ApiClient.CommitSnapshotAsync", ex);
+                return false;
+            }
+        }
+
+        public static async Task<DeltaPresignResponse?> RequestDeltaPresignAsync(string drawingId)
+        {
+            try
+            {
+                var body    = new { org_id = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId };
+                var content = new StringContent(
+                    System.Text.Json.JsonSerializer.Serialize(body, _jsonOptions),
+                    System.Text.Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.PostAsync(
+                    $"/api/v1/cad/drawings/{drawingId}/deltas/presign", content);
+                resp.EnsureSuccessStatusCode();
+                var json = await resp.Content.ReadAsStringAsync();
+                return System.Text.Json.JsonSerializer.Deserialize<DeltaPresignResponse>(json, _jsonOptions);
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ApiClient.RequestDeltaPresignAsync", ex);
+                return null;
+            }
+        }
+
+        public static async Task<bool> CommitDeltaAsync(string drawingId, DeltaCommitRequest req)
+        {
+            try
+            {
+                var content = new StringContent(
+                    System.Text.Json.JsonSerializer.Serialize(req, _jsonOptions),
+                    System.Text.Encoding.UTF8, "application/json");
+                using var resp = await _httpClient.PostAsync(
+                    $"/api/v1/cad/drawings/{drawingId}/deltas/commit", content);
+                return resp.IsSuccessStatusCode;
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ApiClient.CommitDeltaAsync", ex);
+                return false;
+            }
+        }
+
+        public static async Task<DrawingStateResponse?> GetDrawingStateAsync(string drawingId)
+        {
+            try
+            {
+                using var resp = await _httpClient.GetAsync(
+                    $"/api/v1/cad/drawings/{drawingId}/state");
+                resp.EnsureSuccessStatusCode();
+                var json = await resp.Content.ReadAsStringAsync();
+                return System.Text.Json.JsonSerializer.Deserialize<DrawingStateResponse>(json, _jsonOptions);
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ApiClient.GetDrawingStateAsync", ex);
+                return null;
+            }
+        }
+
+        private static string ComputeDrawingId(string orgId, string deviceId, string fullDwgPath)
+        {
+            var normalized = (fullDwgPath ?? "").Replace('\\', '/').ToUpperInvariant().Trim();
+            var raw = $"{orgId}:{deviceId}:{normalized}";
+            var hashBytes = System.Security.Cryptography.SHA256.HashData(
+                System.Text.Encoding.UTF8.GetBytes(raw));
+            return Convert.ToHexString(hashBytes)[..32].ToLowerInvariant();
+        }
+
+        internal static async Task PutToS3Async(string presignedUrl, byte[] content)
+        {
+            using var req = new System.Net.Http.HttpRequestMessage(
+                System.Net.Http.HttpMethod.Put, presignedUrl);
+            req.Content = new System.Net.Http.ByteArrayContent(content);
+            req.Content.Headers.ContentType =
+                new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            using var resp = await _httpClient.SendAsync(req);
+            resp.EnsureSuccessStatusCode();
+        }
+
         private static async Task SendCadDataSinglePostAsync(
             CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType, CancellationToken cancellationToken)
         {
@@ -270,12 +439,15 @@ namespace CadSllmAgent.Services
                 var dwgCompareMode = hasFocus ? "full_with_focus" : "full_only";
 
                 var cacheSessionId = Guid.NewGuid().ToString();
+                var dwgName = AcApp.DocumentManager.MdiActiveDocument?.Name ?? "";
+                var computedDrawingId = ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, dwgName);
                 var requestBody = new
                 {
                     session_id = cacheSessionId,
                     action = "CAD_DATA_EXTRACTED",
                     payload = new
                     {
+                        drawing_id = computedDrawingId,
                         drawing_data = fullDrawing,
                         focus_drawing_data = focusDrawing,
                         active_object_ids = activeIds,
@@ -297,7 +469,8 @@ namespace CadSllmAgent.Services
 
                 if (response.IsSuccessStatusCode)
                 {
-                    DrawingRevisionTracker.MarkSnapshotCached(cacheSessionId);
+                    DrawingRevisionTracker.SetDrawingContext(cacheSessionId, computedDrawingId);
+                    DrawingRevisionTracker.HookDocumentEvents(forceRehook: true);
                     CadDebugLog.Info(
                         $"SendCadDataAsync OK session={cacheSessionId} full={fullDrawing.EntityCount} " +
                         $"focus={(focusDrawing?.EntityCount ?? 0)} active={activeIds.Count} compare={dwgCompareMode}"
@@ -348,5 +521,134 @@ namespace CadSllmAgent.Services
                 ed?.WriteMessage($"\n[스택/파일] CADAGENTLOG | {ex.GetType().Name}: {ex.StackTrace}\n");
             }
         }
+    }
+
+    public class DirtyBatch
+    {
+        public List<string> Modified     { get; set; } = new();
+        public List<string> Appended     { get; set; } = new();
+        public List<string> Erased       { get; set; } = new();
+        public List<string> LayerAdded   { get; set; } = new();
+        public List<string> LayerDeleted { get; set; } = new();
+    }
+
+    public class DirtyBatchResponse
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("status")]
+        public string Status { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("next_mode")]
+        public string NextMode { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("dirty_count")]
+        public int DirtyCount { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("threshold")]
+        public int Threshold { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("requires_upload")]
+        public string RequiresUpload { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("reason")]
+        public string? Reason { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("current_snapshot_id")]
+        public string? CurrentSnapshotId { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("current_snapshot_path")]
+        public string? CurrentSnapshotPath { get; set; }
+    }
+
+    public class SnapshotPresignResponse
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("snapshot_id")]
+        public string SnapshotId { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_key")]
+        public string S3Key { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_uri")]
+        public string S3Uri { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("upload_url")]
+        public string UploadUrl { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("expires_in")]
+        public int ExpiresIn { get; set; }
+    }
+
+    public class DeltaPresignResponse
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("delta_id")]
+        public string DeltaId { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_key")]
+        public string S3Key { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_uri")]
+        public string S3Uri { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("upload_url")]
+        public string UploadUrl { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("expires_in")]
+        public int ExpiresIn { get; set; }
+    }
+
+    public class SnapshotCommitRequest
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("snapshot_id")]
+        public string SnapshotId { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_key")]
+        public string S3Key { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_uri")]
+        public string S3Uri { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("entity_count")]
+        public int EntityCount { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("revision_hash")]
+        public string RevisionHash { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("resync_token")]
+        public string? ResyncToken { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("session_id")]
+        public string? SessionId { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("org_id")]
+        public string OrgId { get; set; } = "";
+    }
+
+    public class DeltaCommitRequest
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("delta_id")]
+        public string DeltaId { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_key")]
+        public string S3Key { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("s3_uri")]
+        public string S3Uri { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("delta_size")]
+        public long DeltaSize { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("base_snapshot_id")]
+        public string BaseSnapshotId { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("changed_handles")]
+        public Dictionary<string, List<string>> ChangedHandles { get; set; } = new();
+        [System.Text.Json.Serialization.JsonPropertyName("session_id")]
+        public string? SessionId { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("org_id")]
+        public string OrgId { get; set; } = "";
+    }
+
+    public class ResyncStartResponse
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("acquired")]
+        public bool Acquired { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("resync_token")]
+        public string? ResyncToken { get; set; }
+    }
+
+    public class DrawingStateResponse
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("drawing_id")]
+        public string DrawingId { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("status")]
+        public string Status { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("change_mode")]
+        public string ChangeMode { get; set; } = "";
+        [System.Text.Json.Serialization.JsonPropertyName("dirty_count")]
+        public int DirtyCount { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("delta_count")]
+        public int DeltaCount { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("current_snapshot_id")]
+        public string? CurrentSnapshotId { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("current_snapshot_path")]
+        public string? CurrentSnapshotPath { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("pending_after_resync")]
+        public bool PendingAfterResync { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("can_review_stale_snapshot")]
+        public bool CanReviewStaleSnapshot { get; set; }
+        [System.Text.Json.Serialization.JsonPropertyName("last_error")]
+        public string? LastError { get; set; }
     }
 }

@@ -62,6 +62,12 @@ namespace CadSllmAgent.Review
         /// </summary>
         public static bool CreateEntity(AutoFix fix)
         {
+            return CreateEntity(fix, out _);
+        }
+
+        public static bool CreateEntity(AutoFix fix, out string createdHandle)
+        {
+            createdHandle = "";
             if (fix == null) return false;
 
             var doc = AcApp.DocumentManager.MdiActiveDocument;
@@ -69,7 +75,7 @@ namespace CadSllmAgent.Review
             using var tr = doc.Database.TransactionManager.StartTransaction();
             try
             {
-                bool ok = ApplyCreateEntity(doc, tr, fix);
+                bool ok = ApplyCreateEntity(doc, tr, fix, out createdHandle);
                 if (ok) tr.Commit(); else tr.Abort();
                 return ok;
             }
@@ -79,6 +85,71 @@ namespace CadSllmAgent.Review
                 tr.Abort();
                 return false;
             }
+        }
+
+        /// <summary>
+        /// fix.TargetHandles 전체를 단일 Transaction으로 같은 레이어로 변경한다.
+        /// 성공 handle과 실패 handle 목록을 반환. 기존 단일 ApplyFix() 경로는 유지된다.
+        /// </summary>
+        public static (List<string> successHandles, List<string> failedHandles) ApplyBulkLayerFix(
+            AutoFix fix, Document doc)
+        {
+            var success = new List<string>();
+            var failed  = new List<string>();
+
+            if (string.IsNullOrWhiteSpace(fix.NewLayer)
+                || fix.TargetHandles == null || fix.TargetHandles.Count == 0)
+                return (success, failed);
+
+            var distinctHandles = fix.TargetHandles
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            using var lockDoc = doc.LockDocument();
+            using var tr = doc.Database.TransactionManager.StartTransaction();
+            try
+            {
+                EnsureLayerExists(doc.Database, tr, fix.NewLayer);
+
+                foreach (var handleStr in distinctHandles)
+                {
+                    if (!TryGetObjectId(doc.Database, handleStr, out ObjectId objId))
+                    {
+                        failed.Add(handleStr);
+                        doc.Editor?.WriteMessage(
+                            $"\n[DrawingPatcher] BulkLayer: handle {handleStr} 미발견\n");
+                        continue;
+                    }
+                    try
+                    {
+                        if (tr.GetObject(objId, OpenMode.ForWrite) is Entity ent)
+                        {
+                            ent.Layer = fix.NewLayer;
+                            success.Add(handleStr);
+                        }
+                        else
+                            failed.Add(handleStr);
+                    }
+                    catch (Exception ex)
+                    {
+                        failed.Add(handleStr);
+                        doc.Editor?.WriteMessage(
+                            $"\n[DrawingPatcher] BulkLayer: {handleStr} 수정 실패: {ex.Message}\n");
+                    }
+                }
+                tr.Commit();
+                doc.Editor?.WriteMessage(
+                    $"\n[DrawingPatcher] BulkLayer 완료: 성공 {success.Count}건, 실패 {failed.Count}건\n");
+            }
+            catch (Exception ex)
+            {
+                tr.Abort();
+                doc.Editor?.WriteMessage(
+                    $"\n[DrawingPatcher] ApplyBulkLayerFix 오류: {ex.Message}\n");
+                failed = new List<string>(distinctHandles);
+                success.Clear();
+            }
+            return (success, failed);
         }
 
         /// <summary>
@@ -246,7 +317,7 @@ namespace CadSllmAgent.Review
 
             if (ft.StartsWith("CREATE"))
             {
-                return ApplyCreateEntity(doc, tr, fix);
+                return ApplyCreateEntity(doc, tr, fix, out _);
             }
 
             // 기존 객체가 null이면 아래 수정 작업들은 수행할 수 없음
@@ -309,8 +380,9 @@ namespace CadSllmAgent.Review
             }
         }
 
-        private static bool ApplyCreateEntity(Document doc, Transaction tr, AutoFix fix)
+        private static bool ApplyCreateEntity(Document doc, Transaction tr, AutoFix fix, out string createdHandle)
         {
+            createdHandle = "";
             // ✨ Nullable 참조 형식(?) 적용
             Entity? newEnt = null;
             string targetLayer = fix.NewLayer ?? ProposalLayerName;
@@ -374,6 +446,7 @@ namespace CadSllmAgent.Review
 
                     ms.AppendEntity(newEnt);
                     tr.AddNewlyCreatedDBObject(newEnt, true);
+                    createdHandle = newEnt.Handle.ToString();
 
                     doc.Editor.WriteMessage($"\n[DrawingPatcher] 신규 객체 생성 성공 (타입: {newEnt.GetType().Name}, 레이어: {targetLayer})\n");
                     return true;

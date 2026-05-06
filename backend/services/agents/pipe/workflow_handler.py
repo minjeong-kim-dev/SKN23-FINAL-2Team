@@ -19,6 +19,7 @@ Modification History :
 import asyncio
 import json
 import logging
+import math
 import re as _re
 from typing import Dict, Any
 
@@ -26,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # from sqlalchemy.orm import Session (제거)
 
 from backend.services.agents.pipe.sub.query import QueryAgent
-from backend.services.agents.pipe.sub.review.parser import ParserAgent
+from backend.services.agents.pipe.sub.review.parser import ParserAgent, TextAttributeExtractor
 from backend.services.agents.pipe.sub.review.compliance import ComplianceAgent
 from backend.services.agents.pipe.sub.review.report import ReportAgent
 from backend.services.agents.pipe.sub.review.revision import RevisionAgent
@@ -68,6 +69,127 @@ def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -
                 el["diameter_mm"] = float(nm.group(1))
         if el.get("material") == "UNKNOWN" and _re.match(r"^G", label, _re.IGNORECASE):
             el["material"] = "GAS"
+
+
+_PIPE_TEXT_RAW = frozenset({"TEXT", "MTEXT", "MLEADER"})
+_PIPE_LINE_RAW = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
+_PIPE_LABEL_RE = _re.compile(
+    r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*A?)$|"
+    r"레듀샤|휴즈콕|밸브|VALVE|COCK|REDUCER",
+    _re.IGNORECASE,
+)
+_TITLE_TEXT_RE = _re.compile(
+    r"평면도|도면|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
+    _re.IGNORECASE,
+)
+
+
+_TITLE_TEXT_FALLBACK_RE = _re.compile(
+    r"평면도|도면명|도면번호|축척|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
+    _re.IGNORECASE,
+)
+
+
+def _xy(point: dict | None) -> tuple[float, float] | None:
+    if not isinstance(point, dict) or "x" not in point or "y" not in point:
+        return None
+    try:
+        return float(point["x"]), float(point["y"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _element_position(el: dict) -> tuple[float, float] | None:
+    for key in ("position", "insert_point", "center", "start"):
+        p = _xy(el.get(key))
+        if p:
+            return p
+    bbox = el.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            return (
+                (float(bbox["x1"]) + float(bbox["x2"])) / 2.0,
+                (float(bbox["y1"]) + float(bbox["y2"])) / 2.0,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+    return None
+
+
+def _point_to_segment_distance(
+    point: tuple[float, float],
+    a: tuple[float, float] | None,
+    b: tuple[float, float] | None,
+) -> float:
+    if not a or not b:
+        return math.inf
+    ax, ay = a
+    bx, by = b
+    px, py = point
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _distance_to_pipe_line(point: tuple[float, float], el: dict) -> float:
+    vertices = el.get("vertices") or el.get("fit_points") or []
+    pts = [_xy(v) for v in vertices if isinstance(v, dict)]
+    pts = [p for p in pts if p]
+    if len(pts) >= 2:
+        return min(_point_to_segment_distance(point, pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+    return _point_to_segment_distance(point, _xy(el.get("start")), _xy(el.get("end")))
+
+
+def _enrich_nearby_pipe_lines_from_text(elements: list[dict], unit_factor: float) -> int:
+    """Propagate nearby TEXT/MTEXT/MLEADER pipe labels to line-like pipe elements."""
+    if not elements:
+        return 0
+    line_like = [
+        e for e in elements
+        if str(e.get("raw_type") or "").upper() in _PIPE_LINE_RAW
+        and e.get("handle")
+        and str(e.get("layer_role") or "").lower() not in {"arch", "aux"}
+    ]
+    if not line_like:
+        return 0
+
+    near_tol = max(250.0 / max(unit_factor, 1e-9), 80.0)
+    enriched = 0
+    for ann in elements:
+        if str(ann.get("raw_type") or "").upper() not in _PIPE_TEXT_RAW:
+            continue
+        text = str(ann.get("text") or ann.get("content") or "").strip()
+        if not text or (
+            len(text) > 8
+            and (_TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text))
+        ):
+            continue
+        extracted = TextAttributeExtractor.extract_from_text(text)
+        if not extracted and not _PIPE_LABEL_RE.search(text):
+            continue
+        if _re.search(r"^(?:G|GAS)\b|가스", text, _re.IGNORECASE):
+            extracted = {**extracted, "material": "GAS"}
+        if not extracted:
+            continue
+        pos = _element_position(ann)
+        if not pos:
+            continue
+        best = min(
+            ((_distance_to_pipe_line(pos, line), line) for line in line_like),
+            key=lambda item: item[0],
+            default=(math.inf, None),
+        )
+        dist, target = best
+        if not target or dist > near_tol:
+            continue
+        before = dict(target)
+        TextAttributeExtractor.enrich_element(target, extracted)
+        if target != before:
+            enriched += 1
+    return enriched
 
 
 _DOMAIN_RAG: dict[str, str] = {
@@ -326,6 +448,12 @@ class PipeWorkflowHandler:
                         "도면 단위가 인치/feet라면 치수 검사 결과가 부정확할 수 있습니다."
                     )
                 _unit_factor = float(_raw_unit or 1.0)
+                _text_enriched = _enrich_nearby_pipe_lines_from_text(elements, _unit_factor)
+                if _text_enriched:
+                    logging.info(
+                        "[WorkflowHandler] TEXT/MLEADER pipe attributes propagated to %d line elements",
+                        _text_enriched,
+                    )
 
                 # #4 멀티쿼리: domain_hint + drawing_title + TEX 키워드 통합
                 domain_hint    = _drawing_data.get("domain_hint") or None
@@ -352,6 +480,23 @@ class PipeWorkflowHandler:
                 t0_parallel = time.time()
 
                 # 병렬 실행: topology + geometry + 도메인별 RAG(동시)
+                async def _run_rag_queries_sequential() -> list:
+                    batches: list = []
+                    for q in rag_queries:
+                        try:
+                            batches.append(
+                                await self.query_agent.execute(
+                                    q,
+                                    spec_guid=context.get("spec_guid"),
+                                    org_id=context.get("org_id"),
+                                    domain="pipe",
+                                    limit=5,
+                                )
+                            )
+                        except Exception as exc:
+                            batches.append(exc)
+                    return batches
+
                 parallel_tasks = [
                     asyncio.to_thread(
                         PipeTopologyBuilder().build, elements, _unit_factor  # #3
@@ -359,16 +504,7 @@ class PipeWorkflowHandler:
                     asyncio.to_thread(
                         GeometryPreprocessor(unit_factor=_unit_factor).process, elements
                     ),
-                    *[
-                        self.query_agent.execute(
-                            q,
-                            spec_guid=context.get("spec_guid"),
-                            org_id=context.get("org_id"),
-                            domain="pipe",
-                            limit=5,
-                        )
-                        for q in rag_queries
-                    ],
+                    _run_rag_queries_sequential(),
                 ]
                 parallel_results = await asyncio.gather(*parallel_tasks, return_exceptions=True)
 
@@ -392,7 +528,10 @@ class PipeWorkflowHandler:
                 # 멀티 RAG 결과 병합 + 중복 제거 (content 기준) — 개별 실패 무시
                 _seen_rag: set[str] = set()
                 rag_results: list[dict] = []
-                for _rag_batch in parallel_results[2:]:
+                rag_batches = [] if isinstance(parallel_results[2], Exception) else (parallel_results[2] or [])
+                if isinstance(parallel_results[2], Exception):
+                    logging.warning("[WorkflowHandler] RAG queries failed: %s", parallel_results[2])
+                for _rag_batch in rag_batches:
                     if isinstance(_rag_batch, Exception):
                         logging.warning("[WorkflowHandler] RAG query failed: %s", _rag_batch)
                         continue

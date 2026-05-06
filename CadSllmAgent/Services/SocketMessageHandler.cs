@@ -238,17 +238,55 @@ namespace CadSllmAgent.Services
                 }
 
                 int success = 0;
+                var bulkSuccessHandles = new List<string>();
+                var autoFixSuccessHandles = new List<string>();
+                bool bulkLayerExecuted = false;
+                int bulkTotalHandles = 0;
+
                 using (DrawingRevisionTracker.SuppressDirtyEvents())
                 {
                     foreach (var entity in targets)
                     {
-                        if (DrawingPatcher.ApplyFix(entity)) success++;
-                        // 승인 = 검토 항목 완료 처리. auto_fix가 없어 도면이 안 바뀌어도 RevCloud·MText는 항상 제거.
-                        // (이전: ApplyFix 실패 시에만 RemoveCloud가 안 돼 구름이 남는 버그)
+                        var fix = entity.Violation?.AutoFix;
+                        bool isBulkLayer = fix != null
+                            && string.Equals(fix.Type, "LAYER", StringComparison.OrdinalIgnoreCase)
+                            && fix.TargetHandles != null && fix.TargetHandles.Count > 0;
+
+                        if (isBulkLayer)
+                        {
+                            if (!bulkLayerExecuted)
+                            {
+                                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                                if (doc != null)
+                                {
+                                    bulkTotalHandles = fix!.TargetHandles!.Count;
+                                    var (sh, fh) = DrawingPatcher.ApplyBulkLayerFix(fix!, doc);
+                                    if (sh.Count > 0) { success += sh.Count; bulkSuccessHandles.AddRange(sh); }
+                                    if (fh.Count > 0)
+                                        ed?.WriteMessage($"\n[CAD-Agent] BulkLayer 실패: {fh.Count}건\n");
+                                }
+                                bulkLayerExecuted = true;
+                            }
+                        }
+                        else
+                        {
+                            if (DrawingPatcher.ApplyFix(entity))
+                            {
+                                success++;
+                                if (!string.IsNullOrWhiteSpace(entity.Handle))
+                                    autoFixSuccessHandles.Add(entity.Handle);
+                            }
+                        }
+
                         if (!string.IsNullOrEmpty(entity.Violation?.Id))
                             RevCloudDrawer.RemoveCloud(entity.Violation.Id);
                     }
                 }
+
+                if (bulkSuccessHandles.Count > 0)
+                    CommitAutoFixDeltaAsync(bulkSuccessHandles);
+                if (autoFixSuccessHandles.Count > 0)
+                    CommitAutoFixDeltaAsync(autoFixSuccessHandles);
                 CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count}");
                 RemovePendingTargets(violationId, targets);
                 if (success == 0)
@@ -262,11 +300,12 @@ namespace CadSllmAgent.Services
                     ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: 자동 반영 {success}건, RevCloud 제거 완료.\n");
                 }
 
+                int totalForResult = bulkLayerExecuted ? bulkTotalHandles : targets.Count;
                 SendFixResult(
                     violationId,
                     true,
                     success,
-                    targets.Count,
+                    totalForResult,
                     success > 0
                         ? $"수정 승인 완료: {success}건 자동 반영"
                         : "수정 승인: auto_fix 없음, RevCloud 제거 처리"
@@ -351,10 +390,13 @@ namespace CadSllmAgent.Services
                 {
                     // ── 모드 A: 신규 객체 생성 ────────────────────────────────
                     bool success;
+                    string createdHandle = "";
                     using (DrawingRevisionTracker.SuppressDirtyEvents())
                     {
-                        success = DrawingPatcher.CreateEntity(fix);
+                        success = DrawingPatcher.CreateEntity(fix, out createdHandle);
                     }
+                    if (success && !string.IsNullOrWhiteSpace(createdHandle))
+                        CommitAutoFixDeltaAsync(new List<string> { createdHandle }, appended: true);
                     string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
 
                     if (success)
@@ -404,6 +446,8 @@ namespace CadSllmAgent.Services
                     {
                         success = DrawingPatcher.ApplyFix(entity);
                     }
+                    if (success)
+                        CommitAutoFixDeltaAsync(new List<string> { handleStr });
 
                     if (success)
                         ed?.WriteMessage(
@@ -648,23 +692,32 @@ namespace CadSllmAgent.Services
             }
         }
 
+        private static async void CommitAutoFixDeltaAsync(List<string> handles, bool appended = false)
+        {
+            try
+            {
+                await DrawingRevisionTracker.CommitAutoFixDeltaAsync(handles, appended);
+                CadDebugLog.Info($"[SocketMessageHandler] CommitAutoFixDeltaAsync completed: {handles.Count}");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("[SocketMessageHandler] CommitAutoFixDeltaAsync", ex);
+            }
+        }
+
         private static void HandleRejectFix(JsonElement root, Editor? ed)
         {
             try
             {
                 if (!root.TryGetProperty("payload", out var payload)) return;
                 string violationId = ReadViolationIdFromPayload(payload);
-
                 if (string.Equals(violationId, "ALL", StringComparison.OrdinalIgnoreCase))
                 {
                     int n = 0;
                     foreach (var e in _pendingEntities)
                     {
                         if (!string.IsNullOrEmpty(e.Violation?.Id))
-                        {
-                            RevCloudDrawer.RemoveCloud(e.Violation.Id);
-                            n++;
-                        }
+                        { RevCloudDrawer.RemoveCloud(e.Violation.Id); n++; }
                     }
                     _pendingEntities.Clear();
                     CadDebugLog.Info($"REJECT_FIX ALL n={n}");
