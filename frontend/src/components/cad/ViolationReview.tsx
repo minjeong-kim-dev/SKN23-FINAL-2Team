@@ -418,7 +418,7 @@ export function ViolationPane({
 
               return (
                 <button
-                  key={`${key}-${index}`}
+                  key={key}
                   onClick={() => setDetailEnt(first.ent)}
                   className="rounded-xl p-3 text-left transition hover:ring-1 hover:ring-blue-500/50"
                   style={{

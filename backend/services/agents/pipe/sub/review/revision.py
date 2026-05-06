@@ -219,7 +219,7 @@ class RevisionAgent:
         recommended_dn: float | None = None
 
         # 유량 파싱: "1.5m³/h" or "Q=1.5m³/h"
-        q_m = re.search(r"([\\d.]+)\s*m³/h", reason)
+        q_m = re.search(r"([\d.]+)\s*m³/h", reason)
         # 한계 유속 파싱: "한계 3.0m/s"
         v_m = re.search(r"한계\s*([\d.]+)\s*m/s", reason)
         if q_m and v_m:

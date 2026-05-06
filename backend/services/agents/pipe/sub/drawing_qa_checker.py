@@ -9,14 +9,22 @@ ambiguous drafting convention as a regulation violation.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 
 _LINE_TYPES = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
 _TEXT_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER"})
 _MIN_DANGLING_LENGTH_MM = 300.0
-_ORPHAN_ANNOTATION_NEAR_MM = 180.0
+_ORPHAN_ANNOTATION_NEAR_MM = 250.0
+_GENERIC_CONNECTABLE_MIN_MM = 1500.0
 _QA_FIX_LAYER = "AI_PIPE_QA_FIX"
+_PIPE_LAYER_RE = re.compile(
+    r"GAS|PIPE|PIPING|배관|급수|급탕|배수|위생|소화|SPRINK|CWS|HWS|FIRE|"
+    r"^P[-_]|^M[-_]",
+    re.IGNORECASE,
+)
+_GENERIC_LAYER_RE = re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", re.IGNORECASE)
 
 
 def _raw_type(el: dict) -> str:
@@ -60,12 +68,48 @@ def _bbox_center(bbox: dict | None) -> tuple[float, float] | None:
 
 
 def _position(el: dict) -> dict[str, float] | None:
-    p = _pt(el, "position", "insert_point", "center", "start")
+    p = _bbox_center(el.get("bbox")) if _raw_type(el) in _TEXT_TYPES else None
+    if p is None:
+        p = _pt(el, "position", "insert_point", "center", "start")
     if p is None:
         p = _bbox_center(el.get("bbox"))
     if p is None:
         return None
     return {"x": round(p[0], 3), "y": round(p[1], 3)}
+
+
+def _bbox_points(bbox: dict | None) -> list[tuple[float, float]]:
+    if not isinstance(bbox, dict):
+        return []
+    try:
+        if {"x1", "x2", "y1", "y2"}.issubset(bbox):
+            x1, x2 = float(bbox["x1"]), float(bbox["x2"])
+            y1, y2 = float(bbox["y1"]), float(bbox["y2"])
+        elif {"min_x", "max_x", "min_y", "max_y"}.issubset(bbox):
+            x1, x2 = float(bbox["min_x"]), float(bbox["max_x"])
+            y1, y2 = float(bbox["min_y"]), float(bbox["max_y"])
+        else:
+            return []
+    except (TypeError, ValueError):
+        return []
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    return [
+        (cx, cy),
+        (x1, y1), (x1, y2), (x2, y1), (x2, y2),
+        (cx, y1), (cx, y2), (x1, cy), (x2, cy),
+    ]
+
+
+def _annotation_measure_points(el: dict) -> list[tuple[float, float]]:
+    pts = _bbox_points(el.get("bbox"))
+    for p in (
+        _pt(el, "center"),
+        _pt(el, "position"),
+        _pt(el, "insert_point"),
+    ):
+        if p and p not in pts:
+            pts.append(p)
+    return pts
 
 
 def _endpoints(el: dict) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
@@ -133,6 +177,72 @@ def _has_explicit_pipe_evidence(el: dict, run: dict | None = None) -> bool:
         or attrs.get("MATERIAL")
         or attrs.get("TAG_NAME")
     )
+
+
+def _has_element_pipe_evidence(el: dict) -> bool:
+    attrs = el.get("attributes") or el.get("properties") or {}
+    material = str(el.get("material") or "").upper()
+    role = str(el.get("layer_role") or "").lower()
+    return bool(
+        role == "mep"
+        or el.get("flag_for_piping_agent")
+        or el.get("diameter_mm")
+        or material not in {"", "UNKNOWN", "NONE"}
+        or attrs.get("SIZE")
+        or attrs.get("DIAMETER")
+        or attrs.get("MATERIAL")
+        or attrs.get("TAG_NAME")
+    )
+
+
+def _is_connectable_pipe_geometry(
+    el: dict,
+    run: dict | None = None,
+    *,
+    unit_factor: float = 1.0,
+) -> bool:
+    """Return True only for geometry that should participate in pipe continuity QA.
+
+    A symbol/leader can be pipe-related, especially after nearby text such as
+    "G" or "20A" enriches it with pipe attributes. That is useful context for
+    topology, but it should not by itself make a generic-layer symbol a pipe
+    centerline whose endpoints must connect.
+    """
+    if _raw_type(el) not in _LINE_TYPES or _is_arch_or_aux(el):
+        return False
+    if el.get("exclude_from_pipe_topology") or str(el.get("connectivity_role") or "").lower() == "symbol":
+        return False
+
+    source = str(el.get("source_attributes") or "").lower()
+    layer = str(el.get("layer") or "").strip()
+    role = str(el.get("layer_role") or "").lower()
+    pipe_layer = bool(_PIPE_LAYER_RE.search(layer))
+
+    if _GENERIC_LAYER_RE.match(layer) and not pipe_layer:
+        # User-drawn symbols often live on generic layers such as L2/L6. Layer
+        # mapping may still mark them as MEP, so reject short generic geometry
+        # before trusting role/promotion metadata.
+        if source == "text_extracted":
+            return False
+        length_mm = _line_length_mm(el, unit_factor)
+        if length_mm < _GENERIC_CONNECTABLE_MIN_MM:
+            return False
+        return bool(
+            role == "mep"
+            or el.get("flag_for_piping_agent")
+            or _has_element_pipe_evidence(el)
+            or _has_explicit_pipe_evidence(el, run)
+        )
+
+    if role == "mep" or bool(el.get("flag_for_piping_agent")) or pipe_layer:
+        return True
+
+    element_explicit = _has_element_pipe_evidence(el)
+
+    if not element_explicit and not _has_explicit_pipe_evidence(el, run):
+        return False
+
+    return True
 
 
 def _is_arch_or_aux(el: dict) -> bool:
@@ -260,7 +370,10 @@ def run_drawing_qa_checks(
             continue
         ea = el_map.get(ha, {})
         eb = el_map.get(hb, {})
-        if _is_arch_or_aux(ea) or _is_arch_or_aux(eb):
+        if not (
+            _is_connectable_pipe_geometry(ea, run_by_handle.get(ha), unit_factor=unit_factor)
+            and _is_connectable_pipe_geometry(eb, run_by_handle.get(hb), unit_factor=unit_factor)
+        ):
             continue
         gap_mm = float(gap.get("gap_mm") or 0)
         if gap_mm <= 0:
@@ -296,7 +409,10 @@ def run_drawing_qa_checks(
             continue
         ea = el_map.get(ha, {})
         eb = el_map.get(hb, {})
-        if _is_arch_or_aux(ea) or _is_arch_or_aux(eb):
+        if not (
+            _is_connectable_pipe_geometry(ea, run_by_handle.get(ha), unit_factor=unit_factor)
+            and _is_connectable_pipe_geometry(eb, run_by_handle.get(hb), unit_factor=unit_factor)
+        ):
             continue
         offset_mm = float(item.get("offset_mm") or 0)
         if offset_mm <= 0:
@@ -348,7 +464,7 @@ def run_drawing_qa_checks(
         if h in virtual_handles or h in gap_or_mismatch_handles:
             continue
         el = el_map.get(h, {})
-        if not el or _is_arch_or_aux(el) or _raw_type(el) not in _LINE_TYPES:
+        if not el or not _is_connectable_pipe_geometry(el, run, unit_factor=unit_factor):
             continue
         length_mm = float(run.get("total_length_mm") or 0) or _line_length_mm(el, unit_factor)
         if length_mm < _MIN_DANGLING_LENGTH_MM:
@@ -391,13 +507,16 @@ def run_drawing_qa_checks(
         )
         if not is_pipe_note:
             continue
-        pos_tuple = _pt(el, "position", "insert_point", "center") or _bbox_center(el.get("bbox"))
-        if not pos_tuple:
+        if not line_segments:
+            continue
+        pos_candidates = _annotation_measure_points(el)
+        if not pos_candidates:
             continue
         nearest = min(
             (
-                _point_segment_distance(pos_tuple, eps[0], eps[1]) * unit_factor
+                _point_segment_distance(pos, eps[0], eps[1]) * unit_factor
                 for eps, _line in line_segments
+                for pos in pos_candidates
             ),
             default=math.inf,
         )

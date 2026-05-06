@@ -68,6 +68,17 @@ from backend.utils.s3_manager import S3Manager as _S3Manager
 router = APIRouter()
 agent_service = AgentService()
 
+REVIEW_BLOCKING_CHANGE_MODES = {
+    "INCREMENTAL_PENDING",
+    "FULL_RESYNC_PENDING",
+    "FULL_RESYNC_RUNNING",
+}
+REVIEW_BLOCKING_STATUSES = {
+    "INCREMENTAL_PENDING",
+    "FULL_RESYNC_PENDING",
+    "FULL_RESYNC_RUNNING",
+}
+
 
 async def _load_drawing_for_review(
     drawing_id: str, session_id: str
@@ -86,7 +97,10 @@ async def _load_drawing_for_review(
             f"snapshot_id={state.current_snapshot_id} delta_count={state.delta_count} delta_size={state.delta_size}"
         )
 
-        if state.change_mode in ("FULL_RESYNC_PENDING", "FULL_RESYNC_RUNNING"):
+        if (
+            state.change_mode in REVIEW_BLOCKING_CHANGE_MODES
+            or state.status in REVIEW_BLOCKING_STATUSES
+        ):
             print(f"[S3_LOAD] drawing_id={drawing_id} ⛔ BLOCKED — change_mode={state.change_mode}")
             return None, True
 
@@ -486,7 +500,7 @@ async def run_agent_background_task(
                         {
                             "action": "DRAWING_RESYNC",
                             "session_id": session_id,
-                            "message": "전체 재동기화 진행 중입니다. 완료 후 다시 시도해 주세요.",
+                            "message": "도면 변경사항 저장 또는 동기화가 진행 중입니다. 완료 후 다시 시도해 주세요.",
                         },
                         "ui",
                     )
@@ -822,21 +836,22 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         await save_agent_state(db, body.session_id, state)
         await cad_service.delete_focus_drawing(str(body.session_id))
 
+        _review_result = state.get("review_result") or {}
         return AgentExecuteResponse(
             status="success",
             message=f"{body.domain} agent graph executed successfully",
             data={
                 "session_id": body.session_id,
-                "domain": result["domain"],
-                "current_step": state["current_step"],
-                "active_object_ids": state["active_object_ids"],
-                "referenced_laws": state["review_result"]["referenced_laws"],
-                "review_result": state["review_result"],
+                "domain": result.get("domain", body.domain),
+                "current_step": state.get("current_step", ""),
+                "active_object_ids": state.get("active_object_ids", []),
+                "referenced_laws": _review_result.get("referenced_laws", []),
+                "review_result": _review_result,
                 "pending_fixes": state.get("pending_fixes", []),
                 "response_meta": state.get("response_meta")
                 or result.get("response_meta")
                 or {},
-                "received_payload": result["received_payload"],
+                "received_payload": result.get("received_payload", {}),
             },
         )
     except ValueError as exc:

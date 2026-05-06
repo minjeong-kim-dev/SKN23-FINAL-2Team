@@ -168,6 +168,14 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
         except asyncio.CancelledError:
             logging.info("[WebSocket] USER_CHAT task cancelled session=%s", chat_session_id)
             raise
+        except Exception as exc:
+            logging.exception("[WebSocket] USER_CHAT failed session=%s", chat_session_id)
+            msg = f"요청 처리 중 오류가 발생했습니다: {exc}"
+            await websocket.send_json(
+                make_ws_message("CHAT_RESPONSE", {"message": msg})
+                | {"message": msg}
+            )
+            return
 
         if not isinstance(ai_response, str):
             ai_response = str(ai_response) if ai_response else "응답을 생성하지 못했습니다."
@@ -213,11 +221,11 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 sent = 0
                 for fix_item in cad_cmd:
                     handle = fix_item.pop("_handle", None)
-                    payload: dict = {"auto_fix": fix_item}
+                    fix_payload: dict = {"auto_fix": fix_item}
                     if handle:
-                        payload["handle"] = handle
+                        fix_payload["handle"] = handle
                     await manager.send_to_group(
-                        {"action": "CAD_ACTION", "payload": payload}, "cad"
+                        {"action": "CAD_ACTION", "payload": fix_payload}, "cad"
                     )
                     sent += 1
                 logging.info(
@@ -250,7 +258,20 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
 
             # 1. React → C# 도면 재추출 요청 릴레이
             if action == "EXTRACT_DATA":
-                await manager.send_to_group(data, "cad")
+                sent = await manager.send_to_group(data, "cad")
+                if sent == 0:
+                    await websocket.send_json(
+                        make_ws_message(
+                            "CAD_DISCONNECTED",
+                            {
+                                "message": (
+                                    "AutoCAD 플러그인이 서버에 연결되어 있지 않아 "
+                                    "도면 추출 요청을 전달하지 못했습니다. "
+                                    "CAD Agent를 연결한 뒤 다시 검토해 주세요."
+                                )
+                            },
+                        )
+                    )
 
             # 2. 일반 채팅 메시지 처리
             elif action == "CANCEL_REVIEW":

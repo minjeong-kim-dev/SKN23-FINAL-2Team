@@ -18,8 +18,10 @@ from typing import Any
 from backend.core.redis_client import get_redis_client
 from backend.utils.s3_manager import S3Manager
 
-# 파이썬 기본 재귀 한도를 늘려 깊은 중첩 객체(수만 개 엔티티) 처리 시 RecursionError 방지
-sys.setrecursionlimit(5000)
+# 깊은 중첩 객체 처리를 위해 재귀 한도가 부족한 경우에만 상향
+_MIN_RECURSION_LIMIT = 5000
+if sys.getrecursionlimit() < _MIN_RECURSION_LIMIT:
+    sys.setrecursionlimit(_MIN_RECURSION_LIMIT)
 
 logger = logging.getLogger(__name__)
 

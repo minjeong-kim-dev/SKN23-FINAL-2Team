@@ -346,20 +346,7 @@ namespace CadSllmAgent.Services
         // AutoCAD DB 접근은 반드시 이 헬퍼를 통해 ExecuteInApplicationContext로 marshal
         private static Task<T?> MarshalToAcContextAsync<T>(Func<T?> action) where T : class
         {
-            var tcs = new TaskCompletionSource<T?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            try
-            {
-                AcApp.DocumentManager.ExecuteInApplicationContext(_ =>
-                {
-                    try   { tcs.SetResult(action()); }
-                    catch (Exception ex) { tcs.SetException(ex); }
-                }, null);
-            }
-            catch (Exception ex)
-            {
-                tcs.SetException(ex);
-            }
-            return tcs.Task;
+            return SafeTaskDispatcher.EnqueueSafeTaskAsync(action);
         }
 
         // ── HandleNextModeAsync (drawingId/sessionId 명시 인자) ──────────────────

@@ -73,6 +73,8 @@ _TITLE_GRAPHIC_NEAR_TOL_MM = 120.0
 _SYMBOL_LINE_MAX_MM = 80.0
 _WEAK_UNKNOWN_LINE_MIN_MM = 300.0
 _ANNOTATION_LINE_NEAR_MM = 160.0
+_GENERIC_CONNECTABLE_MIN_MM = 1500.0
+_GENERIC_LAYER_RE = re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", re.IGNORECASE)
 
 
 # ── 좌표 헬퍼 ────────────────────────────────────────────────────────────────
@@ -236,7 +238,9 @@ def _bbox_extents(e: dict) -> tuple[float, float, float, float] | None:
 
 
 def _annotation_pos(e: dict) -> tuple[float, float] | None:
-    return _pt(e, "position", "insert_point", "center") or _bbox_center(e)
+    # AutoCAD TEXT insertion points are often on the baseline/lower corner, so
+    # use the visual bbox center first when available.
+    return _bbox_center(e) or _pt(e, "center", "position", "insert_point")
 
 
 def _annotation_text(e: dict) -> str:
@@ -314,6 +318,59 @@ def _is_closed_polyline_symbol(e: dict) -> bool:
         return False
 
 
+def _is_generic_layer(layer: str) -> bool:
+    return bool(_GENERIC_LAYER_RE.match((layer or "").strip()))
+
+
+def _polyline_symbol_shape(
+    e: dict,
+    eps: tuple[tuple[float, float] | None, tuple[float, float] | None],
+    unit_factor: float,
+) -> bool:
+    """Detect symbol/frame-like open polylines on generic layers.
+
+    Project drawings often use layers like L2/L6 differently per user. For
+    those layers, a nearby "G"/"20A" note alone should not promote a rectangular
+    or zig-zag symbol outline to a pipe centerline.
+    """
+    rt = str(e.get("raw_type") or e.get("type") or "").upper()
+    if rt not in {"POLYLINE", "LWPOLYLINE"}:
+        return False
+    if _is_closed_polyline_symbol(e):
+        return True
+
+    vertices = e.get("vertices") or []
+    if len(vertices) < 4:
+        return False
+
+    bbox = _bbox_extents(e)
+    if not bbox:
+        pts: list[tuple[float, float]] = []
+        for v in vertices:
+            if not isinstance(v, dict):
+                continue
+            p = _pt({"p": v}, "p")
+            if p:
+                pts.append(p)
+        if pts:
+            bbox = (
+                min(p[0] for p in pts),
+                min(p[1] for p in pts),
+                max(p[0] for p in pts),
+                max(p[1] for p in pts),
+            )
+    if not bbox:
+        bbox = _bbox_from_eps(eps)
+    if not bbox:
+        return False
+    w = abs(bbox[2] - bbox[0]) * unit_factor
+    h = abs(bbox[3] - bbox[1]) * unit_factor
+    if min(w, h) < 20.0:
+        return False
+    aspect = max(w, h) / max(min(w, h), 1e-9)
+    return aspect < 8.0
+
+
 def _line_near_pipe_annotation(
     e: dict,
     eps: tuple[tuple[float, float] | None, tuple[float, float] | None],
@@ -366,6 +423,8 @@ def _is_pipe_run_line(
     role = str(e.get("layer_role") or "").lower()
     length_mm = _line_length(eps) * unit_factor
     explicit = _has_explicit_pipe_attrs(e)
+    generic_layer = _is_generic_layer(layer)
+    strong_pipe_layer = bool(_PIPE_LAYER_RE.search(layer))
 
     if not all(eps):
         return False, "missing_endpoints"
@@ -384,8 +443,17 @@ def _is_pipe_run_line(
     ):
         return False, "title_block_graphic"
 
+    if generic_layer and not strong_pipe_layer:
+        source = str(e.get("source_attributes") or "").lower()
+        if source == "text_extracted":
+            return False, "generic_layer_text_extracted_symbol"
+        if length_mm < _GENERIC_CONNECTABLE_MIN_MM:
+            return False, "generic_layer_short_symbol"
+        if _polyline_symbol_shape(e, eps, unit_factor):
+            return False, "generic_layer_polyline_symbol"
+
     promoted = bool(e.get("flag_for_piping_agent"))
-    pipe_layer = bool(_PIPE_LAYER_RE.search(layer)) or role == "mep" or promoted
+    pipe_layer = strong_pipe_layer or role == "mep" or promoted
     color = _color_key(e.get("color"))
     hinted_colors = layer_color_hints.get(layer) or set()
     near_annotation = _line_near_pipe_annotation(
@@ -397,6 +465,15 @@ def _is_pipe_run_line(
 
     color_mismatch = bool(hinted_colors and color and color not in hinted_colors)
     has_pipe_evidence = pipe_layer or explicit or near_annotation
+
+    if (
+        near_annotation
+        and not pipe_layer
+        and not explicit
+        and generic_layer
+        and _polyline_symbol_shape(e, eps, unit_factor)
+    ):
+        return False, "generic_layer_polyline_symbol_annotation_only"
 
     if length_mm < _SYMBOL_LINE_MAX_MM and not explicit and not near_annotation:
         return False, "short_symbol_line"
@@ -683,7 +760,13 @@ class PipeTopologyBuilder:
         """
         uf = max(unit_factor, 1e-9)
         tol = self.tol / uf
-        raw_lines = [e for e in elements if str(e.get("raw_type") or "").upper() in _LINE_RAW  and e.get("handle")]
+        raw_lines = [
+            e for e in elements
+            if str(e.get("raw_type") or "").upper() in _LINE_RAW
+            and e.get("handle")
+            and not e.get("exclude_from_pipe_topology")
+            and str(e.get("connectivity_role") or "").lower() != "symbol"
+        ]
         blocks = [e for e in elements if str(e.get("raw_type") or "").upper() in _BLOCK_RAW and e.get("handle")]
         annotations = [
             e for e in elements

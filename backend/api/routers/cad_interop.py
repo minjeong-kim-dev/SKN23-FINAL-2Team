@@ -25,7 +25,7 @@ from copy import deepcopy
 from typing import Any
 
 from pydantic import BaseModel, Field
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text as sa_text, select
 
@@ -515,11 +515,7 @@ async def analyze_cad(
 
 
 # ── 매핑 디버그 API ─────────────────────────────────────────────────────────────
-
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import text as sa_text
-from backend.core.database import get_db
-from fastapi import Depends, Query
+# (AsyncSession, sa_text, get_db, Depends, Query 는 파일 상단에서 import 완료)
 
 
 @router.get("/debug/standard-terms")

@@ -49,7 +49,9 @@ const T = {
   success: "#4EC9B0",
 } as const;
 
-const API_BASE = "http://localhost:8000/api/v1/documents";
+const API_BASE =
+  ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
+    "http://localhost:8000") + "/api/v1/documents";
 
 const DOMAIN_OPTIONS = [
   { value: "elec", label: "전기" },
