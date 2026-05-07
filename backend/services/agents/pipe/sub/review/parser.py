@@ -341,6 +341,8 @@ class ParserAgent:
             "linetype":     linetype if linetype else None,
             "lineweight":   lineweight,
         }
+        if isinstance(item.get("bbox"), dict):
+            out_el["bbox"] = item["bbox"]
 
         # ── 타입별 추가 필드 ──────────────────────────────────────────────────
         raw_upper = raw_type.upper()
@@ -410,12 +412,21 @@ class ParserAgent:
 
         # MLEADER: 인출선 주석 → TextAttributeExtractor 직접 적용
         elif raw_upper == "MLEADER":
+            if item.get("start"):
+                out_el["start"] = item["start"]
+            if item.get("end"):
+                out_el["end"] = item["end"]
             ml_text = str(item.get("text") or item.get("content") or "")
             if ml_text:
                 out_el["text"] = ml_text
                 extracted = TextAttributeExtractor.extract_from_text(ml_text)
                 if extracted:
                     TextAttributeExtractor.enrich_element(out_el, extracted)
+            if item.get("text_height") is not None:
+                out_el["text_height"] = self._to_float(item.get("text_height"))
+            rotation = item.get("rotation")
+            if rotation is not None:
+                out_el["rotation_deg"] = round(float(rotation), 2)
 
         lr = item.get("layer_role")
         if lr is not None:

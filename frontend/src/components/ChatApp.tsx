@@ -46,6 +46,10 @@ const DOCUMENT_API_BASE =
   ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
     "http://localhost:8000") + "/api/v1/documents";
 
+const REVIEW_STALL_TIMEOUT_MS = 5 * 60_000;
+const REVIEW_TIMEOUT_MESSAGE =
+  "검토 진행 신호가 일정 시간 동안 도착하지 않았습니다. 백엔드 상태를 확인한 뒤 다시 시도해 주세요.";
+
 const filterExistingTempSpecIds = async (ids: string[]) => {
   const orgId = localStorage.getItem("skn23_org_id") || "";
   const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
@@ -126,6 +130,27 @@ export default function ChatApp() {
     sessionIdRef.current = sessionId;
   }, [sessionId]);
 
+  const pushAgent = useCallback((txt: string) => {
+    addMessage({ id: Date.now().toString(), sender: "agent", text: txt, timestamp: new Date().toISOString() });
+  }, [addMessage]);
+
+  const clearReviewTimeout = useCallback(() => {
+    if (reviewTimeoutRef.current !== null) {
+      clearTimeout(reviewTimeoutRef.current);
+      reviewTimeoutRef.current = null;
+    }
+  }, []);
+
+  const armReviewTimeout = useCallback(() => {
+    clearReviewTimeout();
+    reviewTimeoutRef.current = setTimeout(() => {
+      reviewTimeoutRef.current = null;
+      setButtonReviewing(false);
+      setAnalyzing(false);
+      pushAgent(REVIEW_TIMEOUT_MESSAGE);
+    }, REVIEW_STALL_TIMEOUT_MS);
+  }, [clearReviewTimeout, pushAgent, setAnalyzing]);
+
   const pendingFixCount = (violations as any[]).filter(
     (v) =>
       v?.violation?.id != null &&
@@ -184,12 +209,14 @@ export default function ChatApp() {
       pendingReviewRef.current = null;
       setButtonReviewing(false);
       setChatGenerating(false);
-      if (reviewTimeoutRef.current !== null) {
-        clearTimeout(reviewTimeoutRef.current);
-        reviewTimeoutRef.current = null;
-      }
+      clearReviewTimeout();
     }
-  }, [reviewing]);
+  }, [reviewing, clearReviewTimeout]);
+
+  useEffect(() => {
+    if (!reviewing || !progressLine?.message) return;
+    armReviewTimeout();
+  }, [reviewing, progressLine?.message, progressLine?.stage, progressLine?.totalMs, armReviewTimeout]);
 
   const clearReviewUiFully = useCallback(() => {
     pendingReviewRef.current = null;
@@ -423,10 +450,6 @@ export default function ChatApp() {
     ],
   );
 
-  const pushAgent = (txt: string) => {
-    addMessage({ id: Date.now().toString(), sender: "agent", text: txt, timestamp: new Date().toISOString() });
-  };
-
   const cancelReview = useCallback(() => {
     pendingReviewRef.current = null;
     pendingReviewOnReadyRef.current = null;
@@ -510,6 +533,7 @@ export default function ChatApp() {
           }
           setAnalyzing(false);
         });
+      armReviewTimeout();
     };
     doReview();
   }, [
@@ -614,14 +638,8 @@ export default function ChatApp() {
         setButtonReviewing(false);
         setAnalyzing(false);
       });
-      // WebSocket REVIEW_COMPLETE가 오지 않을 경우 버튼이 무한 spinner 상태로 굳는 것 방지
-      if (reviewTimeoutRef.current !== null) clearTimeout(reviewTimeoutRef.current);
-      reviewTimeoutRef.current = setTimeout(() => {
-        reviewTimeoutRef.current = null;
-        setButtonReviewing(false);
-        setAnalyzing(false);
-        pushAgent("검토 응답 대기 시간이 초과되었습니다. 다시 시도해 주세요.");
-      }, 60_000);
+      // Keep a stall guard, but refresh it whenever backend progress arrives.
+      armReviewTimeout();
     } else {
       // snapshot 없음 → CAD 전체 추출 필요
       pendingReviewRef.current = { domain: domainCode, mode, prompt: defaultReview };
@@ -690,6 +708,7 @@ export default function ChatApp() {
         }
         setAnalyzing(false);
       });
+    armReviewTimeout();
   };
 
   const handleDomainReselect = () => {
@@ -772,7 +791,7 @@ export default function ChatApp() {
       if (vid === "ALL" && dbFixIds.length > 0) {
         await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: dbFixIds });
       }
-      sendMessage("APPROVE_FIX", { violation_id: String(vid) });
+      sendMessage("APPROVE_FIX", { session_id: sessionId, violation_id: String(vid) });
 
       if (vid === "ALL") {
         setResolved(new Set(targetIds));
@@ -791,7 +810,7 @@ export default function ChatApp() {
         await agentApi.confirmFixes({ session_id: sessionId, selected_fix_ids: [] });
       }
 
-      sendMessage("REJECT_FIX", { violation_id: String(vid) });
+      sendMessage("REJECT_FIX", { session_id: sessionId, violation_id: String(vid) });
       if (vid === "ALL") {
         setResolved(
           new Set(

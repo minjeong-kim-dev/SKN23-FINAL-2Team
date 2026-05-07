@@ -914,6 +914,8 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             response_meta = {
                 "answer_type": "action_suggestion",
                 "used_rag": False,
+                "selection_context": result.get("selection_context") or {},
+                "action_plan": result.get("action_plan") or {},
             }
             
         # ── cad_info 결과 ─────────────────────────────────────────────────
@@ -1073,18 +1075,31 @@ def _build_pending_fixes(
 ) -> list[PendingFix]:
     """RevisionAgent fixes → AgentState PendingFix 형식 변환 (HITL용)"""
     laws = retrieved_laws or []
-    violation_map = {item.get("equipment_id"): item for item in violation_items}
+    violation_by_eq: dict[str, dict] = {}
+    violation_by_pair: dict[tuple[str, str], dict] = {}
+    for item in violation_items or []:
+        eq = str(item.get("equipment_id") or "")
+        vt = str(item.get("violation_type") or "")
+        if eq:
+            violation_by_eq.setdefault(eq, item)
+        if eq and vt:
+            violation_by_pair.setdefault((eq, vt), item)
     result: list[PendingFix] = []
     for fix in fixes:
         eq_id    = fix.get("equipment_id", "")
         proposed = fix.get("proposed_fix") or {}
         action   = proposed.get("action") or proposed.get("type") or ""
-        violation= violation_map.get(eq_id, {})
+        fix_vtype = str(fix.get("violation_type") or "")
+        violation = (
+            violation_by_pair.get((str(eq_id), fix_vtype))
+            or violation_by_eq.get(str(eq_id))
+            or {}
+        )
         ref_cid  = _ref_chunk_id_for_violation(violation, laws)
         row: PendingFix = {
             "fix_id":         str(uuid.uuid4()),
             "equipment_id":   eq_id,
-            "violation_type": str(violation.get("violation_type", "")),
+            "violation_type": str(violation.get("violation_type") or fix_vtype),
             "action":         str(action.value if hasattr(action, "value") else action),
             "description":    str(
                 violation.get("reason", "") or proposed.get("reason", "")
@@ -1094,8 +1109,9 @@ def _build_pending_fixes(
         if ref_cid is not None:
             row["reference_chunk_id"] = ref_cid
         for extra_key in ("related_handles", "group_id", "display_object_id"):
-            if violation.get(extra_key):
-                row[extra_key] = violation.get(extra_key)
+            value = fix.get(extra_key) or violation.get(extra_key)
+            if value:
+                row[extra_key] = value
         result.append(row)
     return result
 

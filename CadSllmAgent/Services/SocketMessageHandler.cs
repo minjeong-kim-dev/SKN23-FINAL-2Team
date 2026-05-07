@@ -241,7 +241,7 @@ namespace CadSllmAgent.Services
                 int success = 0;
                 var bulkSuccessHandles = new List<string>();
                 var autoFixSuccessHandles = new List<string>();
-                bool bulkLayerExecuted = false;
+                bool bulkFixExecuted = false;
                 int bulkTotalHandles = 0;
 
                 using (DrawingRevisionTracker.SuppressDirtyEvents())
@@ -249,24 +249,23 @@ namespace CadSllmAgent.Services
                     foreach (var entity in targets)
                     {
                         var fix = entity.Violation?.AutoFix;
-                        bool isBulkLayer = fix != null
-                            && string.Equals(fix.Type, "LAYER", StringComparison.OrdinalIgnoreCase)
+                        bool isBulkFix = fix != null
                             && fix.TargetHandles != null && fix.TargetHandles.Count > 0;
 
-                        if (isBulkLayer)
+                        if (isBulkFix)
                         {
-                            if (!bulkLayerExecuted)
+                            if (!bulkFixExecuted)
                             {
                                 var doc = AcApp.DocumentManager.MdiActiveDocument;
                                 if (doc != null)
                                 {
                                     bulkTotalHandles = fix!.TargetHandles!.Count;
-                                    var (sh, fh) = DrawingPatcher.ApplyBulkLayerFix(fix!, doc);
+                                    var (sh, fh) = DrawingPatcher.ApplyBulkFix(fix!, doc);
                                     if (sh.Count > 0) { success += sh.Count; bulkSuccessHandles.AddRange(sh); }
                                     if (fh.Count > 0)
-                                        ed?.WriteMessage($"\n[CAD-Agent] BulkLayer 실패: {fh.Count}건\n");
+                                        ed?.WriteMessage($"\n[CAD-Agent] BulkFix 실패: {fh.Count}건\n");
                                 }
-                                bulkLayerExecuted = true;
+                                bulkFixExecuted = true;
                             }
                         }
                         else
@@ -301,7 +300,7 @@ namespace CadSllmAgent.Services
                     ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: 자동 반영 {success}건, RevCloud 제거 완료.\n");
                 }
 
-                int totalForResult = bulkLayerExecuted ? bulkTotalHandles : targets.Count;
+                int totalForResult = bulkFixExecuted ? bulkTotalHandles : targets.Count;
                 SendFixResult(
                     violationId,
                     true,
@@ -384,7 +383,8 @@ namespace CadSllmAgent.Services
                     && hProp.ValueKind == JsonValueKind.String)
                     handleStr = hProp.GetString() ?? "";
 
-                bool isCreateMode = string.IsNullOrWhiteSpace(handleStr)
+                bool hasBulkTargets = fix.TargetHandles != null && fix.TargetHandles.Count > 0;
+                bool isCreateMode = (!hasBulkTargets && string.IsNullOrWhiteSpace(handleStr))
                                     || (fix.Type ?? "").StartsWith("CREATE", StringComparison.OrdinalIgnoreCase);
 
                 if (isCreateMode)
@@ -430,6 +430,57 @@ namespace CadSllmAgent.Services
                     // ── 모드 B: 기존 객체 속성 수정 ──────────────────────────
                     // AnnotatedEntity를 임시 생성하여 DrawingPatcher.ApplyFix()에 전달한다.
                     // _pendingEntities에 등록하지 않으므로 승인 흐름 없이 즉시 반영된다.
+                    if (hasBulkTargets)
+                    {
+                        var doc = AcApp.DocumentManager.MdiActiveDocument;
+                        var successHandles = new List<string>();
+                        var failedHandles = new List<string>();
+                        if (doc != null)
+                        {
+                            using (DrawingRevisionTracker.SuppressDirtyEvents())
+                            {
+                                var bulkResult = DrawingPatcher.ApplyBulkFix(fix, doc);
+                                successHandles = bulkResult.successHandles;
+                                failedHandles = bulkResult.failedHandles;
+                            }
+                        }
+                        else
+                        {
+                            failedHandles = fix.TargetHandles ?? new List<string>();
+                        }
+
+                        if (successHandles.Count > 0)
+                            CommitAutoFixDeltaAsync(successHandles);
+
+                        int totalCount = successHandles.Count + failedHandles.Count;
+                        bool allSucceeded = totalCount > 0 && failedHandles.Count == 0;
+                        bool anySucceeded = successHandles.Count > 0;
+                        string bulkViolationId = $"chat-bulk-{Guid.NewGuid():N}";
+
+                        ed?.WriteMessage(
+                            $"\n[CAD-Agent] Bulk CAD_ACTION 완료 (type={fix.Type}, success={successHandles.Count}, failed={failedHandles.Count})\n");
+                        CadDebugLog.Info(
+                            $"CAD_ACTION[BULK_MODIFY] type={fix.Type} success={successHandles.Count}/{totalCount}");
+
+                        _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            action = "FIX_RESULT",
+                            session_id = actionSessionId,
+                            payload = new
+                            {
+                                session_id      = actionSessionId,
+                                success        = anySucceeded,
+                                violation_id   = bulkViolationId,
+                                applied_count  = successHandles.Count,
+                                total_count    = totalCount,
+                                message        = allSucceeded
+                                    ? $"수정 완료: {_FixTypeLabel(fix.Type)} ({successHandles.Count}개 객체)"
+                                    : $"수정 일부 완료: {_FixTypeLabel(fix.Type)} ({successHandles.Count}/{totalCount}개 객체, 실패 {failedHandles.Count}개)",
+                            }
+                        }));
+                        return;
+                    }
+
                     var entity = new AnnotatedEntity
                     {
                         Handle    = handleStr,

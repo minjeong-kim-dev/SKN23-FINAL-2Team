@@ -63,6 +63,7 @@ __pycache__/
 # --- C# / .NET ---
 obj/
 bin/
+.dotnet_home/
 *.dll
 *.pdb
 *.exe
@@ -122,8 +123,6 @@ catboost_info/
 
 # --- Vite 자동 생성 캐시 ---
 frontend/.vite/
-<<<<<<< HEAD
-
 
 # --- kjw ---
 file_scale.py
@@ -132,7 +131,6 @@ file_scale.py
 *.dwl2*
 debug_*.json
 generate_test_elec_dxf.py
-=======
+
 # Plugin build artifacts
 build_output/
->>>>>>> c8fb8ffc887de7ff6557895a3a55e40b1fd58745

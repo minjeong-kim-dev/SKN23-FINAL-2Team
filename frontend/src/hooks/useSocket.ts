@@ -372,8 +372,10 @@ export const useSocket = () => {
           const thinkingTime = Math.floor((Date.now() - startTime) / 1000);
 
           const payload = extractPayload(data);
-          const entities = payload?.annotated_entities || [];
-          setReviewResults(payload);
+          const entities = Array.isArray(payload?.annotated_entities)
+            ? payload.annotated_entities
+            : [];
+          setReviewResults({ annotated_entities: entities });
           setAnalyzing(false);
           analysisStartedAt.current = null;
 
@@ -510,6 +512,9 @@ export const useSocket = () => {
             total_count?: number;
             message?: string;
           } | undefined;
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
           const t = Date.now();
           addMessage({
             id: `fix-${t}`,
@@ -530,6 +535,9 @@ export const useSocket = () => {
             layer?: string;
             message?: string;
           } | undefined;
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
           const t = Date.now();
           addMessage({
             id: `cr-${t}`,

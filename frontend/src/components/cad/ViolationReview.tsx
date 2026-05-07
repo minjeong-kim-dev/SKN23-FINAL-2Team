@@ -10,6 +10,12 @@ import {
 import { C } from "../../constants/theme";
 import { labelForAutoFixType } from "../../utils/cadUtils";
 
+function isDrawingQaViolation(v: any) {
+  const source = v?._source || v?.source;
+  const kind = String(v?.violation_type || v?.issue_type || "");
+  return source === "drawing_qa" || kind.startsWith("drawing_quality_");
+}
+
 export function ViolationDetailModal({
   ent,
   onClose,
@@ -22,6 +28,7 @@ export function ViolationDetailModal({
   const vid = v?.id != null && v.id !== "" ? String(v.id) : null;
   const isRes = vid ? resolved.has(vid) : true;
   const fixLabel = labelForAutoFixType(ent);
+  const isQaIssue = isDrawingQaViolation(v);
 
   const severityColor: Record<string, string> = {
     Critical: "#ef4444",
@@ -60,6 +67,18 @@ export function ViolationDetailModal({
                 }}
               >
                 {v.severity}
+              </span>
+            )}
+            {isQaIssue && (
+              <span
+                className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                style={{
+                  background: "rgba(234,179,8,0.14)",
+                  color: "#fde68a",
+                  border: "1px solid rgba(234,179,8,0.45)",
+                }}
+              >
+                QA 이슈
               </span>
             )}
             <span
@@ -284,8 +303,7 @@ export function ViolationPane({
     major: list.filter((x: any) => x.ent.violation?.severity === "Major").length,
     minor: list.filter((x: any) => x.ent.violation?.severity === "Minor").length,
     qa: list.filter((x: any) => {
-      const source = x.ent.violation?._source || x.ent.violation?.source;
-      return source === "drawing_qa";
+      return isDrawingQaViolation(x.ent.violation);
     }).length,
   };
   const resolvedCount = completed.length;
@@ -415,6 +433,7 @@ export function ViolationPane({
               const isResolved = items.every((x: any) => x.isRes);
               const vid = first.vid;
               const fixLabel = labelForAutoFixType(first.ent);
+              const isQaIssue = isDrawingQaViolation(v);
 
               return (
                 <button
@@ -428,7 +447,32 @@ export function ViolationPane({
                   }}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div>
+                    <div className="min-w-0">
+                      <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                        {isQaIssue && (
+                          <span
+                            className="rounded px-1.5 py-0.5 text-[10px] font-bold"
+                            style={{
+                              background: "rgba(234,179,8,0.14)",
+                              color: "#fde68a",
+                              border: "1px solid rgba(234,179,8,0.45)",
+                            }}
+                          >
+                            QA 이슈
+                          </span>
+                        )}
+                        {fixLabel && (
+                          <span
+                            className="rounded border px-1.5 py-0.5 text-[10px]"
+                            style={{
+                              borderColor: C.border,
+                              color: C.textSub,
+                            }}
+                          >
+                            {fixLabel}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-[12px] font-semibold" style={{ color: C.textPrimary }}>
                         {v?.rule || v?.description || `수정 제안 ${index + 1}`}
                       </p>

@@ -22,6 +22,7 @@ from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 from backend.services.agents.common.ws_message import make_ws_message
 from backend.services.agents.elec.sub.action import DrawCommandParser
+from backend.services.agents.pipe.sub.action import PipeDrawCommandParser
 from backend.services.review_cancel import mark_review_cancelled
 from backend.services.state_service import (
     confirm_pending_fixes,
@@ -30,6 +31,88 @@ from backend.services.state_service import (
 )
 
 _draw_command_parser = DrawCommandParser()
+_pipe_draw_command_parser = PipeDrawCommandParser()
+
+
+def _draw_parser_for_domain(domain: str):
+    domain_key = str(domain or "").strip().lower()
+    if domain_key in {"pipe", "piping", "plumbing", "배관"}:
+        return _pipe_draw_command_parser
+    return _draw_command_parser
+
+_ACI_COLOR_WORDS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, ("빨간", "빨강", "적색", "red")),
+    (2, ("노란", "노랑", "황색", "yellow")),
+    (3, ("초록", "녹색", "green")),
+    (4, ("청록", "cyan")),
+    (5, ("파란", "파랑", "청색", "blue")),
+    (6, ("보라", "자주", "magenta", "purple")),
+    (7, ("흰색", "하양", "백색", "white", "검정", "검은", "black")),
+)
+_COLOR_ACTION_WORDS = (
+    "바꿔", "바꾸", "변경", "수정해", "수정하", "칠해", "칠하", "적용",
+    "해줘", "해라", "set", "change", "apply", "paint",
+)
+
+
+def _direct_color_modify(user_text: str, active_handles: list[str]) -> dict | list[dict] | None:
+    text = (user_text or "").lower()
+    if not text:
+        return None
+    if not any(word in text for word in _COLOR_ACTION_WORDS):
+        return None
+
+    new_color = next(
+        (
+            aci
+            for aci, words in _ACI_COLOR_WORDS
+            if any(word in text for word in words)
+        ),
+        None,
+    )
+    if new_color is None:
+        return None
+
+    if not active_handles:
+        return {
+            "no_selection": True,
+            "message": "수정할 객체를 AutoCAD에서 먼저 선택한 뒤 다시 요청해 주세요.",
+        }
+
+    return {
+        "type": "COLOR",
+        "new_color": new_color,
+        "target_handles": active_handles,
+    }
+
+
+def _collapse_bulk_modify(cad_cmd: list[dict]) -> dict | None:
+    if len(cad_cmd) <= 1:
+        return None
+
+    target_handles: list[str] = []
+    base_fix: dict | None = None
+    for item in cad_cmd:
+        if not isinstance(item, dict):
+            return None
+        fix_item = dict(item)
+        handle = fix_item.pop("_handle", None)
+        if not handle:
+            return None
+        if base_fix is None:
+            base_fix = fix_item
+        elif fix_item != base_fix:
+            return None
+        target_handles.append(str(handle))
+
+    if not base_fix:
+        return None
+    fix_type = str(base_fix.get("type") or "").upper()
+    if fix_type not in {"LAYER", "COLOR", "LINETYPE", "LINEWEIGHT", "MOVE", "ROTATE", "SCALE", "DELETE"}:
+        return None
+
+    base_fix["target_handles"] = target_handles
+    return base_fix
 
 # --- [1] 도메인별 명령어 변환기 임포트 ---
 from backend.services.agents.elec.sub.action import ActionAgent as ElecActionAgent
@@ -144,6 +227,143 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 )
         chat_task = None
 
+    async def try_send_direct_cad_action(
+        user_text: str,
+        active_object_ids: list,
+        chat_session_id: str | None,
+        cad_session_id: str | None,
+        domain: str,
+    ) -> bool:
+        """Handle direct CAD edit/draw chat commands before the full agent path."""
+        try:
+            action_session_id = str(chat_session_id or cad_session_id or "").strip()
+
+            def cad_action_message(fix_payload: dict) -> dict:
+                payload = dict(fix_payload)
+                auto_fix = payload.get("auto_fix")
+                if isinstance(auto_fix, dict) and str(auto_fix.get("type") or "").upper() == "DELETE":
+                    auto_fix = dict(auto_fix)
+                    auto_fix.setdefault("modification_tier", 4)
+                    payload["auto_fix"] = auto_fix
+                if action_session_id and not payload.get("session_id"):
+                    payload["session_id"] = action_session_id
+                message = {"action": "CAD_ACTION", "payload": payload}
+                if action_session_id:
+                    message["session_id"] = action_session_id
+                return message
+
+            drawing_data = {}
+            if cad_session_id:
+                drawing_data = await cad_service.get_drawing_data(cad_session_id) or {}
+
+            raw_entities = (
+                drawing_data.get("entities")
+                or drawing_data.get("elements")
+                or []
+            )
+            entity_by_handle: dict = {
+                str(e.get("handle")): e
+                for e in raw_entities
+                if isinstance(e, dict) and e.get("handle")
+            }
+            active_handles = [str(handle) for handle in (active_object_ids or []) if handle]
+
+            cad_cmd = _direct_color_modify(user_text, active_handles)
+            if cad_cmd is None:
+                cad_cmd = await _draw_parser_for_domain(domain).parse(
+                    user_text, active_handles, entity_by_handle
+                )
+            if cad_cmd is None:
+                return False
+
+            if isinstance(cad_cmd, dict) and cad_cmd.get("no_selection"):
+                warn_msg = cad_cmd.get(
+                    "message",
+                    "수정할 객체를 AutoCAD에서 먼저 선택한 뒤 다시 요청해 주세요.",
+                )
+                await websocket.send_json(
+                    make_ws_message("CHAT_RESPONSE", {"message": warn_msg})
+                    | {"message": warn_msg}
+                )
+                logging.info("[WebSocket] DrawCommandParser: no selected objects")
+                return True
+
+            if isinstance(cad_cmd, list):
+                bulk_cmd = _collapse_bulk_modify(cad_cmd)
+                if bulk_cmd is not None:
+                    sent = await manager.send_to_group(
+                        cad_action_message({"auto_fix": bulk_cmd}),
+                        "cad",
+                    )
+                    if sent == 0:
+                        await websocket.send_json(
+                            make_ws_message(
+                                "CAD_DISCONNECTED",
+                                {"message": "AutoCAD 플러그인이 서버에 연결되어 있지 않아 CAD 수정 요청을 전달하지 못했습니다."},
+                            )
+                        )
+                    logging.info(
+                        "[WebSocket] CAD_ACTION(bulk modify) sent: %d type=%s handles=%d",
+                        sent,
+                        bulk_cmd.get("type"),
+                        len(bulk_cmd.get("target_handles") or []),
+                    )
+                    return True
+
+                sent = 0
+                for original_fix_item in cad_cmd:
+                    fix_item = dict(original_fix_item)
+                    handle = fix_item.pop("_handle", None)
+                    fix_payload: dict = {"auto_fix": fix_item}
+                    if handle:
+                        fix_payload["handle"] = handle
+                    sent += await manager.send_to_group(
+                        cad_action_message(fix_payload), "cad"
+                    )
+                if sent == 0:
+                    await websocket.send_json(
+                        make_ws_message(
+                            "CAD_DISCONNECTED",
+                            {"message": "AutoCAD 플러그인이 서버에 연결되어 있지 않아 CAD 수정 요청을 전달하지 못했습니다."},
+                        )
+                    )
+                logging.info(
+                    "[WebSocket] CAD_ACTION(modify) sent: %d type=%s",
+                    sent,
+                    (cad_cmd[0] if cad_cmd else {}).get("type"),
+                )
+                return True
+
+            if isinstance(cad_cmd, dict):
+                sent = await manager.send_to_group(
+                    cad_action_message({"auto_fix": cad_cmd}),
+                    "cad",
+                )
+                if sent == 0:
+                    await websocket.send_json(
+                        make_ws_message(
+                            "CAD_DISCONNECTED",
+                            {"message": "AutoCAD 플러그인이 서버에 연결되어 있지 않아 CAD 생성 요청을 전달하지 못했습니다."},
+                        )
+                    )
+                mode = "bulk modify" if cad_cmd.get("target_handles") else "create"
+                logging.info(
+                    "[WebSocket] CAD_ACTION(%s) sent: %d type=%s layer=%s handles=%d",
+                    mode,
+                    sent,
+                    cad_cmd.get("type"),
+                    cad_cmd.get("new_layer"),
+                    len(cad_cmd.get("target_handles") or []),
+                )
+                return True
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as draw_err:
+            logging.debug("[WebSocket] DrawCommandParser error ignored: %s", draw_err)
+
+        return False
+
     async def process_user_chat(data: dict, session_id: str | None):
         payload = data.get("payload", {})
         user_text = payload.get("text", "")
@@ -158,6 +378,15 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
         )
 
         await websocket.send_json(make_ws_message("ANALYSIS_STARTED"))
+
+        if await try_send_direct_cad_action(
+            user_text,
+            active_object_ids,
+            chat_session_id,
+            cad_session_id,
+            domain,
+        ):
+            return
 
         try:
             chat_result = await agent_service.chat(
@@ -201,6 +430,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
         )
 
         try:
+            action_session_id = str(chat_session_id or cad_session_id or "").strip()
             drawing_data = {}
             if cad_session_id:
                 drawing_data = await cad_service.get_drawing_data(cad_session_id) or {}
@@ -214,7 +444,7 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 for e in raw_entities
                 if isinstance(e, dict) and e.get("handle")
             }
-            cad_cmd = await _draw_command_parser.parse(
+            cad_cmd = await _draw_parser_for_domain(domain).parse(
                 user_text, active_object_ids, entity_by_handle
             )
 
@@ -234,13 +464,21 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
 
             elif isinstance(cad_cmd, list):
                 sent = 0
-                for fix_item in cad_cmd:
+                for original_fix_item in cad_cmd:
+                    fix_item = dict(original_fix_item)
                     handle = fix_item.pop("_handle", None)
+                    if str(fix_item.get("type") or "").upper() == "DELETE":
+                        fix_item.setdefault("modification_tier", 4)
                     fix_payload: dict = {"auto_fix": fix_item}
                     if handle:
                         fix_payload["handle"] = handle
+                    if action_session_id:
+                        fix_payload["session_id"] = action_session_id
+                    msg = {"action": "CAD_ACTION", "payload": fix_payload}
+                    if action_session_id:
+                        msg["session_id"] = action_session_id
                     await manager.send_to_group(
-                        {"action": "CAD_ACTION", "payload": fix_payload}, "cad"
+                        msg, "cad"
                     )
                     sent += 1
                 logging.info(
@@ -250,8 +488,17 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 )
 
             elif isinstance(cad_cmd, dict):
+                cad_cmd = dict(cad_cmd)
+                if str(cad_cmd.get("type") or "").upper() == "DELETE":
+                    cad_cmd.setdefault("modification_tier", 4)
+                fix_payload = {"auto_fix": cad_cmd}
+                if action_session_id:
+                    fix_payload["session_id"] = action_session_id
+                msg = {"action": "CAD_ACTION", "payload": fix_payload}
+                if action_session_id:
+                    msg["session_id"] = action_session_id
                 await manager.send_to_group(
-                    {"action": "CAD_ACTION", "payload": {"auto_fix": cad_cmd}},
+                    msg,
                     "cad",
                 )
                 logging.info(
