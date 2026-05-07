@@ -21,26 +21,13 @@ export function Header({
   const domain = typeof agent === "string" ? domainMap[agent] : undefined;
   const effectiveConnectionStatus =
     connectionStatus ?? (typeof isConnected === "boolean" ? (isConnected ? "connected" : "connecting") : undefined);
+  const isBackendConnected = effectiveConnectionStatus === "connected";
   const showConnectionStatus = typeof effectiveConnectionStatus === "string";
-  const connectionLabel =
-    effectiveConnectionStatus === "connected"
-      ? "연결됨"
-      : effectiveConnectionStatus === "disconnected"
-      ? "연결 끊김"
-      : "연결중";
-  const showConnectionLabel = effectiveConnectionStatus === "connecting";
-  const statusClassName =
-    effectiveConnectionStatus === "connected"
-      ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
-      : effectiveConnectionStatus === "disconnected"
-      ? "border-red-500/25 bg-red-500/10 text-red-300"
-      : "border-blue-500/25 bg-blue-500/10 text-blue-300";
-  const statusDotClassName =
-    effectiveConnectionStatus === "connected"
-      ? "bg-emerald-300 animate-pulse"
-      : effectiveConnectionStatus === "disconnected"
-      ? "bg-red-500"
-      : "bg-blue-300 animate-pulse";
+  const connectionLabel = isBackendConnected ? "연결됨" : "연결 실패";
+  const statusClassName = isBackendConnected
+    ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+    : "border-red-500/25 bg-red-500/10 text-red-300";
+  const statusDotClassName = isBackendConnected ? "bg-emerald-300 animate-pulse" : "bg-red-500";
 
   return (
     <header className="relative z-50 flex h-14 items-center justify-between border-b border-slate-800 bg-[#07111f] px-2 backdrop-blur-md">
@@ -72,9 +59,6 @@ export function Header({
           >
             <span className={`h-1.5 w-1.5 rounded-full ${statusDotClassName}`} />
             {domain.label}
-            {showConnectionLabel && (
-              <span className="border-l border-current/25 pl-1.5">{connectionLabel}</span>
-            )}
           </span>
         )}
 

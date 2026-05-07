@@ -20,10 +20,10 @@ from backend.services.llm_service import generate_answer
 
 from backend.services.agents.pipe.sub.review.parser import ParserAgent
 
-# ── DrawCommandParser / 관련 상수·유틸은 elec 패키지에서 재활용 ──────────────
-# elec와 pipe 모두 동일한 DrawCommandParser 로직을 사용한다.
-# 코드 중복을 피하기 위해 elec 모듈에서 직접 import 한다.
-from backend.services.agents.elec.sub.action import (
+# ── Shared CAD direct-command parser ────────────────────────────────────────
+# Generic edit/draw payload generation is common CAD behavior. Pipe adds
+# domain-specific patterns in PipeDrawCommandParser before falling back here.
+from backend.services.agents.common.draw_command import (
     DrawCommandParser,
     _DRAW_KEYWORDS,
     _MODIFY_KEYWORDS,

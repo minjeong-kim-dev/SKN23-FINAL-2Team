@@ -1123,7 +1123,7 @@ export default function ChatApp() {
                 onKey={onKey}
                 onSend={() => send(input)}
                 onStop={cancelChatGeneration}
-                placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 중..."}
+                placeholder={isConnected ? "메시지를 입력하세요..." : "서버 연결 실패"}
                 disabled={!isConnected}
                 loading={chatGenerating}
               />

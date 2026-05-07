@@ -21,7 +21,7 @@ from backend.core.database import SessionLocal
 from backend.services.agent_service import AgentService
 from backend.services.cad_service import cad_service
 from backend.services.agents.common.ws_message import make_ws_message
-from backend.services.agents.elec.sub.action import DrawCommandParser
+from backend.services.agents.common.draw_command import DrawCommandParser
 from backend.services.agents.pipe.sub.action import PipeDrawCommandParser
 from backend.services.review_cancel import mark_review_cancelled
 from backend.services.state_service import (
