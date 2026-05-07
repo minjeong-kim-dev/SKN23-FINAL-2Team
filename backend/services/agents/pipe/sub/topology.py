@@ -34,15 +34,16 @@ from typing import Any
 
 _log = logging.getLogger(__name__)
 
-_CONN_TOL = 50.0          # 끝점 허용 오차 (mm 단위 도면 좌표)
-_BLOCK_CONN_TOL_MUL = 3   # 블록-끝점 허용 오차 배율 (파이프보다 여유 있게)
 _MAX_LINES = 2000         # 초과 시 경고 후 첫 N개만 처리
+_CONN_TOL = 1.0           # 선-선 끝점 허용오차(mm). 실제 gap은 QA로 드러나게 작게 둔다.
+_BLOCK_CONN_TOL = 150.0   # 블록-끝점 허용오차(mm). 심볼 삽입점은 선 끝점과 약간 어긋날 수 있다.
 
 _LINE_RAW  = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
 _BLOCK_RAW = frozenset({"INSERT", "BLOCK"})
 _TEXT_RAW  = frozenset({"TEXT", "MTEXT", "MLEADER"})
 
-_ANNOTATION_GAP_MAX_MM = 800.0
+_ANNOTATION_GAP_MAX_MM = 1500.0
+_BROKEN_GAP_MAX_MM = 3000.0
 _ANNOTATION_NEAR_TOL_MM = 120.0
 _ANGLE_COS_TOL = math.cos(math.radians(8.0))
 _GAP_AXIS_COS_TOL = math.cos(math.radians(12.0))
@@ -72,8 +73,9 @@ _TITLE_TEXT_FALLBACK_RE = re.compile(
 _TITLE_GRAPHIC_NEAR_TOL_MM = 120.0
 _SYMBOL_LINE_MAX_MM = 80.0
 _WEAK_UNKNOWN_LINE_MIN_MM = 300.0
-_ANNOTATION_LINE_NEAR_MM = 160.0
+_ANNOTATION_LINE_NEAR_MM = 300.0
 _GENERIC_CONNECTABLE_MIN_MM = 1500.0
+_GENERIC_HINT_LAYER_MAX_LINES = 200
 _GENERIC_LAYER_RE = re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", re.IGNORECASE)
 
 
@@ -392,6 +394,7 @@ def _build_layer_pipe_color_hints(
     endpoints: dict[str, tuple[tuple[float, float] | None, tuple[float, float] | None]],
     annotations: list[dict],
     unit_factor: float,
+    layer_line_counts: dict[str, int] | None = None,
 ) -> dict[str, set[str]]:
     near_tol = _ANNOTATION_LINE_NEAR_MM / max(unit_factor, 1e-9)
     hints: dict[str, set[str]] = defaultdict(set)
@@ -405,6 +408,12 @@ def _build_layer_pipe_color_hints(
             continue
         if _line_near_pipe_annotation(line, eps, annotations, near_tol):
             layer = str(line.get("layer") or "")
+            if (
+                _is_generic_layer(layer)
+                and layer_line_counts
+                and layer_line_counts.get(layer, 0) > _GENERIC_HINT_LAYER_MAX_LINES
+            ):
+                continue
             if layer:
                 hints[layer].add(color)
     return dict(hints)
@@ -418,6 +427,7 @@ def _is_pipe_run_line(
     annotations: list[dict],
     title_extents: list[tuple[float, float, float, float]],
     layer_color_hints: dict[str, set[str]],
+    layer_line_counts: dict[str, int] | None = None,
 ) -> tuple[bool, str]:
     layer = str(e.get("layer") or "")
     role = str(e.get("layer_role") or "").lower()
@@ -425,6 +435,24 @@ def _is_pipe_run_line(
     explicit = _has_explicit_pipe_attrs(e)
     generic_layer = _is_generic_layer(layer)
     strong_pipe_layer = bool(_PIPE_LAYER_RE.search(layer))
+    promoted = bool(e.get("flag_for_piping_agent"))
+    pipe_layer = strong_pipe_layer or role == "mep" or promoted
+    color = _color_key(e.get("color"))
+    hinted_colors = layer_color_hints.get(layer) or set()
+    near_annotation = _line_near_pipe_annotation(
+        e,
+        eps,
+        annotations,
+        _ANNOTATION_LINE_NEAR_MM / max(unit_factor, 1e-9),
+    )
+    color_mismatch = bool(hinted_colors and color and color not in hinted_colors)
+    hinted_generic_pipe_style = bool(
+        generic_layer
+        and hinted_colors
+        and color
+        and color in hinted_colors
+        and (layer_line_counts or {}).get(layer, 0) <= _GENERIC_HINT_LAYER_MAX_LINES
+    )
 
     if not all(eps):
         return False, "missing_endpoints"
@@ -447,24 +475,15 @@ def _is_pipe_run_line(
         source = str(e.get("source_attributes") or "").lower()
         if source == "text_extracted":
             return False, "generic_layer_text_extracted_symbol"
-        if length_mm < _GENERIC_CONNECTABLE_MIN_MM:
+        if (
+            length_mm < _GENERIC_CONNECTABLE_MIN_MM
+            and not (pipe_layer or explicit or near_annotation or hinted_generic_pipe_style)
+        ):
             return False, "generic_layer_short_symbol"
         if _polyline_symbol_shape(e, eps, unit_factor):
             return False, "generic_layer_polyline_symbol"
 
-    promoted = bool(e.get("flag_for_piping_agent"))
-    pipe_layer = strong_pipe_layer or role == "mep" or promoted
-    color = _color_key(e.get("color"))
-    hinted_colors = layer_color_hints.get(layer) or set()
-    near_annotation = _line_near_pipe_annotation(
-        e,
-        eps,
-        annotations,
-        _ANNOTATION_LINE_NEAR_MM / max(unit_factor, 1e-9),
-    )
-
-    color_mismatch = bool(hinted_colors and color and color not in hinted_colors)
-    has_pipe_evidence = pipe_layer or explicit or near_annotation
+    has_pipe_evidence = pipe_layer or explicit or near_annotation or hinted_generic_pipe_style
 
     if (
         near_annotation
@@ -488,17 +507,44 @@ def _is_pipe_run_line(
         reason = "weak_unknown_color_mismatch_line" if color_mismatch else "weak_unknown_short_line"
         return False, reason
 
+    if hinted_generic_pipe_style:
+        e["topology_pipe_evidence"] = "layer_annotation_style"
+
+    if hinted_generic_pipe_style and not (pipe_layer or explicit or near_annotation):
+        return True, "pipe_candidate_layer_annotation_style"
     return True, "pipe_candidate_promoted" if promoted else "pipe_candidate"
+
+
+def _pipe_system_hint(e: dict) -> str:
+    material = str(e.get("material") or "").strip().upper()
+    if material and material not in {"UNKNOWN", "NONE"}:
+        return material
+
+    layer = str(e.get("layer") or "").upper()
+    if "GAS" in layer or "LPG" in layer or "LNG" in layer:
+        return "GAS"
+    if "SPRINK" in layer or "FIRE" in layer or "소화" in layer:
+        return "FIRE"
+    if "CWS" in layer or "급수" in layer or "냉수" in layer:
+        return "WATER_SUPPLY"
+    if "HWS" in layer or "온수" in layer:
+        return "HOT_WATER"
+    if "배수" in layer or "DRAIN" in layer:
+        return "DRAIN"
+    return ""
 
 
 def _same_pipe_style(a: dict, b: dict) -> bool:
     a_layer = str(a.get("layer") or "")
     b_layer = str(b.get("layer") or "")
-    if a_layer and b_layer and a_layer != b_layer:
+    a_system = _pipe_system_hint(a)
+    b_system = _pipe_system_hint(b)
+    if a_system and b_system and a_system != b_system:
         return False
 
-    # Color is only a weak hint. CAD standards vary by project and plotting
-    # style, so do not split a pipe run solely because ACI/RGB color differs.
+    # CAD standards vary by project. Adjacent fragments can land on different
+    # user layers, so layer/color are weak hints; explicit system conflicts are
+    # the only hard split here.
     for key in ("linetype", "lineweight"):
         av = a.get(key)
         bv = b.get(key)
@@ -670,23 +716,50 @@ def _find_connection_mismatch(
     if abs(_dot(axis_a, axis_b)) >= _ANGLE_COS_TOL:
         return None
 
-    candidates: list[tuple[float, str, str, tuple[float, float], tuple[float, float]]] = []
+    candidates: list[tuple[float, str, str, tuple[float, float], tuple[float, float], str]] = []
+
+    # L-corner near miss: two perpendicular pipe endpoints should meet at the
+    # elbow, but one endpoint stops a small distance before the other endpoint.
+    # This is distinct from the endpoint-to-segment T/L case below because the
+    # projected point lands on the segment end (t ~= 0 or 1).
+    nearest = _nearest_endpoint_pair(a_eps, b_eps)
+    if nearest:
+        pa, pb, gap = nearest
+        gap_axis = _unit(_sub(pb, pa))
+        aligns_with_leg = bool(
+            gap_axis
+            and (
+                abs(_dot(axis_a, gap_axis)) >= _GAP_AXIS_COS_TOL
+                or abs(_dot(axis_b, gap_axis)) >= _GAP_AXIS_COS_TOL
+            )
+        )
+        if physical_tol < gap <= mismatch_max and aligns_with_leg:
+            candidates.append((
+                gap,
+                str(a.get("handle") or ""),
+                str(b.get("handle") or ""),
+                pa,
+                pb,
+                "corner_endpoint_gap",
+            ))
+
     for endpoint in a_pts:
         d, proj, t = _point_segment_projection(endpoint, b_pts[0], b_pts[1])
         if physical_tol < d <= mismatch_max and 0.05 < t < 0.95:
-            candidates.append((d, str(a.get("handle") or ""), str(b.get("handle") or ""), endpoint, proj))
+            candidates.append((d, str(a.get("handle") or ""), str(b.get("handle") or ""), endpoint, proj, "endpoint_to_segment"))
     for endpoint in b_pts:
         d, proj, t = _point_segment_projection(endpoint, a_pts[0], a_pts[1])
         if physical_tol < d <= mismatch_max and 0.05 < t < 0.95:
-            candidates.append((d, str(b.get("handle") or ""), str(a.get("handle") or ""), endpoint, proj))
+            candidates.append((d, str(b.get("handle") or ""), str(a.get("handle") or ""), endpoint, proj, "endpoint_to_segment"))
 
     if not candidates:
         return None
 
-    d, endpoint_handle, segment_handle, endpoint, proj = min(candidates, key=lambda x: x[0])
+    d, endpoint_handle, segment_handle, endpoint, proj, kind = min(candidates, key=lambda x: x[0])
     return {
         "endpoint_handle": endpoint_handle,
         "segment_handle": segment_handle,
+        "mismatch_kind": kind,
         "offset": round(d, 2),
         "offset_mm": round(d * unit_factor, 2),
         "endpoint": {"x": round(endpoint[0], 3), "y": round(endpoint[1], 3)},
@@ -782,8 +855,15 @@ class PipeTopologyBuilder:
             if ext is not None
         ]
         raw_eps = {e["handle"]: _endpoints(e) for e in raw_lines}
+        layer_line_counts: dict[str, int] = defaultdict(int)
+        for line in raw_lines:
+            layer_line_counts[str(line.get("layer") or "")] += 1
         layer_color_hints = _build_layer_pipe_color_hints(
-            raw_lines, raw_eps, annotations, unit_factor
+            raw_lines,
+            raw_eps,
+            annotations,
+            unit_factor,
+            dict(layer_line_counts),
         )
         filter_reasons: dict[str, int] = defaultdict(int)
         accepted_reasons: dict[str, int] = defaultdict(int)
@@ -796,6 +876,7 @@ class PipeTopologyBuilder:
                 annotations=annotations,
                 title_extents=title_extents,
                 layer_color_hints=layer_color_hints,
+                layer_line_counts=dict(layer_line_counts),
             )
             if ok:
                 lines.append(e)
@@ -858,9 +939,9 @@ class PipeTopologyBuilder:
                     adj[ha].add(hb)
                     adj[hb].add(ha)
 
-        # TEXT/MTEXT labels such as "G" or "20A" often intentionally break a
-        # plotted pipe line. Treat a small collinear gap with a pipe annotation
-        # in the gap as a virtual connection, instead of reporting a broken run.
+        # TEXT/MTEXT labels such as "G" or "20A" often sit inside a plotted
+        # pipe gap. Record that context, but do not join the graph: QA should
+        # still surface the missing physical connection.
         virtual_connections: list[dict] = []
         if annotations:
             gap_max = max(tol * 3.0, _ANNOTATION_GAP_MAX_MM / uf)
@@ -881,14 +962,12 @@ class PipeTopologyBuilder:
                         unit_factor=unit_factor,
                     )
                     if bridge:
-                        adj[ha].add(hb)
-                        adj[hb].add(ha)
                         virtual_connections.append(bridge)
 
         # If no pipe annotation bridges the gap, keep the same-style collinear
         # gap as a deterministic continuity candidate.
         broken_gaps: list[dict] = []
-        broken_gap_max = max(tol * 3.0, _ANNOTATION_GAP_MAX_MM / uf)
+        broken_gap_max = max(tol * 3.0, _BROKEN_GAP_MAX_MM / uf)
         for idx, ha in enumerate(hs):
             for hb in hs[idx + 1:]:
                 if hb in adj[ha]:
@@ -974,7 +1053,7 @@ class PipeTopologyBuilder:
             })
 
         # 블록-run 연결: 블록 insert_point와 LINE 끝점 근접
-        blk_tol = tol * _BLOCK_CONN_TOL_MUL
+        blk_tol = _BLOCK_CONN_TOL / max(unit_factor, 1e-9)
         for b in blocks:
             bh = b["handle"]
             bp = _pt(b, "position", "insert_point")

@@ -996,13 +996,34 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
                 entity_by[key] = ent
 
     fix_by_equip: dict = {}
+    fix_by_pair: dict[tuple[str, str], dict] = {}
+
+    def _index_fix_key(key: object, fix: dict) -> None:
+        key_s = str(key or "").strip()
+        if key_s:
+            fix_by_equip.setdefault(key_s, fix)
+
     for f in pending_fixes or []:
         if not isinstance(f, dict):
             continue
-        eq = f.get("equipment_id")
-        if eq is None or str(eq).strip() == "":
-            continue
-        fix_by_equip[str(eq).strip()] = f
+        eq = str(f.get("equipment_id") or "").strip()
+        vtype = str(f.get("violation_type") or "").strip()
+        if eq and vtype:
+            fix_by_pair.setdefault((eq, vtype), f)
+        _index_fix_key(eq, f)
+        _index_fix_key(f.get("handle"), f)
+        _index_fix_key(f.get("display_object_id"), f)
+        for key in f.get("related_handles") or []:
+            _index_fix_key(key, f)
+        proposed_fix = f.get("proposed_fix") or {}
+        if isinstance(proposed_fix, dict):
+            _index_fix_key(proposed_fix.get("target_handle"), f)
+            for key in proposed_fix.get("target_handles") or []:
+                _index_fix_key(key, f)
+            for key in proposed_fix.get("related_handles") or []:
+                _index_fix_key(key, f)
+            for key in proposed_fix.get("symbol_cluster_handles") or []:
+                _index_fix_key(key, f)
 
     domain_type = (state.get("session_meta") or {}).get("domain_type")
     org_for_role = state.get("org_id")
@@ -1020,7 +1041,8 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         if not isinstance(v, dict):
             continue
         obj_id = str(v.get("object_id", "") or "").strip()
-        fix = fix_by_equip.get(obj_id) or {}
+        vtype = str(v.get("violation_type", "") or "").strip()
+        fix = fix_by_pair.get((obj_id, vtype)) or fix_by_equip.get(obj_id) or {}
         ent = _resolve_entity_for_violation(v, fix, entities, entity_by)
 
         if (
@@ -1193,7 +1215,7 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
     if a == "REPLACE_MATERIAL":
         return {"type": "ATTRIBUTE", "attribute_tag": "MATERIAL", "new_value": str(proposed.get("required_material", ""))}
     if a == "DELETE":
-        return {"type": "DELETE"}
+        return {"type": "DELETE", "modification_tier": 4}
     if a == "LAYER":
         return {"type": "LAYER", "new_layer": str(proposed.get("new_layer", ""))}
     if a in ("SCALE", "RESIZE"):

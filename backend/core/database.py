@@ -56,7 +56,20 @@ if settings.USE_SSH_TUNNEL:
 async_db_url = db_url.replace("postgresql://", "postgresql+asyncpg://")
 
 # 3. 비동기 엔진(통로) 생성
-engine = create_async_engine(async_db_url, echo=False)
+_engine_options = {
+    "echo": False,
+    "pool_pre_ping": True,
+    "pool_recycle": 1800,
+    "pool_timeout": 20,
+}
+if async_db_url.startswith("postgresql+asyncpg://"):
+    if settings.USE_SSH_TUNNEL:
+        # SSH tunnels can time out when too many forwarded DB channels open at once.
+        _engine_options.update({"pool_size": 2, "max_overflow": 0})
+    else:
+        _engine_options.update({"pool_size": 5, "max_overflow": 10})
+
+engine = create_async_engine(async_db_url, **_engine_options)
 
 # 4. 비동기 세션 설정
 SessionLocal = sessionmaker(

@@ -155,6 +155,7 @@ class QueryAgent:
             for chunk in temp_chunks:
                 results.append({
                     "source": "temp",
+                    "id": getattr(chunk, "id", None),
                     "document_id": chunk.temp_document_id,
                     "chunk_index": chunk.chunk_index,
                     "content": chunk.content,
