@@ -403,6 +403,94 @@ def test_load_merged_drawing_no_deltas():
     assert result == {"entities": [], "layers": []}
 
 
+def test_load_merged_drawing_stale_deltas_delete_latest_delta_path():
+    redis_mock = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=[
+        "REVIEW_REQUIRED",    # status
+        "INCREMENTAL_READY",  # changeMode
+        "0",                  # dirtyCount
+        "1",                  # deltaCount
+        "100",                # deltaSize
+        "snap_abc",           # currentSnapshotId
+        "s3://bucket/snap.json",  # currentSnapshotPath
+        "s3://bucket/stale-delta.json",  # latestDeltaPath
+        None,                 # pendingAfterResync
+        None,                 # lastUpdatedAt
+        None,                 # lastError
+    ])
+    redis_mock.lrange = AsyncMock(return_value=["s3://bucket/stale-delta.json"])
+    pipe_mock = AsyncMock()
+    pipe_mock.delete = MagicMock()
+    pipe_mock.set = MagicMock()
+    pipe_mock.execute = AsyncMock()
+    redis_mock.pipeline = MagicMock(return_value=pipe_mock)
+
+    s3_mock = AsyncMock()
+    s3_mock.load_json = AsyncMock(side_effect=[
+        SNAPSHOT,
+        {**DELTA_MODIFY, "base_snapshot_id": "snap_old"},
+    ])
+    svc = _make_service(redis_mock, s3_mock)
+
+    result = asyncio.run(svc.load_merged_drawing("drawing-abc"))
+
+    assert result == SNAPSHOT
+    delete_keys = [call.args[0] for call in pipe_mock.delete.call_args_list]
+    assert "drawing:drawing-abc:deltaPaths" in delete_keys
+    assert "drawing:drawing-abc:latestDeltaPath" in delete_keys
+    set_calls = {call.args[0]: call.args[1] for call in pipe_mock.set.call_args_list}
+    assert set_calls["drawing:drawing-abc:deltaCount"] == "0"
+    assert set_calls["drawing:drawing-abc:deltaSize"] == "0"
+
+
+def test_load_merged_drawing_stale_deltas_refresh_latest_delta_path():
+    redis_mock = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=[
+        "REVIEW_REQUIRED",    # status
+        "INCREMENTAL_READY",  # changeMode
+        "0",                  # dirtyCount
+        "3",                  # deltaCount
+        "300",                # deltaSize
+        "snap_abc",           # currentSnapshotId
+        "s3://bucket/snap.json",  # currentSnapshotPath
+        "s3://bucket/stale-delta.json",  # latestDeltaPath
+        None,                 # pendingAfterResync
+        None,                 # lastUpdatedAt
+        None,                 # lastError
+    ])
+    redis_mock.lrange = AsyncMock(return_value=[
+        "s3://bucket/stale-delta.json",
+        "s3://bucket/valid-1.json",
+        "s3://bucket/valid-2.json",
+    ])
+    pipe_mock = AsyncMock()
+    pipe_mock.delete = MagicMock()
+    pipe_mock.rpush = MagicMock()
+    pipe_mock.set = MagicMock()
+    pipe_mock.execute = AsyncMock()
+    redis_mock.pipeline = MagicMock(return_value=pipe_mock)
+
+    s3_mock = AsyncMock()
+    s3_mock.load_json = AsyncMock(side_effect=[
+        SNAPSHOT,
+        {**DELTA_MODIFY, "base_snapshot_id": "snap_old"},
+        DELTA_MODIFY,
+        DELTA_ERASE,
+    ])
+    svc = _make_service(redis_mock, s3_mock)
+
+    result = asyncio.run(svc.load_merged_drawing("drawing-abc"))
+
+    handles = {entity["handle"] for entity in result["entities"]}
+    assert "A2" not in handles
+    assert "A3" in handles
+    pipe_mock.rpush.assert_any_call("drawing:drawing-abc:deltaPaths", "s3://bucket/valid-1.json")
+    pipe_mock.rpush.assert_any_call("drawing:drawing-abc:deltaPaths", "s3://bucket/valid-2.json")
+    set_calls = {call.args[0]: call.args[1] for call in pipe_mock.set.call_args_list}
+    assert set_calls["drawing:drawing-abc:latestDeltaPath"] == "s3://bucket/valid-2.json"
+    assert set_calls["drawing:drawing-abc:deltaCount"] == "2"
+
+
 # ── Task 3 (Issue 8) 테스트 ─────────────────────────────────────────────────────
 
 def test_commit_snapshot_rejects_wrong_key():

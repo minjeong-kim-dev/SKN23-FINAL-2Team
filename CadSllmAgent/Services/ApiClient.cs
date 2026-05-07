@@ -114,8 +114,10 @@ namespace CadSllmAgent.Services
         {
             var activeIds = CadDataExtractor.GetActiveSelectionHandles();
             var sessionId = Guid.NewGuid().ToString();
-            var dwgNameC = AcApp.DocumentManager.MdiActiveDocument?.Name ?? "";
-            var computedDrawingIdC = ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, dwgNameC);
+            var computedDrawingIdC = ComputeDrawingId(
+                PluginEntry.OrgId,
+                PluginEntry.DeviceId,
+                GetActiveDrawingIdentityPath());
             var all = fullDrawing.Entities ?? new List<CadEntity>();
             int total = (int)Math.Ceiling(all.Count / (double)ExtractionEntityChunkSize);
             CadDrawingData? focus0 = focusDrawing;
@@ -433,6 +435,20 @@ namespace CadSllmAgent.Services
             return Convert.ToHexString(hashBytes)[..32].ToLowerInvariant();
         }
 
+        private static string GetActiveDrawingIdentityPath()
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return "";
+            try
+            {
+                var filename = doc.Database?.Filename;
+                if (!string.IsNullOrWhiteSpace(filename))
+                    return filename;
+            }
+            catch { }
+            return doc.Name ?? "";
+        }
+
         internal static async Task PutToS3Async(string presignedUrl, byte[] content)
         {
             using var req = new System.Net.Http.HttpRequestMessage(
@@ -455,8 +471,10 @@ namespace CadSllmAgent.Services
                 var dwgCompareMode = hasFocus ? "full_with_focus" : "full_only";
 
                 var cacheSessionId = Guid.NewGuid().ToString();
-                var dwgName = AcApp.DocumentManager.MdiActiveDocument?.Name ?? "";
-                var computedDrawingId = ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, dwgName);
+                var computedDrawingId = ComputeDrawingId(
+                    PluginEntry.OrgId,
+                    PluginEntry.DeviceId,
+                    GetActiveDrawingIdentityPath());
                 var requestBody = new
                 {
                     session_id = cacheSessionId,

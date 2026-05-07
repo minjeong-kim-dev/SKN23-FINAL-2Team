@@ -236,6 +236,7 @@ def _slim_parsed_for_llm(parsed: dict) -> dict:
                 "virtual_connections": (topo.get("virtual_connections") or [])[:20],
                 "broken_gaps": (topo.get("broken_gaps") or [])[:30],
                 "connection_mismatches": (topo.get("connection_mismatches") or [])[:30],
+                "connection_overshoots": (topo.get("connection_overshoots") or [])[:30],
                 "summary": topo.get("summary") or {},
             }
         

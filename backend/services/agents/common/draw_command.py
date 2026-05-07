@@ -1,0 +1,455 @@
+"""
+Shared parser for direct CAD edit/draw chat commands.
+
+This module intentionally lives under agents.common because the payload it
+produces is CAD/DrawingPatcher-oriented, not specific to electrical or piping.
+Domain modules can subclass DrawCommandParser for domain-only patterns.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from backend.services.llm_service import generate_answer
+
+
+_DRAW_KEYWORDS = (
+    "추가", "그려", "그리", "만들", "생성", "삽입", "넣어", "표기",
+    "add", "draw", "create", "insert",
+)
+
+_MODIFY_KEYWORDS = (
+    "레이어", "도면층", "layer",
+    "두께", "굵기", "선가중치", "lineweight",
+    "색상", "색깔", "컬러", "color",
+    "선종류", "선 타입", "linetype",
+    "삭제", "지워", "제거", "delete", "remove", "erase",
+    "이동", "옮겨", "move",
+    "회전", "돌려", "rotate",
+    "크기", "축척", "scale",
+    "텍스트", "글자", "내용", "속성", "attribute",
+    "바꿔", "변경", "수정", "적용",
+)
+
+_TYPE_FIX_GUIDE = """\
+Auto-fix action types:
+- LAYER: new_layer
+- LINEWEIGHT: new_lineweight in mm
+- COLOR: new_color as AutoCAD ACI integer
+- LINETYPE: new_linetype
+- DELETE
+- MOVE: delta_x, delta_y
+- ROTATE: angle
+- SCALE: scale_factor
+- TEXT_CONTENT: new_text
+- TEXT_HEIGHT: new_height
+- ATTRIBUTE: attribute_tag, attribute_value
+- RECTANGLE_RESIZE: stretch_side plus new_width/new_height or delta_x/delta_y
+"""
+
+_MOVE_GUIDE = """\
+Direction guide:
+- right/east: positive X
+- left/west: negative X
+- up/north: positive Y
+- down/south: negative Y
+- Use drawing units as millimeters unless the user explicitly says otherwise.
+"""
+
+_AUTO_FIX_SCHEMA = """\
+Return JSON only. For direct modification, produce:
+{
+  "command_type": "modify",
+  "action_type": "LAYER | LINEWEIGHT | COLOR | LINETYPE | DELETE | MOVE | ROTATE | SCALE | TEXT_CONTENT | TEXT_HEIGHT | ATTRIBUTE | RECTANGLE_RESIZE",
+  "new_layer": "...",
+  "new_lineweight": 0.25,
+  "new_color": 1,
+  "new_linetype": "CONTINUOUS",
+  "delta_x": 0,
+  "delta_y": 0,
+  "angle": 0,
+  "scale_factor": 1.0,
+  "new_text": "...",
+  "new_height": 100,
+  "attribute_tag": "...",
+  "attribute_value": "..."
+}
+"""
+
+_COMMAND_PARSE_SYSTEM = f"""\
+사용자 명령에서 AutoCAD 직접 작업 의도를 분석하세요.
+반드시 JSON 객체 하나만 반환하고 설명 문장은 넣지 마세요.
+
+지원 스키마:
+{{
+  "command_type": "draw | modify | none",
+  "shape": "circle | line | rectangle | polyline | block | none",
+  "direction": "right | left | up | down | upper_right | upper_left | lower_right | lower_left | none",
+  "distance_mm": 500,
+  "size_mm": 200,
+  "width_mm": 200,
+  "height_mm": 200,
+  "block_name": null,
+  "draw_layer": "AI_PROPOSAL",
+  "action_type": "LAYER | LINEWEIGHT | COLOR | LINETYPE | DELETE | MOVE | ROTATE | SCALE | TEXT_CONTENT | TEXT_HEIGHT | ATTRIBUTE | RECTANGLE_RESIZE | CREATE_WIRE | CONNECT_DEVICE | REPLACE_WIRE_SIZE | CLEANUP_DUPLICATE",
+  "new_layer": "P-PIPE",
+  "new_lineweight": 0.25,
+  "new_color": 1,
+  "new_linetype": "CONTINUOUS",
+  "delta_x": 0,
+  "delta_y": 0,
+  "angle": 0,
+  "scale_factor": 1.0,
+  "stretch_side": "right",
+  "new_width": 1000,
+  "new_height": 500,
+  "new_text": "TEXT",
+  "attribute_tag": "TAG",
+  "attribute_value": "VALUE",
+  "start_handle": "",
+  "end_handle": "",
+  "device_handle": "",
+  "panel_handle": "",
+  "target_handle": "",
+  "keep_handle": "",
+  "remove_handle": "",
+  "wire_size": "2.5SQ",
+  "voltage": 220,
+  "circuit": "L1"
+}}
+
+판단 규칙:
+1. 새 객체 추가/그리기/삽입 요청이면 command_type="draw".
+2. 선택 객체의 레이어, 색상, 선두께, 선종류, 이동, 회전, 삭제, 크기, 텍스트, 속성 변경이면 command_type="modify".
+3. 질문, 검토, 설명 요청이면 command_type="none".
+4. 도메인 전용 패턴은 처리하지 말고 일반 CAD payload로 표현 가능한 경우만 반환하세요.
+
+{_TYPE_FIX_GUIDE}
+{_MOVE_GUIDE}
+{_AUTO_FIX_SCHEMA}
+"""
+
+_DIRECTION_VECTOR: dict[str, tuple[float, float]] = {
+    "right": (1.0, 0.0),
+    "left": (-1.0, 0.0),
+    "up": (0.0, 1.0),
+    "down": (0.0, -1.0),
+    "upper_right": (0.7071, 0.7071),
+    "upper_left": (-0.7071, 0.7071),
+    "lower_right": (0.7071, -0.7071),
+    "lower_left": (-0.7071, -0.7071),
+    "none": (0.0, 0.0),
+}
+
+
+def _safe_float(value: Any) -> float:
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _build_modify_auto_fix(parsed: dict[str, Any]) -> dict[str, Any] | None:
+    action_type = str(parsed.get("action_type") or "").upper()
+    if not action_type:
+        return None
+
+    if action_type == "LAYER":
+        new_layer = str(parsed.get("new_layer") or "").strip()
+        if not new_layer:
+            return None
+        return {"type": "LAYER", "new_layer": new_layer}
+
+    if action_type == "LINEWEIGHT":
+        val = parsed.get("new_lineweight")
+        if val is None:
+            return None
+        return {"type": "LINEWEIGHT", "new_lineweight": _safe_float(val)}
+
+    if action_type == "COLOR":
+        val = parsed.get("new_color")
+        if val is None:
+            return None
+        try:
+            return {"type": "COLOR", "new_color": int(float(str(val)))}
+        except (TypeError, ValueError):
+            return None
+
+    if action_type == "LINETYPE":
+        lt = str(parsed.get("new_linetype") or "").strip().upper() or "CONTINUOUS"
+        return {"type": "LINETYPE", "new_linetype": lt}
+
+    if action_type == "DELETE":
+        return {"type": "DELETE"}
+
+    if action_type == "MOVE":
+        return {
+            "type": "MOVE",
+            "delta_x": _safe_float(parsed.get("delta_x", 0)),
+            "delta_y": _safe_float(parsed.get("delta_y", 0)),
+        }
+
+    if action_type == "ROTATE":
+        return {
+            "type": "ROTATE",
+            "angle": _safe_float(parsed.get("angle", 0)),
+            "base_x": 0.0,
+            "base_y": 0.0,
+        }
+
+    if action_type == "SCALE":
+        sf = _safe_float(parsed.get("scale_factor", 1.0))
+        return {"type": "SCALE", "scale_x": sf, "base_x": 0.0, "base_y": 0.0}
+
+    if action_type in ("RECTANGLE_RESIZE", "STRETCH_RECT"):
+        out: dict[str, Any] = {
+            "type": "RECTANGLE_RESIZE",
+            "stretch_side": str(parsed.get("stretch_side") or "right").lower(),
+        }
+        if parsed.get("new_width") is not None:
+            out["new_width"] = _safe_float(parsed.get("new_width"))
+        if parsed.get("new_height") is not None:
+            out["new_height"] = _safe_float(parsed.get("new_height"))
+        if parsed.get("delta_x") is not None:
+            out["delta_x"] = _safe_float(parsed.get("delta_x"))
+        if parsed.get("delta_y") is not None:
+            out["delta_y"] = _safe_float(parsed.get("delta_y"))
+        return out
+
+    if action_type == "TEXT_CONTENT":
+        new_text = str(parsed.get("new_text") or "")
+        if not new_text:
+            return None
+        return {"type": "TEXT_CONTENT", "new_text": new_text}
+
+    if action_type == "TEXT_HEIGHT":
+        val = parsed.get("new_height")
+        if val is None:
+            return None
+        return {"type": "TEXT_HEIGHT", "new_height": _safe_float(val)}
+
+    if action_type == "ATTRIBUTE":
+        tag = str(parsed.get("attribute_tag") or "").strip()
+        value = str(parsed.get("attribute_value") or "").strip()
+        if not tag:
+            return None
+        return {"type": "ATTRIBUTE", "attribute_tag": tag, "new_value": value}
+
+    if action_type == "CREATE_WIRE":
+        return {
+            "type": "create_wire",
+            "start_handle": str(parsed.get("start_handle") or ""),
+            "end_handle": str(parsed.get("end_handle") or ""),
+            "wire_size": str(parsed.get("wire_size") or "2.5SQ"),
+            "voltage": int(_safe_float(parsed.get("voltage", 220))),
+        }
+
+    if action_type == "CONNECT_DEVICE":
+        return {
+            "type": "connect_device",
+            "device_handle": str(parsed.get("device_handle") or ""),
+            "panel_handle": str(parsed.get("panel_handle") or ""),
+            "circuit": str(parsed.get("circuit") or "L1"),
+        }
+
+    if action_type == "REPLACE_WIRE_SIZE":
+        new_layer = str(parsed.get("new_layer") or "").strip()
+        if not new_layer:
+            return None
+        return {
+            "type": "replace_wire_size",
+            "target_handle": str(parsed.get("target_handle") or ""),
+            "new_layer": new_layer,
+        }
+
+    if action_type == "CLEANUP_DUPLICATE":
+        return {
+            "type": "cleanup_duplicate",
+            "keep_handle": str(parsed.get("keep_handle") or ""),
+            "remove_handle": str(parsed.get("remove_handle") or ""),
+        }
+
+    return None
+
+
+class DrawCommandParser:
+    """Build DrawingPatcher-compatible payloads from short direct CAD commands."""
+
+    @staticmethod
+    def _entity_center(entity: dict[str, Any]) -> tuple[float, float]:
+        bbox = entity.get("bbox") or {}
+        if bbox:
+            return (
+                (float(bbox.get("x1", 0)) + float(bbox.get("x2", 0))) / 2.0,
+                (float(bbox.get("y1", 0)) + float(bbox.get("y2", 0))) / 2.0,
+            )
+        pos = entity.get("position") or {}
+        if pos:
+            return float(pos.get("x", 0)), float(pos.get("y", 0))
+        start = entity.get("start") or {}
+        end = entity.get("end") or {}
+        if start and end:
+            return (
+                (float(start.get("x", 0)) + float(end.get("x", 0))) / 2.0,
+                (float(start.get("y", 0)) + float(end.get("y", 0))) / 2.0,
+            )
+        return 0.0, 0.0
+
+    async def parse(
+        self,
+        user_text: str,
+        active_handles: list[str],
+        entity_by_handle: dict[str, dict],
+    ) -> dict | list | None:
+        has_draw_kw = any(kw in user_text for kw in _DRAW_KEYWORDS)
+        has_modify_kw = any(kw in user_text for kw in _MODIFY_KEYWORDS)
+        if not has_draw_kw and not has_modify_kw:
+            return None
+
+        try:
+            parsed = await generate_answer(
+                messages=[
+                    {"role": "system", "content": _COMMAND_PARSE_SYSTEM},
+                    {"role": "user", "content": user_text},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.0,
+            )
+            if isinstance(parsed, str):
+                parsed = json.loads(parsed)
+        except Exception as exc:
+            logging.debug("[DrawCommandParser] LLM parse failed: %s", exc)
+            return None
+
+        if not isinstance(parsed, dict):
+            return None
+
+        command_type = str(parsed.get("command_type") or "none").lower()
+
+        if command_type == "modify":
+            auto_fix = _build_modify_auto_fix(parsed)
+            if auto_fix is None:
+                logging.debug("[DrawCommandParser] modify parsed but auto_fix unavailable: %s", parsed)
+                return None
+
+            if not active_handles:
+                return {
+                    "no_selection": True,
+                    "message": (
+                        "수정할 객체를 AutoCAD에서 먼저 선택하신 뒤 다시 요청해주세요. "
+                        f"(요청: {parsed.get('action_type', '?')} 변경)"
+                    ),
+                }
+
+            result_list: list[dict[str, Any]] = []
+            for handle in active_handles:
+                fix_payload = dict(auto_fix)
+                fix_payload["_handle"] = str(handle)
+                result_list.append(fix_payload)
+
+            logging.info(
+                "[DrawCommandParser] modify: action=%s handles=%d",
+                auto_fix.get("type"),
+                len(result_list),
+            )
+            return result_list
+
+        if command_type == "draw":
+            base_x, base_y = 0.0, 0.0
+            for handle in active_handles or []:
+                ent = entity_by_handle.get(str(handle))
+                if ent:
+                    base_x, base_y = self._entity_center(ent)
+                    break
+
+            shape = str(parsed.get("shape", "circle")).lower()
+            direction = str(parsed.get("direction", "right")).lower()
+            distance = _safe_float(parsed.get("distance_mm", 500))
+            size = _safe_float(parsed.get("size_mm", 200))
+            width = _safe_float(parsed.get("width_mm", size)) or size
+            height = _safe_float(parsed.get("height_mm", size)) or size
+            layer = str(parsed.get("draw_layer") or "AI_PROPOSAL")
+            block_name = parsed.get("block_name")
+
+            dx, dy = _DIRECTION_VECTOR.get(direction, (1.0, 0.0))
+            cx = base_x + dx * distance
+            cy = base_y + dy * distance
+
+            logging.info(
+                "[DrawCommandParser] draw: shape=%s dir=%s dist=%.0f size=%.0f "
+                "base=(%.0f,%.0f) center=(%.0f,%.0f) layer=%s",
+                shape,
+                direction,
+                distance,
+                size,
+                base_x,
+                base_y,
+                cx,
+                cy,
+                layer,
+            )
+
+            if shape == "circle":
+                return {
+                    "type": "CREATE_ENTITY",
+                    "new_center": {"x": cx, "y": cy},
+                    "new_radius": size,
+                    "new_layer": layer,
+                }
+
+            if shape == "line":
+                return {
+                    "type": "CREATE_ENTITY",
+                    "new_start": {"x": cx, "y": cy},
+                    "new_end": {"x": cx + dx * size, "y": cy + dy * size},
+                    "new_layer": layer,
+                }
+
+            if shape in ("rectangle", "polyline"):
+                half_w = width / 2.0
+                half_h = height / 2.0
+                return {
+                    "type": "CREATE_ENTITY",
+                    "new_vertices": [
+                        {"x": cx - half_w, "y": cy - half_h, "bulge": 0},
+                        {"x": cx + half_w, "y": cy - half_h, "bulge": 0},
+                        {"x": cx + half_w, "y": cy + half_h, "bulge": 0},
+                        {"x": cx - half_w, "y": cy + half_h, "bulge": 0},
+                    ],
+                    "new_layer": layer,
+                }
+
+            if shape == "block" and block_name:
+                return {
+                    "type": "CREATE_ENTITY",
+                    "new_block_name": block_name,
+                    "base_x": cx,
+                    "base_y": cy,
+                    "new_layer": layer,
+                }
+
+            logging.warning("[DrawCommandParser] unknown shape=%s; using circle fallback", shape)
+            return {
+                "type": "CREATE_ENTITY",
+                "new_center": {"x": cx, "y": cy},
+                "new_radius": size,
+                "new_layer": layer,
+            }
+
+        return None
+
+
+__all__ = [
+    "DrawCommandParser",
+    "_AUTO_FIX_SCHEMA",
+    "_COMMAND_PARSE_SYSTEM",
+    "_DIRECTION_VECTOR",
+    "_DRAW_KEYWORDS",
+    "_MODIFY_KEYWORDS",
+    "_MOVE_GUIDE",
+    "_TYPE_FIX_GUIDE",
+    "_build_modify_auto_fix",
+    "_safe_float",
+]

@@ -60,12 +60,24 @@ _engine_options = {
     "echo": False,
     "pool_pre_ping": True,
     "pool_recycle": 1800,
-    "pool_timeout": 20,
+    "pool_timeout": settings.DB_POOL_TIMEOUT,
 }
 if async_db_url.startswith("postgresql+asyncpg://"):
-    if settings.USE_SSH_TUNNEL:
+    if settings.DB_POOL_SIZE is not None:
+        _engine_options.update(
+            {
+                "pool_size": max(1, int(settings.DB_POOL_SIZE)),
+                "max_overflow": max(0, int(settings.DB_MAX_OVERFLOW or 0)),
+            }
+        )
+    elif settings.USE_SSH_TUNNEL:
         # SSH tunnels can time out when too many forwarded DB channels open at once.
-        _engine_options.update({"pool_size": 2, "max_overflow": 0})
+        _engine_options.update(
+            {
+                "pool_size": max(2, int(settings.SSH_DB_POOL_SIZE)),
+                "max_overflow": max(0, int(settings.SSH_DB_MAX_OVERFLOW)),
+            }
+        )
     else:
         _engine_options.update({"pool_size": 5, "max_overflow": 10})
 

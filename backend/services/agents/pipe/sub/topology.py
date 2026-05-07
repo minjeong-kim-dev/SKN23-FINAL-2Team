@@ -44,6 +44,8 @@ _TEXT_RAW  = frozenset({"TEXT", "MTEXT", "MLEADER"})
 
 _ANNOTATION_GAP_MAX_MM = 1500.0
 _BROKEN_GAP_MAX_MM = 3000.0
+_CONNECTION_OVERSHOOT_MAX_MM = 300.0
+_CONNECTION_OVERSHOOT_MAIN_MIN_MM = 300.0
 _ANNOTATION_NEAR_TOL_MM = 120.0
 _ANGLE_COS_TOL = math.cos(math.radians(8.0))
 _GAP_AXIS_COS_TOL = math.cos(math.radians(12.0))
@@ -767,6 +769,76 @@ def _find_connection_mismatch(
     }
 
 
+def _find_connection_overshoots(
+    a: dict,
+    b: dict,
+    a_eps: tuple[tuple[float, float] | None, tuple[float, float] | None],
+    b_eps: tuple[tuple[float, float] | None, tuple[float, float] | None],
+    *,
+    physical_tol: float,
+    overshoot_max: float,
+    main_min: float,
+    unit_factor: float,
+) -> list[dict]:
+    """Detect short tails that pass beyond an intended L/T connection."""
+    if not _same_pipe_style(a, b):
+        return []
+
+    a_pts = [p for p in a_eps if p is not None]
+    b_pts = [p for p in b_eps if p is not None]
+    if len(a_pts) < 2 or len(b_pts) < 2:
+        return []
+
+    axis_a = _line_axis(a_eps)
+    axis_b = _line_axis(b_eps)
+    if not axis_a or not axis_b:
+        return []
+    if abs(_dot(axis_a, axis_b)) >= _ANGLE_COS_TOL:
+        return []
+
+    candidates: list[dict] = []
+
+    def collect(
+        endpoint: tuple[float, float],
+        connection_handle: str,
+        overshoot_handle: str,
+        seg_a: tuple[float, float],
+        seg_b: tuple[float, float],
+    ) -> None:
+        d, touch, t = _point_segment_projection(endpoint, seg_a, seg_b)
+        if d > physical_tol or not (0.0 < t < 1.0):
+            return
+
+        len_a = _dist(touch, seg_a)
+        len_b = _dist(touch, seg_b)
+        overshoot_len = min(len_a, len_b)
+        main_len = max(len_a, len_b)
+        if not (physical_tol < overshoot_len <= overshoot_max):
+            return
+        if main_len < main_min or main_len < overshoot_len * 2.0:
+            return
+
+        overshoot_end = seg_a if len_a <= len_b else seg_b
+        candidates.append({
+            "connection_handle": connection_handle,
+            "overshoot_handle": overshoot_handle,
+            "overshoot_kind": "endpoint_to_segment_tail",
+            "overshoot": round(overshoot_len, 2),
+            "overshoot_mm": round(overshoot_len * unit_factor, 2),
+            "touch_point": {"x": round(touch[0], 3), "y": round(touch[1], 3)},
+            "overshoot_end": {"x": round(overshoot_end[0], 3), "y": round(overshoot_end[1], 3)},
+        })
+
+    ah = str(a.get("handle") or "")
+    bh = str(b.get("handle") or "")
+    for endpoint in a_pts:
+        collect(endpoint, ah, bh, b_pts[0], b_pts[1])
+    for endpoint in b_pts:
+        collect(endpoint, bh, ah, a_pts[0], a_pts[1])
+
+    return candidates
+
+
 # ── 공간 그리드 인덱스 (O(n²) → O(n·k) 최적화) ─────────────────────────────
 
 def _build_grid(eps: dict[str, tuple], tolerance: float = _CONN_TOL) -> dict[tuple[int, int], list[str]]:
@@ -891,6 +963,7 @@ class PipeTopologyBuilder:
                 "virtual_connections": [],
                 "broken_gaps": [],
                 "connection_mismatches": [],
+                "connection_overshoots": [],
                 "summary": {
                     "run_count": 0,
                     "total_lines": 0,
@@ -1004,6 +1077,36 @@ class PipeTopologyBuilder:
                 if mismatch:
                     connection_mismatches.append(mismatch)
 
+        connection_overshoots: list[dict] = []
+        seen_overshoots: set[tuple[str, str, float, float]] = set()
+        overshoot_max = max(tol * 3.0, _CONNECTION_OVERSHOOT_MAX_MM / uf)
+        overshoot_main_min = _CONNECTION_OVERSHOOT_MAIN_MIN_MM / uf
+        for idx, ha in enumerate(hs):
+            for hb in hs[idx + 1:]:
+                if not _bbox_near(eps_bboxes[ha], eps_bboxes[hb], overshoot_max):
+                    continue
+                for overshoot in _find_connection_overshoots(
+                    line_map[ha],
+                    line_map[hb],
+                    eps[ha],
+                    eps[hb],
+                    physical_tol=tol,
+                    overshoot_max=overshoot_max,
+                    main_min=overshoot_main_min,
+                    unit_factor=unit_factor,
+                ):
+                    end = overshoot.get("overshoot_end") or {}
+                    key = (
+                        str(overshoot.get("connection_handle") or ""),
+                        str(overshoot.get("overshoot_handle") or ""),
+                        float(end.get("x") or 0.0),
+                        float(end.get("y") or 0.0),
+                    )
+                    if key in seen_overshoots:
+                        continue
+                    seen_overshoots.add(key)
+                    connection_overshoots.append(overshoot)
+
         # 연결 성분 → pipe_run
         uf = _UF(hs)
         for h, nbs in adj.items():
@@ -1079,9 +1182,9 @@ class PipeTopologyBuilder:
 
         unconn = sum(1 for h in hs if not adj[h])
         _log.info(
-            "[PipeTopology] runs=%d lines=%d(raw=%d) unconnected=%d blocks=%d virtual=%d broken_gaps=%d mismatches=%d accepted=%s filtered=%s",
+            "[PipeTopology] runs=%d lines=%d(raw=%d) unconnected=%d blocks=%d virtual=%d broken_gaps=%d mismatches=%d overshoots=%d accepted=%s filtered=%s",
             len(pipe_runs), len(lines), len(raw_lines), unconn, len(blocks), len(virtual_connections), len(broken_gaps),
-            len(connection_mismatches), dict(accepted_reasons), dict(filter_reasons),
+            len(connection_mismatches), len(connection_overshoots), dict(accepted_reasons), dict(filter_reasons),
         )
         return {
             "pipe_runs":       pipe_runs,
@@ -1089,6 +1192,7 @@ class PipeTopologyBuilder:
             "virtual_connections": virtual_connections,
             "broken_gaps": broken_gaps,
             "connection_mismatches": connection_mismatches,
+            "connection_overshoots": connection_overshoots,
             "summary": {
                 "run_count":         len(pipe_runs),
                 "total_lines":       len(lines),
@@ -1103,5 +1207,6 @@ class PipeTopologyBuilder:
                 "virtual_connections": len(virtual_connections),
                 "broken_gaps":       len(broken_gaps),
                 "connection_mismatches": len(connection_mismatches),
+                "connection_overshoots": len(connection_overshoots),
             },
         }

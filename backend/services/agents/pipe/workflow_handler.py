@@ -21,6 +21,7 @@ import json
 import logging
 import math
 import re as _re
+import time
 from collections import Counter
 from typing import Dict, Any
 
@@ -486,9 +487,15 @@ _PIPE_RAG_MAX_CONCURRENT = 4
 
 
 def _pipe_rag_max_concurrent() -> int:
-    if getattr(settings, "USE_SSH_TUNNEL", False):
-        return 1
-    return _PIPE_RAG_MAX_CONCURRENT
+    setting_name = (
+        "PIPE_RAG_SSH_MAX_CONCURRENT"
+        if getattr(settings, "USE_SSH_TUNNEL", False)
+        else "PIPE_RAG_MAX_CONCURRENT"
+    )
+    try:
+        return max(1, int(getattr(settings, setting_name, _PIPE_RAG_MAX_CONCURRENT)))
+    except (TypeError, ValueError):
+        return _PIPE_RAG_MAX_CONCURRENT
 
 
 _DOMAIN_LAYER_RE = _re.compile(
@@ -1111,16 +1118,23 @@ class PipeWorkflowHandler:
                     "[WorkflowHandler] RAG queries (multi-domain, %d, classified=%s): %s",
                     len(rag_queries), classified_domains, rag_queries,
                 )
+                rag_concurrency = min(
+                    _pipe_rag_max_concurrent(),
+                    max(1, len(rag_queries)),
+                )
                 await _emit_review_progress(
                     context,
                     "pipe_review_rag_topology",
-                    f"Topology/Geometry 병렬 + RAG 순차 검색 시작 — RAG 쿼리 {len(rag_queries)}개",
+                    (
+                        "Topology/Geometry 병렬 + RAG 병렬 검색 시작 — "
+                        f"RAG 쿼리 {len(rag_queries)}개, 동시 {rag_concurrency}개"
+                    ),
                 )
 
                 t0_parallel = time.time()
 
                 # 병렬 실행: topology + geometry + RAG worker.
-                # RAG 내부 질의는 같은 AsyncSession 동시 사용을 피하기 위해 순차 처리한다.
+                # RAG 내부 질의는 별도 AsyncSession으로 동시 실행한다.
                 async def _run_one_rag_query(q: str) -> list[dict]:
                     async with SessionLocal() as rag_db:
                         return await QueryAgent(rag_db).execute(
@@ -1203,7 +1217,7 @@ class PipeWorkflowHandler:
                     context,
                     "pipe_review_rag_topology",
                     (
-                        "Topology/Geometry 병렬 + RAG 순차 검색 완료 "
+                        "Topology/Geometry 병렬 + RAG 병렬 검색 완료 "
                         f"(runs={topology['summary'].get('run_count', 0)}, "
                         f"unconnected={topology['summary'].get('unconnected_lines', 0)}, "
                         f"RAG={len(rag_results)}건)"

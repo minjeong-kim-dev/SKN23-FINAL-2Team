@@ -105,6 +105,10 @@ async def _load_drawing_for_review(
             print(f"[S3_LOAD] drawing_id={drawing_id} ⛔ BLOCKED — change_mode={state.change_mode}")
             return None, True
 
+        if state.dirty_count > 0:
+            print(f"[S3_LOAD] drawing_id={drawing_id} BLOCKED dirty_count={state.dirty_count}")
+            return None, True
+
         if state.delta_count > 0:
             try:
                 print(f"[S3_LOAD] drawing_id={drawing_id} delta_count={state.delta_count} → load_merged_drawing 시작")

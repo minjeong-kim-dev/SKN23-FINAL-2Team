@@ -568,9 +568,15 @@ class DrawingStateService:
                 len(_json.dumps(d, ensure_ascii=False).encode()) for _, d in valid_pairs
             )
             pipe = self._redis.pipeline()
-            pipe.delete(f"drawing:{drawing_id}:deltaPaths")
+            delta_paths_key = f"drawing:{drawing_id}:deltaPaths"
+            latest_delta_key = f"drawing:{drawing_id}:latestDeltaPath"
+            pipe.delete(delta_paths_key)
             for p, _ in valid_pairs:
-                pipe.rpush(f"drawing:{drawing_id}:deltaPaths", p)
+                pipe.rpush(delta_paths_key, p)
+            if valid_pairs:
+                pipe.set(latest_delta_key, valid_pairs[-1][0], ex=STATUS_TTL)
+            else:
+                pipe.delete(latest_delta_key)
             pipe.set(f"drawing:{drawing_id}:deltaCount", str(len(valid_pairs)), ex=STATUS_TTL)
             pipe.set(f"drawing:{drawing_id}:deltaSize", str(recalculated_size), ex=STATUS_TTL)
             await pipe.execute()
