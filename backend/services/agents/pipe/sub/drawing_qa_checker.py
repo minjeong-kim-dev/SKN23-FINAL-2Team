@@ -546,6 +546,66 @@ def _create_line_fix(
     }
 
 
+def _create_overshoot_trim_fix(
+    el: dict,
+    *,
+    touch_point: dict | None,
+    overshoot_end: dict | None,
+) -> dict[str, Any] | None:
+    touch = _fix_point(touch_point)
+    tail = _dict_point(overshoot_end)
+    if not touch or not tail:
+        return None
+
+    rt = _raw_type(el)
+    start, end = _endpoints(el)
+    tol = 0.01
+    base: dict[str, Any] = {
+        "type": "GEOMETRY",
+        "modification_tier": 2,
+        "reason": "Trim overshoot endpoint back to the detected connection point.",
+    }
+
+    if rt == "LINE":
+        if _dist(tail, start) <= tol:
+            return {**base, "new_start": touch}
+        if _dist(tail, end) <= tol:
+            return {**base, "new_end": touch}
+        if start or end:
+            start_dist = _dist(tail, start)
+            end_dist = _dist(tail, end)
+            if start_dist <= end_dist:
+                return {**base, "new_start": touch}
+            return {**base, "new_end": touch}
+        return None
+
+    if rt in {"POLYLINE", "LWPOLYLINE"}:
+        raw_vertices = el.get("vertices") or []
+        vertices: list[dict[str, float]] = []
+        for v in raw_vertices:
+            p = _pt({"p": v}, "p") if isinstance(v, dict) else None
+            if not p:
+                return None
+            try:
+                bulge = float(v.get("bulge") or 0.0)
+            except (TypeError, ValueError):
+                bulge = 0.0
+            vertices.append({"x": round(p[0], 3), "y": round(p[1], 3), "bulge": round(bulge, 6)})
+        if len(vertices) < 2:
+            return None
+        first = (vertices[0]["x"], vertices[0]["y"])
+        last = (vertices[-1]["x"], vertices[-1]["y"])
+        if _dist(tail, first) <= tol:
+            vertices[0]["x"], vertices[0]["y"] = touch["x"], touch["y"]
+            return {**base, "new_vertices": vertices}
+        if _dist(tail, last) <= tol:
+            vertices[-1]["x"], vertices[-1]["y"] = touch["x"], touch["y"]
+            return {**base, "new_vertices": vertices}
+        return None
+
+    return None
+
+
 def _issue(
     *,
     equipment_id: str,
@@ -666,6 +726,12 @@ def run_drawing_qa_checks(
             layer=_pipe_layer(ea),
             reason="끊어진 배관 끝점 사이에 연결 선분을 생성합니다.",
         )
+        if proposed:
+            proposed.update({
+                "cloud_shape": "SEGMENT",
+                "cloud_from": gap.get("from_point"),
+                "cloud_to": gap.get("to_point"),
+            })
         issues.append(_issue(
             equipment_id=ha,
             issue_type="drawing_quality_pipe_gap",
@@ -707,6 +773,12 @@ def run_drawing_qa_checks(
             layer=_pipe_layer(ea),
             reason="접속점과 대상 배관 사이에 짧은 연결 선분을 생성합니다.",
         )
+        if proposed:
+            proposed.update({
+                "cloud_shape": "SEGMENT",
+                "cloud_from": item.get("endpoint"),
+                "cloud_to": item.get("nearest_point"),
+            })
         issues.append(_issue(
             equipment_id=ha,
             issue_type="drawing_quality_connection_mismatch",
@@ -724,6 +796,56 @@ def run_drawing_qa_checks(
             proposed_action=proposed,
         ))
 
+    for item in topology.get("connection_overshoots", []) or []:
+        ha = str(item.get("connection_handle") or "")
+        hb = str(item.get("overshoot_handle") or "")
+        if frozenset((ha, hb)) in virtual_pairs:
+            continue
+        ea = el_map.get(ha, {})
+        eb = el_map.get(hb, {})
+        if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
+            continue
+        if not (
+            _is_connectable_pipe_geometry(ea, run_by_handle.get(ha), unit_factor=unit_factor)
+            and _is_connectable_pipe_geometry(eb, run_by_handle.get(hb), unit_factor=unit_factor)
+        ):
+            continue
+        overshoot_mm = float(item.get("overshoot_mm") or 0)
+        if overshoot_mm <= 0:
+            continue
+        proposed_action = _create_overshoot_trim_fix(
+            eb,
+            touch_point=item.get("touch_point"),
+            overshoot_end=item.get("overshoot_end"),
+        ) or {
+            "type": "MANUAL_REVIEW",
+            "reason": "Review whether the short tail should be trimmed at the connection point.",
+        }
+        proposed_action.update({
+            "cloud_shape": "L",
+            "connection_handle": ha,
+            "overshoot_handle": hb,
+            "touch_point": item.get("touch_point"),
+            "overshoot_end": item.get("overshoot_end"),
+        })
+        issues.append(_issue(
+            equipment_id=hb,
+            issue_type="drawing_quality_connection_overshoot",
+            reason=(
+                f"배관 접속부에서 {hb!r} 선분이 {ha!r} 접점 밖으로 "
+                f"{overshoot_mm:.0f}mm 돌출되어 있습니다."
+            ),
+            current_value=f"접속부 돌출 {overshoot_mm:.0f}mm",
+            required_value="접점 기준으로 불필요한 짧은 돌출부 제거 또는 의도적 분기 확인",
+            confidence_score=0.76,
+            position=_position(eb),
+            related_handles=[ha, hb],
+            group_id=f"pipe_overshoot:{ha}:{hb}",
+            display_object_id=f"{ha} <-> {hb}",
+            confidence_reason="topology_connection_overshoot",
+            proposed_action=proposed_action,
+        ))
+
     # 3) Dangling single-line runs. Keep confidence lower unless explicit pipe
     # evidence exists, because endpoints can be intentional drawing boundaries.
     gap_or_mismatch_handles = {
@@ -731,12 +853,15 @@ def run_drawing_qa_checks(
         for item in [
             *(topology.get("broken_gaps") or []),
             *(topology.get("connection_mismatches") or []),
+            *(topology.get("connection_overshoots") or []),
         ]
         for h in (
             item.get("from_handle"),
             item.get("to_handle"),
             item.get("endpoint_handle"),
             item.get("segment_handle"),
+            item.get("connection_handle"),
+            item.get("overshoot_handle"),
         )
         if h
     }

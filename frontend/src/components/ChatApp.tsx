@@ -46,10 +46,6 @@ const DOCUMENT_API_BASE =
   ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
     "http://localhost:8000") + "/api/v1/documents";
 
-const REVIEW_STALL_TIMEOUT_MS = 5 * 60_000;
-const REVIEW_TIMEOUT_MESSAGE =
-  "검토 진행 신호가 일정 시간 동안 도착하지 않았습니다. 백엔드 상태를 확인한 뒤 다시 시도해 주세요.";
-
 const filterExistingTempSpecIds = async (ids: string[]) => {
   const orgId = localStorage.getItem("skn23_org_id") || "";
   const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
@@ -143,13 +139,7 @@ export default function ChatApp() {
 
   const armReviewTimeout = useCallback(() => {
     clearReviewTimeout();
-    reviewTimeoutRef.current = setTimeout(() => {
-      reviewTimeoutRef.current = null;
-      setButtonReviewing(false);
-      setAnalyzing(false);
-      pushAgent(REVIEW_TIMEOUT_MESSAGE);
-    }, REVIEW_STALL_TIMEOUT_MS);
-  }, [clearReviewTimeout, pushAgent, setAnalyzing]);
+  }, [clearReviewTimeout]);
 
   const pendingFixCount = (violations as any[]).filter(
     (v) =>
