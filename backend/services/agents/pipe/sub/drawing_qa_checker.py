@@ -27,37 +27,6 @@ _PIPE_LAYER_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_LAYER_RE = re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", re.IGNORECASE)
-_PIPE_TEXT_CUE_RE = re.compile(
-    r"\bGAS\b|\bGSA\b|\bGASS\b|\bDN\s*\d+(?:\.\d+)?\b|"
-    r"\b\d+(?:\.\d+)?\s*A\b|"
-    r"가스\s*(?:관|배관)|급수\s*(?:관|배관)|배수\s*(?:관|배관)|"
-    r"소화\s*(?:관|배관)|위생\s*(?:관|배관)|냉수\s*(?:관|배관)|온수\s*(?:관|배관)",
-    re.IGNORECASE,
-)
-_PIPE_FITTING_TEXT_CUE_RE = re.compile(
-    r"레듀샤|리듀서|REDUCER|휴즈콕|퓨즈콕|후크콕|콕|COCK|"
-    r"밸브|VALVE|엘보|ELBOW|플랜지|FLANGE|소켓|SOCKET|티\b|TEE\b",
-    re.IGNORECASE,
-)
-_TITLE_OR_SHEET_TEXT_RE = re.compile(
-    r"평면도|도면명|도면번호|SCALE|DRAWING|DWG|PROJECT|A1\s*:|A3\s*:",
-    re.IGNORECASE,
-)
-_GAS_TOKEN_FIXES: tuple[tuple[re.Pattern, str, str], ...] = (
-    (re.compile(r"\bGSA\b", re.IGNORECASE), "GAS", "GSA -> GAS"),
-    (re.compile(r"\bGASS\b", re.IGNORECASE), "GAS", "GASS -> GAS"),
-    (re.compile(r"\bG\s*[-_/ ]\s*A\s*[-_/ ]\s*S\b", re.IGNORECASE), "GAS", "G A S -> GAS"),
-    (re.compile(r"\bGAS\b", re.IGNORECASE), "GAS", "GAS uppercase"),
-)
-_KOREAN_PIPE_PHRASE_FIXES: tuple[tuple[re.Pattern, str, str], ...] = (
-    (re.compile(r"가스\s*(?:배관|관(?!경))"), "가스 배관", "가스 배관 표기"),
-    (re.compile(r"급수\s*(?:배관|관(?!경))"), "급수 배관", "급수 배관 표기"),
-    (re.compile(r"배수\s*(?:배관|관(?!경))"), "배수 배관", "배수 배관 표기"),
-    (re.compile(r"소화\s*(?:배관|관(?!경))"), "소화 배관", "소화 배관 표기"),
-    (re.compile(r"위생\s*(?:배관|관(?!경))"), "위생 배관", "위생 배관 표기"),
-    (re.compile(r"냉수\s*(?:배관|관(?!경))"), "냉수 배관", "냉수 배관 표기"),
-    (re.compile(r"온수\s*(?:배관|관(?!경))"), "온수 배관", "온수 배관 표기"),
-)
 
 
 def _raw_type(el: dict) -> str:
@@ -198,15 +167,6 @@ def _point_segment_distance(
     return math.hypot(px - proj[0], py - proj[1])
 
 
-def _is_pipe_note_text(text: str) -> bool:
-    compact = str(text or "").replace(" ", "").upper()
-    return (
-        _is_strong_pipe_note_text(compact)
-        or compact.replace(".", "", 1).isdigit()
-        or _is_pipe_fitting_note_text(text)
-    )
-
-
 def _is_strong_pipe_note_text(text: str) -> bool:
     compact = str(text or "").replace(" ", "").upper()
     return bool(
@@ -216,25 +176,13 @@ def _is_strong_pipe_note_text(text: str) -> bool:
     )
 
 
-def _is_pipe_fitting_note_text(text: str) -> bool:
-    return bool(_PIPE_FITTING_TEXT_CUE_RE.search(str(text or "")))
-
-
-def _pipe_annotation_points(
-    elements: list[dict],
-    *,
-    strong_only: bool = False,
-    fitting_only: bool = False,
-) -> list[tuple[str, tuple[float, float]]]:
+def _pipe_annotation_points(elements: list[dict]) -> list[tuple[str, tuple[float, float]]]:
     points: list[tuple[str, tuple[float, float]]] = []
     for el in elements or []:
         if not isinstance(el, dict) or _raw_type(el) not in _TEXT_TYPES:
             continue
         text = _text_value(el)
-        if fitting_only:
-            if not _is_pipe_fitting_note_text(text):
-                continue
-        elif not (_is_strong_pipe_note_text(text) if strong_only else _is_pipe_note_text(text)):
+        if not _is_strong_pipe_note_text(text):
             continue
         handle = _handle(el)
         for point in _annotation_measure_points(el):
@@ -369,6 +317,7 @@ def _is_connectable_pipe_geometry(
     run: dict | None = None,
     *,
     unit_factor: float = 1.0,
+    allow_weak_annotation_context: bool = False,
 ) -> bool:
     """Return True only for geometry that should participate in pipe continuity QA.
 
@@ -389,32 +338,31 @@ def _is_connectable_pipe_geometry(
 
     if _GENERIC_LAYER_RE.match(layer) and not pipe_layer:
         # User-drawn symbols often live on generic layers such as L2/L6. Layer
-        # mapping may still mark them as MEP, so reject short generic geometry
-        # unless it has explicit pipe evidence or was mapped/promoted as MEP.
-        if source == "text_extracted":
-            return False
+        # mapping may still mark them as MEP, so require real pipe evidence for
+        # QA. Topology's layer_annotation_style hint is intentionally weak: it
+        # may help build candidate runs, but it must not create user-visible
+        # gap/mismatch/dangling issues by itself.
         length_mm = _line_length_mm(el, unit_factor)
-        topology_evidence = bool(
-            run
-            and _handle(el) in {str(h) for h in (run.get("handles") or [])}
-            and str(el.get("topology_pipe_evidence") or "") == "layer_annotation_style"
-        )
+        # For generic CAD layers, run-level material can be inherited from a
+        # nearby note after topology groups weak lines. Treat only element-local
+        # evidence as strong enough to emit QA.
+        explicit_evidence = _has_element_pipe_evidence(el)
+        role_pipe_evidence = role == "mep" or bool(el.get("flag_for_piping_agent")) or pipe_layer
         if (
-            length_mm < _GENERIC_CONNECTABLE_MIN_MM
-            and role != "mep"
-            and not el.get("flag_for_piping_agent")
-            and not _has_element_pipe_evidence(el)
-            and not _has_explicit_pipe_evidence(el, run)
-            and not topology_evidence
+            source == "text_extracted"
+            and not role_pipe_evidence
+            and length_mm < _GENERIC_CONNECTABLE_MIN_MM
         ):
             return False
-        return bool(
-            role == "mep"
-            or el.get("flag_for_piping_agent")
-            or _has_element_pipe_evidence(el)
-            or _has_explicit_pipe_evidence(el, run)
-            or topology_evidence
-        )
+        if (
+            allow_weak_annotation_context
+            and str(el.get("topology_pipe_evidence") or "") == "layer_annotation_style"
+            and length_mm >= _MIN_DANGLING_LENGTH_MM
+        ):
+            return True
+        if length_mm < _GENERIC_CONNECTABLE_MIN_MM and not explicit_evidence:
+            return False
+        return bool(explicit_evidence)
 
     if role == "mep" or bool(el.get("flag_for_piping_agent")) or pipe_layer:
         return True
@@ -451,21 +399,6 @@ def _text_value(el: dict) -> str:
     return str(el.get("text") or el.get("content") or "").strip()
 
 
-def _is_pipe_annotation_candidate(el: dict) -> bool:
-    if _raw_type(el) not in _TEXT_TYPES:
-        return False
-    text = _text_value(el)
-    if not text:
-        return False
-    if _TITLE_OR_SHEET_TEXT_RE.search(text):
-        return False
-    layer = str(el.get("layer") or "").strip().upper()
-    role = str(el.get("layer_role") or "").lower()
-    if layer != "TEX" and role != "mep" and not el.get("flag_for_piping_agent"):
-        return False
-    return bool(_PIPE_TEXT_CUE_RE.search(text))
-
-
 def _is_orphan_pipe_annotation_text(text: str) -> bool:
     compact = str(text or "").replace(" ", "").upper()
     return bool(
@@ -473,57 +406,6 @@ def _is_orphan_pipe_annotation_text(text: str) -> bool:
         or compact.startswith("DN")
         or (compact.endswith("A") and compact[:-1].replace(".", "", 1).isdigit())
     )
-
-
-def _format_numeric_token(raw: str) -> str:
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return str(raw)
-    if value.is_integer():
-        return str(int(value))
-    return str(raw).rstrip("0").rstrip(".")
-
-
-def _normalize_pipe_annotation_text(text: str) -> tuple[str, list[str]]:
-    """Return a conservative standard text candidate and the reasons applied."""
-    if not text:
-        return text, []
-
-    fixed = text
-    reasons: list[str] = []
-
-    for pattern, replacement, reason in _GAS_TOKEN_FIXES:
-        next_fixed = pattern.sub(replacement, fixed)
-        if next_fixed != fixed:
-            fixed = next_fixed
-            if reason not in reasons:
-                reasons.append(reason)
-
-    def _dn_repl(match: re.Match) -> str:
-        reasons.append("DN 표기 정규화")
-        return f"DN{_format_numeric_token(match.group(1))}"
-
-    fixed = re.sub(r"\bDN\s*[-:]?\s*(\d+(?:\.\d+)?)\b", _dn_repl, fixed, flags=re.IGNORECASE)
-
-    def _a_repl(match: re.Match) -> str:
-        reasons.append("A 구경 표기 정규화")
-        return f"{_format_numeric_token(match.group(1))}A"
-
-    fixed = re.sub(r"(?<![A-Z0-9])(\d+(?:\.\d+)?)\s*[Aa]\b", _a_repl, fixed)
-
-    for pattern, replacement, reason in _KOREAN_PIPE_PHRASE_FIXES:
-        next_fixed = pattern.sub(replacement, fixed)
-        if next_fixed != fixed:
-            fixed = next_fixed
-            if reason not in reasons:
-                reasons.append(reason)
-
-    # Multiple regex passes may add the same reason, so preserve order while deduping.
-    ordered_reasons = list(dict.fromkeys(reasons))
-    if fixed == text:
-        return text, []
-    return fixed, ordered_reasons
 
 
 def _create_line_fix(
@@ -646,6 +528,41 @@ def _issue(
     return issue
 
 
+def make_pipe_annotation_text_issue(
+    el: dict,
+    corrected_text: str,
+    *,
+    reason: str,
+    confidence_score: float = 0.82,
+    confidence_reason: str = "pipe_annotation_text_llm_normalization",
+) -> dict[str, Any] | None:
+    original = str(el.get("_qa_original_text") or _text_value(el)).strip()
+    corrected = str(corrected_text or "").strip()
+    if not original or not corrected or corrected == original:
+        return None
+    h = _handle(el)
+    return _issue(
+        equipment_id=h,
+        issue_type="drawing_quality_pipe_annotation_text",
+        reason=(
+            f"배관 주석 {original!r}에 표기 오류 후보가 있습니다. "
+            f"LLM 검수 결과 {corrected!r} 표기가 더 적절합니다. ({reason})"
+        ),
+        current_value=original,
+        required_value=corrected,
+        confidence_score=confidence_score,
+        position=_position(el),
+        related_handles=[h] if h else [],
+        confidence_reason=confidence_reason,
+        proposed_action={
+            "type": "TEXT_CONTENT",
+            "new_text": corrected,
+            "modification_tier": 1,
+            "reason": "배관 주석 문구를 검수 결과에 맞게 정리합니다.",
+        },
+    )
+
+
 def run_drawing_qa_checks(
     elements: list[dict],
     topology: dict,
@@ -687,7 +604,6 @@ def run_drawing_qa_checks(
             if h
         )
     annotation_points = _pipe_annotation_points(elements or [])
-    fitting_annotation_points = _pipe_annotation_points(elements or [], fitting_only=True)
 
     # 2) Near-miss candidates from topology are drafting QA issues even when the
     # legal checker refuses to make a hard regulation claim.
@@ -707,13 +623,6 @@ def run_drawing_qa_checks(
             continue
         gap_mm = float(gap.get("gap_mm") or 0)
         if gap_mm <= 0:
-            continue
-        if _near_pipe_annotation(
-            [_dict_point(gap.get("from_point")), _dict_point(gap.get("to_point"))],
-            fitting_annotation_points,
-            unit_factor,
-            near_mm=_GENERIC_ANNOTATION_SEGMENT_NEAR_MM,
-        ):
             continue
         if (
             _generic_line_near_pipe_annotation(ea, annotation_points, unit_factor)
@@ -759,9 +668,20 @@ def run_drawing_qa_checks(
         eb = el_map.get(hb, {})
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
+        allow_weak_annotation_context = ha in virtual_handles or hb in virtual_handles
         if not (
-            _is_connectable_pipe_geometry(ea, run_by_handle.get(ha), unit_factor=unit_factor)
-            and _is_connectable_pipe_geometry(eb, run_by_handle.get(hb), unit_factor=unit_factor)
+            _is_connectable_pipe_geometry(
+                ea,
+                run_by_handle.get(ha),
+                unit_factor=unit_factor,
+                allow_weak_annotation_context=allow_weak_annotation_context,
+            )
+            and _is_connectable_pipe_geometry(
+                eb,
+                run_by_handle.get(hb),
+                unit_factor=unit_factor,
+                allow_weak_annotation_context=allow_weak_annotation_context,
+            )
         ):
             continue
         offset_mm = float(item.get("offset_mm") or 0)
@@ -805,9 +725,20 @@ def run_drawing_qa_checks(
         eb = el_map.get(hb, {})
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
+        allow_weak_annotation_context = ha in virtual_handles or hb in virtual_handles
         if not (
-            _is_connectable_pipe_geometry(ea, run_by_handle.get(ha), unit_factor=unit_factor)
-            and _is_connectable_pipe_geometry(eb, run_by_handle.get(hb), unit_factor=unit_factor)
+            _is_connectable_pipe_geometry(
+                ea,
+                run_by_handle.get(ha),
+                unit_factor=unit_factor,
+                allow_weak_annotation_context=allow_weak_annotation_context,
+            )
+            and _is_connectable_pipe_geometry(
+                eb,
+                run_by_handle.get(hb),
+                unit_factor=unit_factor,
+                allow_weak_annotation_context=allow_weak_annotation_context,
+            )
         ):
             continue
         overshoot_mm = float(item.get("overshoot_mm") or 0)
@@ -916,8 +847,6 @@ def run_drawing_qa_checks(
         text = str(el.get("text") or el.get("content") or "").strip()
         if not text:
             continue
-        if _TITLE_OR_SHEET_TEXT_RE.search(text):
-            continue
         if not _is_orphan_pipe_annotation_text(text):
             continue
         h = _handle(el)
@@ -951,37 +880,6 @@ def run_drawing_qa_checks(
             position=_position(el),
             related_handles=[h] if h else [],
             confidence_reason="orphan_pipe_annotation",
-        ))
-
-    # 5) TEX / pipe annotation text cleanup. This is intentionally conservative:
-    # only pipe-looking annotation text on TEX or MEP-promoted text is changed.
-    for el in el_map.values():
-        if not _is_pipe_annotation_candidate(el):
-            continue
-        original = _text_value(el)
-        corrected, reasons = _normalize_pipe_annotation_text(original)
-        if not reasons or corrected == original:
-            continue
-        h = _handle(el)
-        issues.append(_issue(
-            equipment_id=h,
-            issue_type="drawing_quality_pipe_annotation_text",
-            reason=(
-                f"배관 주석 {original!r}에 표기 오류/비표준 문구 후보가 있습니다 "
-                f"({', '.join(reasons)})."
-            ),
-            current_value=original,
-            required_value=corrected,
-            confidence_score=0.86,
-            position=_position(el),
-            related_handles=[h] if h else [],
-            confidence_reason="pipe_annotation_text_normalization",
-            proposed_action={
-                "type": "TEXT_CONTENT",
-                "new_text": corrected,
-                "modification_tier": 1,
-                "reason": "배관 주석 문구를 표준 표기로 정리합니다.",
-            },
         ))
 
     # Deduplicate by handle/type.

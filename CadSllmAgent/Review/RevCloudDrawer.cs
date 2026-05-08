@@ -22,7 +22,8 @@ namespace CadSllmAgent.Review
         public const string ReviewLayer    = "AI_REVIEW";
         public const string ReviewLayerLow = "AI_REVIEW_LOW";   // confidence < 0.7
         private const string XDataApp = "CADSLLM";
-        private const double CloudBulge = -0.5;
+        private const double CloudBulge = 0.5;
+        private const double CloudMergeTolerance = 5.0;
 
         private static readonly Dictionary<string, short> SeverityColor = new()
         {
@@ -95,10 +96,13 @@ namespace CadSllmAgent.Review
                 int n = valid.Count;
                 if (n > 0)
                 {
+                    var mergeBounds = valid
+                        .Select(e => InflateForCloud(GetCloudBaseBounds(e)))
+                        .ToList();
                     var uf = new IntUnionFind(n);
                     for (int i = 0; i < n; i++)
                         for (int j = i + 1; j < n; j++)
-                            if (BboxesOverlap(valid[i].BBox!, valid[j].BBox!))
+                            if (BboxesOverlap(mergeBounds[i], mergeBounds[j], CloudMergeTolerance))
                                 uf.Union(i, j);
 
                     var buckets = new Dictionary<int, List<int>>();
@@ -181,7 +185,7 @@ namespace CadSllmAgent.Review
                 foreach (ObjectId id in btr)
                 {
                     var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
-                    if (ent == null || ent.Layer != ReviewLayer) continue;
+                    if (ent == null || (ent.Layer != ReviewLayer && ent.Layer != ReviewLayerLow)) continue;
                     if (ent.GetXDataForApplication(XDataApp) == null) continue;
                     toErase.Add(id);
                 }
@@ -197,15 +201,19 @@ namespace CadSllmAgent.Review
             }
         }
 
-        private static bool BboxesOverlap(BoundingBox a, BoundingBox b) =>
-            a.X1 < b.X2 && a.X2 > b.X1 && a.Y1 < b.Y2 && a.Y2 > b.Y1;
+        private static bool BboxesOverlap(BoundingBox a, BoundingBox b, double tolerance = 0.0) =>
+            a.X1 <= b.X2 + tolerance &&
+            a.X2 + tolerance >= b.X1 &&
+            a.Y1 <= b.Y2 + tolerance &&
+            a.Y2 + tolerance >= b.Y1;
 
         private static void DrawCluster(Transaction tr, Database db, List<AnnotatedEntity> cluster)
         {
-            double minX = cluster.Min(e => e.BBox!.X1);
-            double minY = cluster.Min(e => e.BBox!.Y1);
-            double maxX = cluster.Max(e => e.BBox!.X2);
-            double maxY = cluster.Max(e => e.BBox!.Y2);
+            var baseBounds = cluster.Select(GetCloudBaseBounds).ToList();
+            double minX = baseBounds.Min(b => b.X1);
+            double minY = baseBounds.Min(b => b.Y1);
+            double maxX = baseBounds.Max(b => b.X2);
+            double maxY = baseBounds.Max(b => b.Y2);
 
             short colorIdx = 50;
             if (cluster.Any(e => e.Violation?.Severity == "Critical")) colorIdx = 1;
@@ -253,6 +261,62 @@ namespace CadSllmAgent.Review
             // mtext.Width  = Math.Min(Math.Max(cloudW * 0.95, 300.0), 1500.0);
             // mtext.Layer  = targetLayer;
             // mtext.XData  = MakeXData(ids);
+        }
+
+        private static BoundingBox GetCloudBaseBounds(AnnotatedEntity entity)
+        {
+            var box = NormalizeBox(entity.BBox!);
+            var violation = entity.Violation;
+            if (violation == null) return box;
+
+            foreach (var key in new[]
+            {
+                "cloud_from", "cloud_to",
+                "new_start", "new_end",
+                "touch_point", "overshoot_end",
+                "anchor_position"
+            })
+            {
+                if (TryGetActionPoint(violation, key, out var p))
+                    box = IncludePoint(box, p);
+            }
+            return box;
+        }
+
+        private static BoundingBox NormalizeBox(BoundingBox box)
+        {
+            return new BoundingBox
+            {
+                X1 = Math.Min(box.X1, box.X2),
+                Y1 = Math.Min(box.Y1, box.Y2),
+                X2 = Math.Max(box.X1, box.X2),
+                Y2 = Math.Max(box.Y1, box.Y2),
+            };
+        }
+
+        private static BoundingBox IncludePoint(BoundingBox box, Point2d p)
+        {
+            return new BoundingBox
+            {
+                X1 = Math.Min(box.X1, p.X),
+                Y1 = Math.Min(box.Y1, p.Y),
+                X2 = Math.Max(box.X2, p.X),
+                Y2 = Math.Max(box.Y2, p.Y),
+            };
+        }
+
+        private static BoundingBox InflateForCloud(BoundingBox box)
+        {
+            double w = Math.Max(0.0, box.X2 - box.X1);
+            double h = Math.Max(0.0, box.Y2 - box.Y1);
+            double margin = Math.Max((w + h) * 0.08, 10.0);
+            return new BoundingBox
+            {
+                X1 = box.X1 - margin,
+                Y1 = box.Y1 - margin,
+                X2 = box.X2 + margin,
+                Y2 = box.Y2 + margin,
+            };
         }
 
         private static bool TryBuildSpecialCloud(Transaction tr, Database db, List<AnnotatedEntity> cluster, out Polyline cloud)
@@ -450,9 +514,10 @@ namespace CadSllmAgent.Review
             for (int i = 0; i < corners.Count; i++)
                 AddSeg(corners[i], corners[(i + 1) % corners.Count]);
 
+            double bulge = SignedArea(corners) < 0 ? -CloudBulge : CloudBulge;
             var pline = new Polyline();
             for (int i = 0; i < pts.Count; i++)
-                pline.AddVertexAt(i, pts[i], CloudBulge, 0, 0);
+                pline.AddVertexAt(i, pts[i], bulge, 0, 0);
             pline.Closed = true;
             pline.ConstantWidth = Math.Clamp(halfWidth * 0.10, 2.0, 12.0);
             return pline;
@@ -462,6 +527,18 @@ namespace CadSllmAgent.Review
             new Point2d(p.X + v.X * scale, p.Y + v.Y * scale);
 
         private static double Cross(Vector2d a, Vector2d b) => a.X * b.Y - a.Y * b.X;
+
+        private static double SignedArea(IReadOnlyList<Point2d> pts)
+        {
+            double area = 0.0;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var a = pts[i];
+                var b = pts[(i + 1) % pts.Count];
+                area += (a.X * b.Y) - (b.X * a.Y);
+            }
+            return area * 0.5;
+        }
 
         internal static Polyline BuildCloudPolyline(double x1, double y1, double x2, double y2)
         {

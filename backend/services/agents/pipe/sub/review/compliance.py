@@ -25,7 +25,102 @@ import re
 
 from backend.core.config import settings
 from backend.services.agents.pipe.schemas import PipingViolationType
+from backend.services.agents.pipe.sub.drawing_type import pipe_drawing_type_from_text
 from backend.services import llm_service
+
+# LLM 호출 안정화 — 본 파일 단위에서 응답 견고성 보강
+_LLM_CALL_TIMEOUT_SEC = 90.0
+_LLM_CALL_MAX_ATTEMPTS = 2  # 타임아웃·일시적 실패 시 1회 재시도
+_LLM_CALL_RETRY_BACKOFF_SEC = 1.5
+
+_JSON_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*(.*?)\s*```", re.DOTALL)
+_JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
+_TRAILING_COMMA_RE = re.compile(r",\s*([\]}])")
+
+
+def _repair_and_parse_json(raw: str) -> dict | None:
+    """비-JSON·부분 손상 응답을 최선 노력으로 dict 로 복구합니다.
+
+    시도 순서:
+      1. 직접 ``json.loads``
+      2. 마크다운 펜스(```json ... ```) 제거 후 재시도
+      3. 첫 ``{`` ~ 마지막 ``}`` 추출 후 재시도
+      4. trailing comma 제거 후 재시도
+    어느 것도 실패하면 ``None`` 반환.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+
+    candidates: list[str] = [raw]
+
+    fence_match = _JSON_FENCE_RE.search(raw)
+    if fence_match:
+        candidates.append(fence_match.group(1))
+
+    obj_match = _JSON_OBJECT_RE.search(raw)
+    if obj_match:
+        candidates.append(obj_match.group(0))
+
+    for candidate in list(candidates):
+        candidates.append(_TRAILING_COMMA_RE.sub(r"\1", candidate))
+
+    for cand in candidates:
+        try:
+            value = json.loads(cand)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+async def _call_llm_with_retry(
+    *,
+    messages: list[dict],
+    temperature: float = 0.0,
+    response_format: dict | None = None,
+    timeout_sec: float = _LLM_CALL_TIMEOUT_SEC,
+    max_attempts: int = _LLM_CALL_MAX_ATTEMPTS,
+):
+    """``llm_service.generate_answer`` 호출에 timeout + 짧은 재시도를 둡니다.
+
+    sLLM 큐 밀림이나 일시적 connection reset 에 대해 한 차례 더 시도해 신뢰성을 높입니다.
+    재시도 후에도 실패하면 마지막 예외를 그대로 전파합니다.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            kwargs = {
+                "messages": messages,
+                "temperature": temperature,
+            }
+            if response_format is not None:
+                kwargs["response_format"] = response_format
+            return await asyncio.wait_for(
+                llm_service.generate_answer(**kwargs),
+                timeout=timeout_sec,
+            )
+        except asyncio.TimeoutError as exc:
+            last_exc = exc
+            logging.warning(
+                "[ComplianceAgent] LLM timeout attempt=%d/%d timeout=%.1fs",
+                attempt,
+                max_attempts,
+                timeout_sec,
+            )
+        except Exception as exc:
+            last_exc = exc
+            logging.warning(
+                "[ComplianceAgent] LLM call error attempt=%d/%d: %s",
+                attempt,
+                max_attempts,
+                exc,
+            )
+        if attempt < max_attempts:
+            await asyncio.sleep(_LLM_CALL_RETRY_BACKOFF_SEC * attempt)
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("LLM call failed without recorded exception")
 
 # 128k 토큰 sLLM 한도 — 한국어 텍스트 1글자 ≈ 1.5~2 토큰이므로 문자 기준으로 보수적 상한 적용
 # 시스템 프롬프트 ~16k토큰 + spec ~45k토큰 + layout청크 ~40k토큰 = ~101k토큰 (128k 이내)
@@ -416,6 +511,8 @@ pipe_topology.pipe_runs[].connected_blocks는 배관 연결 그래프 보조 정
       "current_value":  "현재 도면 수치 (예: 0.6MPa, 3000mm)",
       "required_value": "규정 요구 수치 (예: 0.5MPa 이하, 2000mm 이하)",
       "reason":         "논리적 위반 사유 요약 (한국어)",
+      "confidence_score":  "0.0~1.0 사이 신뢰도 (아래 신뢰도 산출 규칙 참고)",
+      "confidence_reason": "신뢰도 산출 근거 짧은 한국어 키워드 (예: spec_match_strict, topology_supports, layer_role_unclear)",
       "proposed_action": {{
         "type": "LAYER | CREATE_ENTITY | BLOCK_REPLACE (아래 규칙에 따라 하나 선택)",
         "new_layer":      "LAYER 타입 시: 도면/DB 매핑에서 확인된 올바른 레이어명",
@@ -429,6 +526,13 @@ pipe_topology.pipe_runs[].connected_blocks는 배관 연결 그래프 보조 정
     }}
   ]
 }}
+
+[신뢰도(confidence_score) 산출 규칙]
+- 1.00~0.85 : 시방서 수치 규정과 도면 수치가 직접 일치(예: diameter_mm·pressure_mpa 명시), topology가 같은 결론을 뒷받침
+- 0.84~0.65 : 규정 텍스트와 도면 데이터가 일치하지만 부속 근거(layer_role, block 속성, 단위) 중 하나가 불완전
+- 0.64~0.40 : 규정 인용은 가능하나 수치가 도면에 없거나 관련 객체 식별이 layer 추정에 의존
+- 0.40 미만 : violations 에 포함하지 말고 deterministic/QA 검사에 위임
+- confidence_reason 은 산출 근거 키워드를 ``,`` 로 구분된 짧은 토큰 형태로 작성
 
 [proposed_action 사용 규칙]
 - type = "LAYER"       : 설비가 잘못된 레이어에 있어 레이어명을 변경해야 할 때 사용.
@@ -511,16 +615,32 @@ def _compute_confidence_score(v: dict, handle_to_el: dict[str, dict]) -> tuple[f
 
 
 def _inject_confidence(violations: list, handle_to_el: dict[str, dict]) -> list:
-    """violations 각 항목에 confidence_score, confidence_reason 필드를 추가한다."""
+    """violations 각 항목에 confidence_score / confidence_reason 을 보강합니다.
+
+    LLM이 시스템 프롬프트의 신뢰도 산출 규칙에 따라 직접 부여한 confidence_score 가 있으면
+    그 값을 0~1로 clamp해 보존합니다(잘못된 타입/범위는 결정 규칙으로 폴백). LLM이 제공하지
+    않은 경우에만 ``_compute_confidence_score`` 결정 규칙으로 산출합니다.
+    """
     out = []
     for v in violations or []:
         if not isinstance(v, dict):
             continue
-        # 이미 점수가 있으면 재계산하지 않음
-        if "confidence_score" not in v:
+        v = dict(v)
+        provided = v.get("confidence_score")
+        valid_provided = False
+        if provided is not None:
+            try:
+                score = float(provided)
+                if 0.0 <= score <= 1.0:
+                    v["confidence_score"] = round(score, 3)
+                    if not v.get("confidence_reason"):
+                        v["confidence_reason"] = "llm_self_assessed"
+                    valid_provided = True
+            except (TypeError, ValueError):
+                valid_provided = False
+        if not valid_provided:
             sc, rsn = _compute_confidence_score(v, handle_to_el)
-            v = dict(v)
-            v["confidence_score"]  = sc
+            v["confidence_score"] = sc
             v["confidence_reason"] = rsn
         out.append(v)
     return out
@@ -640,6 +760,32 @@ _METER_EVIDENCE_RE = re.compile(
     r"계량기|미터|METER|GM\b|GAS\s*METER",
     re.IGNORECASE,
 )
+_TANK_VIBRATION_CLEARANCE_RE = re.compile(
+    r"(?:탱크|저장|용기|tank|vessel|cylinder).*(?:진동|손상|완충|가요|플렉|flex|vibration)|"
+    r"(?:진동|손상|완충|가요|플렉|flex|vibration).*(?:탱크|저장|용기|tank|vessel|cylinder)|"
+    r"(?:150\s*mm).*(?:탱크|진동|완충|flex|vibration)|"
+    r"(?:탱크|진동|완충|flex|vibration).*(?:150\s*mm)",
+    re.IGNORECASE,
+)
+_TANK_VIBRATION_EVIDENCE_RE = re.compile(
+    r"탱크|저장|용기|TANK|VESSEL|CYLINDER|가요|플렉|FLEX|EXPANSION|JOINT",
+    re.IGNORECASE,
+)
+_GENERIC_LAYER_RE = re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", re.IGNORECASE)
+_SUPPORT_CLAIM_RE = re.compile(
+    r"행거|서포트|레스트레인트|브레이스|지지장치|내진\s*지지|"
+    r"hanger|support|restraint|brace",
+    re.IGNORECASE,
+)
+_SUPPORT_OBJECT_REQUIRED_DRAWING_TYPES = frozenset({
+    "plan",
+    "system_diagram",
+    "riser",
+    "section",
+    "schedule",
+    "isometric",
+})
+_SYMBOL_FRAGMENT_MAX_MM = 300.0
 _LINE_LIKE_RAW_TYPES = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
 _TEXT_RAW_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER"})
 _HEIGHT_CLAIM_RE = re.compile(
@@ -699,6 +845,241 @@ def _has_gas_meter_object_evidence(el: dict | None) -> bool:
     return bool(_GAS_EVIDENCE_RE.search(text) and _METER_EVIDENCE_RE.search(text))
 
 
+def _xy(point: dict | None) -> tuple[float, float] | None:
+    if not isinstance(point, dict) or "x" not in point or "y" not in point:
+        return None
+    try:
+        return float(point["x"]), float(point["y"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _bbox_max_dim(el: dict) -> float:
+    bbox = el.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            if {"x1", "x2", "y1", "y2"}.issubset(bbox):
+                return max(
+                    abs(float(bbox["x2"]) - float(bbox["x1"])),
+                    abs(float(bbox["y2"]) - float(bbox["y1"])),
+                )
+            if {"min_x", "max_x", "min_y", "max_y"}.issubset(bbox):
+                return max(
+                    abs(float(bbox["max_x"]) - float(bbox["min_x"])),
+                    abs(float(bbox["max_y"]) - float(bbox["min_y"])),
+                )
+        except (TypeError, ValueError):
+            return 0.0
+
+    pts: list[tuple[float, float]] = []
+    for key in ("start", "end", "center", "position", "insert_point"):
+        p = _xy(el.get(key))
+        if p:
+            pts.append(p)
+    for key in ("vertices", "fit_points"):
+        for item in el.get(key) or []:
+            p = _xy(item)
+            if p:
+                pts.append(p)
+    if not pts:
+        return 0.0
+    return max(
+        max(p[0] for p in pts) - min(p[0] for p in pts),
+        max(p[1] for p in pts) - min(p[1] for p in pts),
+    )
+
+
+def _line_like_size_mm(el: dict) -> float:
+    candidates: list[float] = []
+    try:
+        value = el.get("length") or el.get("length_mm")
+        if value is not None:
+            candidates.append(abs(float(value)))
+    except (TypeError, ValueError):
+        pass
+
+    start = _xy(el.get("start"))
+    end = _xy(el.get("end"))
+    if start and end:
+        candidates.append(((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2) ** 0.5)
+
+    bbox_dim = _bbox_max_dim(el)
+    if bbox_dim > 0:
+        candidates.append(bbox_dim)
+
+    return max(candidates) if candidates else 0.0
+
+
+def _is_short_line_symbol_fragment(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+
+    raw = str(el.get("raw_type") or el.get("type") or "").upper()
+    if raw not in _LINE_LIKE_RAW_TYPES:
+        return False
+
+    size = _line_like_size_mm(el)
+    return 0 < size <= _SYMBOL_FRAGMENT_MAX_MM
+
+
+def _has_tank_vibration_object_evidence(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+    return bool(_TANK_VIBRATION_EVIDENCE_RE.search(_element_domain_text(el)))
+
+
+def _has_explicit_pipe_object_evidence(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+
+    for key in (
+        "diameter_mm", "pressure_mpa", "slope_pct", "flow_rate_m3h",
+        "temp_c", "velocity_ms", "hanger_spacing_mm", "elevation_mm",
+    ):
+        value = el.get(key)
+        if isinstance(value, (int, float)) and value != 0:
+            return True
+        if value not in (None, "", 0, 0.0):
+            return True
+
+    material = str(el.get("material") or "").strip().upper()
+    if material and material not in {"UNKNOWN", "NONE", "NULL"}:
+        return True
+
+    attrs = el.get("attributes") or el.get("properties") or {}
+    if isinstance(attrs, dict):
+        for key in _ATTRS_COMPLIANCE_KEYS:
+            value = attrs.get(key) or attrs.get(key.upper())
+            if value not in (None, "", 0, 0.0, "UNKNOWN"):
+                return True
+
+    return False
+
+
+def _has_strong_pipe_target_for_support_claim(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+
+    raw = str(el.get("raw_type") or el.get("type") or "").upper()
+    layer = str(el.get("layer") or "")
+    role = str(el.get("layer_role") or "").lower()
+    connectivity = str(el.get("connectivity_role") or "").lower()
+    geometry = str(el.get("geometry_role") or "").lower()
+
+    if geometry == "pipe_symbol" or connectivity in {"symbol", "symbol_fragment"}:
+        return False
+
+    if role == "mep" or bool(el.get("flag_for_piping_agent")):
+        return True
+    if _PIPE_LAYER_RE.search(layer or ""):
+        return True
+    if _has_explicit_pipe_object_evidence(el):
+        return True
+
+    # Generic CAD layers such as L2/L6 are user-defined. A plain short LINE on
+    # those layers is not enough evidence to create hanger/support violations.
+    if raw in _LINE_LIKE_RAW_TYPES and _GENERIC_LAYER_RE.match(layer.strip()):
+        return False
+
+    return False
+
+
+def _has_support_spacing_evidence(v: dict, el: dict | None) -> bool:
+    if isinstance(el, dict):
+        value = el.get("hanger_spacing_mm")
+        if isinstance(value, (int, float)) and value > 0:
+            return True
+        if isinstance(value, str) and re.search(r"\d", value):
+            return True
+
+    current = str(v.get("current_value") or "")
+    required = str(v.get("required_value") or "")
+    joined = " ".join(
+        str(v.get(k) or "")
+        for k in ("reference_rule", "reason", "current_value", "required_value")
+    )
+
+    has_current_spacing = bool(
+        re.search(r"\d+(?:\.\d+)?\s*(?:mm|m)\b", current, re.IGNORECASE)
+    )
+    has_required_spacing = bool(
+        re.search(r"\d+(?:\.\d+)?\s*(?:mm|m)\b", required, re.IGNORECASE)
+    )
+    support_context = bool(_SUPPORT_CLAIM_RE.search(joined))
+    if has_current_spacing and has_required_spacing and support_context:
+        return True
+
+    for key in ("related_handles", "support_handles", "hanger_handles"):
+        handles = v.get(key)
+        if isinstance(handles, list) and handles:
+            return True
+
+    return False
+
+
+def _support_object_text(el: dict | None) -> str:
+    if not isinstance(el, dict):
+        return ""
+    return _element_domain_text(el)
+
+
+def _has_support_object_evidence(
+    v: dict,
+    el: dict | None,
+    handle_to_el: dict[str, dict],
+) -> bool:
+    if _SUPPORT_CLAIM_RE.search(_support_object_text(el)):
+        return True
+
+    for key in ("related_handles", "support_handles", "hanger_handles"):
+        handles = v.get(key)
+        if not isinstance(handles, list):
+            continue
+        for handle in handles:
+            if _SUPPORT_CLAIM_RE.search(_support_object_text(handle_to_el.get(str(handle)))):
+                return True
+    return False
+
+
+def _drawing_type_from_context(drawing_context: object) -> str:
+    if not isinstance(drawing_context, dict):
+        return "unknown"
+    drawing_type = str(drawing_context.get("drawing_type") or "").lower()
+    if drawing_type:
+        return drawing_type
+
+    title = str(drawing_context.get("drawing_title") or "")
+    return pipe_drawing_type_from_text(title)
+
+
+def _requires_support_object_for_claim(drawing_context: object) -> bool:
+    return _drawing_type_from_context(drawing_context) in _SUPPORT_OBJECT_REQUIRED_DRAWING_TYPES
+
+
+def _is_plan_drawing_context(drawing_context: object) -> bool:
+    return _drawing_type_from_context(drawing_context) == "plan"
+
+
+def _is_support_claim(v: dict) -> bool:
+    vtype = str(v.get("violation_type") or "")
+    if vtype in {
+        PipingViolationType.HANGER_SPACING_ERROR.value,
+        PipingViolationType.SEISMIC_SUPPORT_ERROR.value,
+    }:
+        return True
+    joined = " ".join(
+        str(v.get(k) or "")
+        for k in (
+            "reference_rule",
+            "reason",
+            "violation_type",
+            "required_value",
+            "current_value",
+        )
+    )
+    return bool(_SUPPORT_CLAIM_RE.search(joined))
+
+
 def _filter_unsupported_gas_meter_fire_clearance(
     violations: list,
     handle_to_el: dict[str, dict],
@@ -741,6 +1122,108 @@ def _filter_unsupported_gas_meter_fire_clearance(
             eq_id,
             (el or {}).get("raw_type") or (el or {}).get("type"),
             (el or {}).get("layer"),
+        )
+    return clean
+
+
+def _filter_unsupported_tank_vibration_claims(
+    violations: list,
+    handle_to_el: dict[str, dict],
+) -> list:
+    """Drop tank/vibration clearance claims without explicit tank/flex evidence.
+
+    Reducers, elbows, leader lines, and user-drawn pipe centerlines can be
+    ordinary LINE entities. Nearby gas annotations sometimes make the LLM attach
+    tank/flexible-joint vibration rules to those lines. Keep this rule only when
+    the target object itself carries tank, vessel, cylinder, flexible joint, or
+    expansion-joint evidence.
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+
+        joined = " ".join(
+            str(v.get(k) or "")
+            for k in (
+                "reference_rule",
+                "reason",
+                "violation_type",
+                "required_value",
+                "current_value",
+            )
+        )
+        if not _TANK_VIBRATION_CLEARANCE_RE.search(joined):
+            clean.append(v)
+            continue
+
+        eq_id = str(v.get("equipment_id") or "")
+        el = handle_to_el.get(eq_id)
+        if _has_tank_vibration_object_evidence(el):
+            clean.append(v)
+            continue
+
+        if _is_short_line_symbol_fragment(el):
+            logging.warning(
+                "[ComplianceAgent] tank/vibration claim removed: unsupported "
+                "symbol fragment equipment_id=%s raw_type=%s layer=%s size=%.1f",
+                eq_id,
+                (el or {}).get("raw_type") or (el or {}).get("type"),
+                (el or {}).get("layer"),
+                _line_like_size_mm(el or {}),
+            )
+            continue
+
+        logging.warning(
+            "[ComplianceAgent] tank/vibration claim removed: no tank/flex "
+            "target evidence equipment_id=%s raw_type=%s layer=%s",
+            eq_id,
+            (el or {}).get("raw_type") or (el or {}).get("type"),
+            (el or {}).get("layer"),
+        )
+    return clean
+
+
+def _filter_unsupported_support_claims(
+    violations: list,
+    handle_to_el: dict[str, dict],
+    drawing_context: dict | None = None,
+) -> list:
+    """Drop hanger/support claims attached to generic linework without pipe evidence."""
+    requires_support_object = _requires_support_object_for_claim(drawing_context)
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+        if not _is_support_claim(v):
+            clean.append(v)
+            continue
+
+        eq_id = str(v.get("equipment_id") or "")
+        el = handle_to_el.get(eq_id)
+        if requires_support_object and not _has_support_object_evidence(v, el, handle_to_el):
+            logging.warning(
+                "[ComplianceAgent] support claim removed: drawing type requires "
+                "support object evidence equipment_id=%s drawing_type=%s drawing_title=%r",
+                eq_id,
+                _drawing_type_from_context(drawing_context),
+                (drawing_context or {}).get("drawing_title"),
+            )
+            continue
+
+        if _has_strong_pipe_target_for_support_claim(el) and _has_support_spacing_evidence(v, el):
+            clean.append(v)
+            continue
+
+        logging.warning(
+            "[ComplianceAgent] support claim removed: unsupported target "
+            "equipment_id=%s raw_type=%s layer=%s role=%s",
+            eq_id,
+            (el or {}).get("raw_type") or (el or {}).get("type"),
+            (el or {}).get("layer"),
+            (el or {}).get("layer_role"),
         )
     return clean
 
@@ -1002,6 +1485,8 @@ class ComplianceAgent:
             result = _filter_missing_slope_claims(result, _handle_to_el)
             result = _filter_unmeasured_height_claims(result, _handle_to_el)
             result = _filter_unsupported_gas_meter_fire_clearance(result, _handle_to_el)
+            result = _filter_unsupported_tank_vibration_claims(result, _handle_to_el)
+            result = _filter_unsupported_support_claims(result, _handle_to_el, parsed)
             return _inject_confidence(result, _handle_to_el)
 
         # 청크 분할도 slim된 elements 기준으로 수행
@@ -1072,6 +1557,8 @@ class ComplianceAgent:
         filtered = _filter_missing_slope_claims(filtered, _handle_to_el)
         filtered = _filter_unmeasured_height_claims(filtered, _handle_to_el)
         filtered = _filter_unsupported_gas_meter_fire_clearance(filtered, _handle_to_el)
+        filtered = _filter_unsupported_tank_vibration_claims(filtered, _handle_to_el)
+        filtered = _filter_unsupported_support_claims(filtered, _handle_to_el, parsed)
         return _inject_confidence(filtered, _handle_to_el)
 
     async def check_compliance(
@@ -1117,14 +1604,23 @@ class ComplianceAgent:
             f"{extra_user_suffix}"
         )
 
-        result = await llm_service.generate_answer(
-            messages=[
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user",   "content": user_prompt},
-            ],
-            temperature=0.0,
-            response_format={"type": "json_object"},
-        )
+        try:
+            result = await _call_llm_with_retry(
+                messages=[
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user",   "content": user_prompt},
+                ],
+                temperature=0.0,
+                response_format={"type": "json_object"},
+            )
+        except asyncio.TimeoutError:
+            logging.error(
+                "[ComplianceAgent] LLM timeout after retries, returning empty violations"
+            )
+            return []
+        except Exception as exc:
+            logging.exception("[ComplianceAgent] LLM call failed: %s", exc)
+            return []
 
         if isinstance(result, dict):
             viols = result.get("violations", [])
@@ -1136,7 +1632,7 @@ class ComplianceAgent:
                     len(viols) if isinstance(viols, list) else "n/a",
                     list(v0.keys()) if v0 else [],
                 )
-            return viols
+            return viols if isinstance(viols, list) else []
         if isinstance(result, str):
             if "sLLM" in result or "연결" in result:
                 logging.warning(
@@ -1144,15 +1640,14 @@ class ComplianceAgent:
                     (result or "")[:200],
                 )
                 return []
-            try:
-                d = json.loads(result)
-            except Exception:
+            d = _repair_and_parse_json(result)
+            if d is None:
                 logging.getLogger(__name__).warning(
-                    "[ComplianceAgent] json.loads fail raw_head=%r",
+                    "[ComplianceAgent] json repair failed raw_head=%r",
                     (result or "")[:400],
                 )
                 return []
-            if settings.CAD_JSON_DEBUG and isinstance(d, dict):
+            if settings.CAD_JSON_DEBUG:
                 viols2 = d.get("violations", [])
                 v0 = viols2[0] if viols2 and isinstance(viols2[0], dict) else {}
                 logging.getLogger(__name__).info(
@@ -1161,7 +1656,8 @@ class ComplianceAgent:
                     len(viols2) if isinstance(viols2, list) else "n/a",
                     list(v0.keys()) if v0 else [],
                 )
-            return d.get("violations", []) if isinstance(d, dict) else []
+            viols = d.get("violations", [])
+            return viols if isinstance(viols, list) else []
         if settings.CAD_JSON_DEBUG:
             logging.getLogger(__name__).info(
                 "[ComplianceAgent] LLM result unexpected type=%s", type(result)

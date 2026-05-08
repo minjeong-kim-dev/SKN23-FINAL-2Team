@@ -117,6 +117,9 @@ def _dot(a: tuple[float, float], b: tuple[float, float]) -> float:
 
 
 def _unit(v: tuple[float, float]) -> tuple[float, float] | None:
+    # 입력은 mm 단위 좌표 차 벡터로 가정. float64 정밀도(~15자리)와 도면 mm 좌표
+    # 범위(보통 0~수십만 mm) 하에서 절대 epsilon 1e-9 mm 는 충분히 보수적이며,
+    # 정규화된 좌표(0~1)에서도 영벡터를 충분히 잡아낸다.
     length = math.hypot(v[0], v[1])
     if length <= 1e-9:
         return None
@@ -475,7 +478,7 @@ def _is_pipe_run_line(
 
     if generic_layer and not strong_pipe_layer:
         source = str(e.get("source_attributes") or "").lower()
-        if source == "text_extracted":
+        if source == "text_extracted" and not pipe_layer and length_mm < _GENERIC_CONNECTABLE_MIN_MM:
             return False, "generic_layer_text_extracted_symbol"
         if (
             length_mm < _GENERIC_CONNECTABLE_MIN_MM
@@ -926,7 +929,22 @@ class PipeTopologyBuilder:
             for ext in [_bbox_extents(e)]
             if ext is not None
         ]
-        raw_eps = {e["handle"]: _endpoints(e) for e in raw_lines}
+        raw_eps: dict[str, tuple] = {}
+        duplicate_handles: list[str] = []
+        for e in raw_lines:
+            h = e.get("handle")
+            if not h:
+                continue
+            if h in raw_eps:
+                duplicate_handles.append(str(h))
+                continue
+            raw_eps[h] = _endpoints(e)
+        if duplicate_handles:
+            _log.warning(
+                "[PipeTopology] LINE handle 중복 감지 — 첫 등장만 사용 (sample=%s, total=%d)",
+                duplicate_handles[:5],
+                len(duplicate_handles),
+            )
         layer_line_counts: dict[str, int] = defaultdict(int)
         for line in raw_lines:
             layer_line_counts[str(line.get("layer") or "")] += 1
@@ -961,6 +979,7 @@ class PipeTopologyBuilder:
                 "pipe_runs": [],
                 "equipment_graph": {},
                 "virtual_connections": [],
+                "cross_run_virtual_connections": [],
                 "broken_gaps": [],
                 "connection_mismatches": [],
                 "connection_overshoots": [],
@@ -1116,14 +1135,38 @@ class PipeTopologyBuilder:
         el_map = {e["handle"]: e for e in elements if e.get("handle")}
         pipe_runs: list[dict] = []
         line_to_run: dict[str, int] = {}
-
-        for run_id, members in enumerate(uf.groups().values()):
+        groups_list = list(uf.groups().values())
+        for run_id, members in enumerate(groups_list):
             for h in members:
                 line_to_run[h] = run_id
+
+        # virtual_connections 분류:
+        #   - intra_run_virtuals : 양쪽 handle 이 같은 run 안에 있어 run.virtual_connections 로 들어감
+        #   - cross_run_virtuals : 서로 다른 run 의 gap 을 잇는 주석 컨텍스트 (run 외부에 별도 보관)
+        cross_run_virtuals: list[dict] = []
+        intra_run_groups: dict[frozenset[str], list[dict]] = defaultdict(list)
+        for vc in virtual_connections:
+            fh = vc.get("from_handle")
+            th = vc.get("to_handle")
+            if not fh or not th:
+                continue
+            r_from = line_to_run.get(fh)
+            r_to = line_to_run.get(th)
+            if r_from is None or r_to is None:
+                continue
+            if r_from == r_to:
+                intra_run_groups[frozenset((fh, th))].append(vc)
+            else:
+                vc_with_runs = dict(vc)
+                vc_with_runs["from_run_id"] = r_from
+                vc_with_runs["to_run_id"] = r_to
+                cross_run_virtuals.append(vc_with_runs)
+
+        for run_id, members in enumerate(groups_list):
             member_set = set(members)
             run_virtuals = [
                 vc for vc in virtual_connections
-                if vc["from_handle"] in member_set and vc["to_handle"] in member_set
+                if vc.get("from_handle") in member_set and vc.get("to_handle") in member_set
             ]
             run_labels = [
                 label
@@ -1172,7 +1215,7 @@ class PipeTopologyBuilder:
         # 블록 간 연결 그래프 (같은 run에 연결된 블록끼리)
         eq_graph: dict[str, list[str]] = {b["handle"]: [] for b in blocks}
         for run in pipe_runs:
-            cb = run["connected_blocks"]
+            cb = run.get("connected_blocks") or []
             for i, bh in enumerate(cb):
                 for obh in cb[i + 1:]:
                     if obh not in eq_graph.get(bh, []):
@@ -1190,6 +1233,7 @@ class PipeTopologyBuilder:
             "pipe_runs":       pipe_runs,
             "equipment_graph": eq_graph,
             "virtual_connections": virtual_connections,
+            "cross_run_virtual_connections": cross_run_virtuals,
             "broken_gaps": broken_gaps,
             "connection_mismatches": connection_mismatches,
             "connection_overshoots": connection_overshoots,

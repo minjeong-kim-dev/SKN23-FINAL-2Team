@@ -22,36 +22,268 @@ from backend.core.config import settings
 logger = logging.getLogger(__name__)
 
 _TOC_KO = re.compile(
-    r"(?:일반사항|자재|시공|참고기준|적용범위|용어의\s*정의|배관재료|목차|CONTENTS)"
+    r"(?:목차|차례|장\s*제목|편\s*제목|CONTENTS)",
+    re.IGNORECASE,
 )
+_EXPLICIT_TOC_RE = re.compile(
+    r"(?:목차|차례|CONTENTS|TABLE\s+OF\s+CONTENTS)",
+    re.IGNORECASE,
+)
+_SECTION_REF_RE = re.compile(r"^[§\s\|]*\d+(?:\.\d+){1,3}")
+_TOC_CHUNK_TYPES = frozenset({"toc", "table_of_contents", "contents", "목차", "차례"})
+_TOC_EARLY_CHUNK_INDEX = 5
+
+# ── 표지/헤더(cover) 청크 감지 ─────────────────────────────────────────────────
+# 실제 DB 에는 chunk_type='text' 로 들어간 표지/머리말 청크가 있다.
+# (예: "KCS 32 10 10 : 2024  전기설비공사 일반사항  2024년 8월 22일 개정  http://...")
+# 이런 청크는 본문 규정 검색 결과로 노출되면 안 되지만 TOC 도 아니므로
+# 별도 down-ranking 으로 정렬에서 뒤로 밀어둔다(완전 제외하지 않아 doc_name 컨텍스트 보존).
+_UNIDENTIFIED_SECTION_TOKENS = frozenset({"섹션 미확인", "section unknown", "unknown", "n/a", "-", ""})
+_COVER_METADATA_RE = re.compile(
+    r"(?:KCS|KDS|KS\s*[A-Z]|개정|제정|발행|시행일|판|version|edition|"
+    r"http[s]?://|www\.|@kcsc|kcsc\.re\.kr)",
+    re.IGNORECASE,
+)
+_COVER_CONTENT_MAX_CHARS = 200
+_COVER_PENALTY = 200.0
+
+
+def _section_id_indicates_unidentified(section_id: object) -> bool:
+    if section_id is None:
+        return True
+    text = str(section_id).strip().lower()
+    return text in _UNIDENTIFIED_SECTION_TOKENS or "미확인" in text
+
+
+def _is_cover_or_header_chunk(row: object) -> bool:
+    """표지/머리말 / 발행 메타 청크를 휴리스틱으로 감지합니다.
+
+    감지 신호 (모두 만족할 때 True):
+      - chunk_index 가 매우 앞부분(``_TOC_EARLY_CHUNK_INDEX`` 이하)
+      - section_id 가 미확인/sentinel
+      - 본문이 짧고(<= 200 chars) 발행/표지 메타 키워드 포함
+    """
+    chunk_index = getattr(row, "chunk_index", None)
+    if not isinstance(chunk_index, int) or chunk_index > _TOC_EARLY_CHUNK_INDEX:
+        return False
+    if not _section_id_indicates_unidentified(getattr(row, "section_id", None)):
+        return False
+    text = (getattr(row, "content", None) or "").strip()
+    if len(text) > _COVER_CONTENT_MAX_CHARS:
+        return False
+    return bool(_COVER_METADATA_RE.search(text))
+_TABLE_QUERY_RE = re.compile(
+    r"(?:표|별표|테이블|일람표|기준표|규격표|치수표|재료표|"
+    r"관경|구경|호칭|두께|스케줄|SCH|압력|온도|유량|"
+    r"지지간격|행거|서포트|보온|단열|밸브|플랜지|"
+    r"table|schedule|chart)",
+    re.IGNORECASE,
+)
+_DOC_LOOKUP_QUERY_RE = re.compile(
+    r"(?:문서|시방서|기준|규정|조항|절|항|본문|원문|찾|검색|"
+    r"KCS|KDS|KS|section|clause|spec)",
+    re.IGNORECASE,
+)
+_TABLE_CHUNK_TYPES = {
+    "table",
+    "markdown_table",
+    "spec_table",
+    "table_row",
+    "표",
+    "별표",
+}
+
+
+def _is_table_lookup_query(query: str) -> bool:
+    return bool(_TABLE_QUERY_RE.search(query or ""))
+
+
+def _is_doc_lookup_query(query: str) -> bool:
+    return bool(_DOC_LOOKUP_QUERY_RE.search(query or ""))
+
+
+def _is_table_like_chunk(row: object) -> bool:
+    ct = str(getattr(row, "chunk_type", None) or getattr(row, "category", None) or "").lower()
+    if ct in _TABLE_CHUNK_TYPES:
+        return True
+    section = str(getattr(row, "section_id", None) or "")
+    if re.search(r"(?:^|\s)(?:표|별표)\s*\d", section, re.IGNORECASE):
+        return True
+    text = (getattr(row, "content", None) or "").strip()
+    if text.count("|") >= 6:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        table_lines = sum(1 for ln in lines if ln.count("|") >= 2)
+        if table_lines >= 2:
+            return True
+    if text.count("\\") >= 6:
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        table_lines = sum(1 for ln in lines if ln.count("\\") >= 2)
+        if table_lines >= 2:
+            return True
+    return False
+
+
+def _clean_lookup_query(query: str) -> str:
+    q = (query or "").strip()
+    if not q:
+        return ""
+    for token in (
+        "찾아줘",
+        "찾아",
+        "검색해줘",
+        "검색",
+        "알려줘",
+        "보여줘",
+        "정리해줘",
+        "요약해줘",
+        "해주세요",
+        "해줘",
+        "주세요",
+    ):
+        q = q.replace(token, " ")
+    q = re.sub(r"\s+", " ", q).strip()
+    return q
+
+
+def _lexical_supplement_queries(query: str) -> list[str]:
+    """표/원문 찾기 질의에서 exact lexical recall을 보강할 보조 query 목록."""
+    queries = [query]
+    cleaned = _clean_lookup_query(query)
+    if cleaned and cleaned != query:
+        queries.append(cleaned)
+    if _is_table_lookup_query(query):
+        queries.append(f"{cleaned or query} 표 별표 일람표 기준표")
+    seen: set[str] = set()
+    out: list[str] = []
+    for q in queries:
+        q = q.strip()
+        if q and q not in seen:
+            seen.add(q)
+            out.append(q)
+    return out[:3]
+
+
+def _query_terms(query: str) -> list[str]:
+    raw = re.findall(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9\-/\.]{1,}", query or "")
+    stop = {
+        "찾아줘",
+        "찾아",
+        "검색",
+        "알려줘",
+        "보여줘",
+        "정리",
+        "요약",
+        "기준",
+        "관련",
+        "문서",
+        "시방서",
+    }
+    out: list[str] = []
+    for term in raw:
+        t = term.strip()
+        if len(t) < 2 or t in stop:
+            continue
+        out.append(t)
+    return out[:12]
+
+
+def _candidate_rank_score(query: str, row: object, base_rank: int) -> float:
+    text = str(getattr(row, "content", None) or "")
+    section = str(getattr(row, "section_id", None) or "")
+    doc_name = str(getattr(row, "doc_name", None) or "")
+    haystack = f"{doc_name}\n{section}\n{text}".lower()
+    score = 1000.0 - float(base_rank)
+    terms = _query_terms(query)
+    if terms:
+        score += sum(12.0 for term in terms if term.lower() in haystack)
+    if _is_table_lookup_query(query) and _is_table_like_chunk(row):
+        score += 90.0
+    if _is_doc_lookup_query(query) and (section or doc_name):
+        score += 25.0
+    if _EXPLICIT_TOC_RE.search(text) and not re.search(r"(?:목차|contents)", query or "", re.IGNORECASE):
+        score -= 120.0
+    # 표지/머리말 청크는 doc_name 메타데이터가 우선이고 본문 근거로 부적합하므로 강한 페널티.
+    if _is_cover_or_header_chunk(row):
+        score -= _COVER_PENALTY
+    return score
+
+
+def _dedupe_and_rank(query: str, rows: list, *, limit: int) -> list:
+    seen = set()
+    ranked: list[tuple[float, int, object]] = []
+    for idx, c in enumerate(rows):
+        doc_id = getattr(c, "document_id", None) or getattr(c, "temp_document_id", None)
+        key = (doc_id, getattr(c, "chunk_index", None), getattr(c, "section_id", None))
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append((_candidate_rank_score(query, c, idx), idx, c))
+    ranked.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+    return [c for _, _, c in ranked[:limit]]
 
 
 def _is_probably_toc_only_chunk(row: object) -> bool:
+    """시방서 앞부의 목차 청크를 추정합니다.
+
+    DB 신호 우선 사용:
+      - ``chunk_type``/``category`` 가 명시적으로 TOC: 즉시 True
+      - ``category == 'dictionary'``: 용어집은 본문이므로 보존
+      - ``chunk_index <= _TOC_EARLY_CHUNK_INDEX``: 시방서 앞부 보조 지표
+
+    DB 가 페이지 번호를 보관하지 않으므로 페이지 패턴은 사용하지 않고, 명시적
+    TOC 마커(``목차/CONTENTS``) 또는 충분한 섹션 번호 밀집도가 있어야만 본문
+    우선순위에서 제외합니다. 본문 표(자재/규격/일람표)는 명시 TOC 마커가
+    없으면 모두 보존되도록 보호 분기를 둡니다.
     """
-    시방서 앞부에 흔한 '목차/페이지' 표(마크다운 표) 청크.
-    Dense·Lexical RAG는 용어 밀도가 높아 본문보다 먼저 뜨기 쉬움.
-    """
-    ct = getattr(row, "chunk_type", None) or getattr(row, "category", None)
-    if str(ct or "").lower() in ("toc", "table_of_contents", "contents"):
+    chunk_type = str(getattr(row, "chunk_type", None) or "").lower()
+    if chunk_type in _TOC_CHUNK_TYPES:
         return True
-    if getattr(row, "category", None) == "dictionary":
+
+    category = str(getattr(row, "category", None) or "").lower()
+    if category == "dictionary":
         return False
+    if category in _TOC_CHUNK_TYPES:
+        return True
+
     text = (getattr(row, "content", None) or "").strip()
     if len(text) < 30:
         return False
-    if text.count("|") < 10:
+
+    has_explicit = bool(_EXPLICIT_TOC_RE.search(text))
+
+    chunk_index = getattr(row, "chunk_index", None)
+    early_chunk = isinstance(chunk_index, int) and chunk_index <= _TOC_EARLY_CHUNK_INDEX
+
+    if _is_table_like_chunk(row) and not has_explicit:
+        # 본문 표(자재/규격/일람표 등)는 보존
         return False
+
+    if (text.count("|") + text.count("\\")) < 10:
+        return False
+
     if "\n" not in text and "|" in text:
-        if _TOC_KO.search(text) and re.search(r"\d+\.\d+", text):
+        if has_explicit and re.search(r"\d+\.\d+", text):
             return True
+
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    tlike = sum(1 for ln in lines if ln.count("|") >= 2)
+    if not lines:
+        return False
+    tlike = sum(1 for ln in lines if ln.count("|") >= 2 or ln.count("\\") >= 2)
     if tlike < max(3, int(len(lines) * 0.5)):
         return False
-    long_prose = sum(1 for ln in lines if len(ln) > 140 and ln.count("|") < 2)
+
+    long_prose = sum(
+        1 for ln in lines
+        if len(ln) > 140 and ln.count("|") < 2 and ln.count("\\") < 2
+    )
     if long_prose > 0:
         return False
-    if tlike >= 3 and _TOC_KO.search(text):
+
+    if has_explicit:
+        return True
+
+    section_ref_lines = sum(1 for ln in lines if _SECTION_REF_RE.match(ln))
+    if section_ref_lines >= max(3, int(len(lines) * 0.4)) and (early_chunk or _TOC_KO.search(text)):
         return True
     return False
 
@@ -85,11 +317,11 @@ class QueryAgent:
 
         results: list[dict] = []
 
-        prefetch = min(
-            settings.RAG_QUERY_PREFETCH_CAP,
-            max(limit * 6, 24),
-        )
-        rrf_limit = min(48, max(prefetch, 20))
+        # final_limit 에 비례한 prefetch — 작은 limit 에 과도한 prefetch 가 가지 않도록 조정.
+        # multiplier 는 '리랭커가 의미 있는 후보를 받아내려면 final 의 약 4배가 필요'라는
+        # 경험치를 따른다(min 12, max RAG_QUERY_PREFETCH_CAP).
+        prefetch = max(12, min(settings.RAG_QUERY_PREFETCH_CAP, limit * 4))
+        rrf_limit = max(20, min(48, prefetch))
 
         # 1. 영구 시방서 검색 — document_chunks.domain=pipe (및 선택적 category)
         # spec_guid 는 temp_documents 쪽 ID이므로 영구 청크 검색의 document_id 로 쓰지 않음
@@ -107,14 +339,20 @@ class QueryAgent:
                 final_limit=prefetch,
             )
             perm_chunks_all.extend(chunks)
-        # 중복 제거 (chunk_index + document_id 기준) 후 limit 적용
-        seen = set()
-        perm_chunks = []
-        for c in perm_chunks_all:
-            key = (c.document_id, c.chunk_index)
-            if key not in seen:
-                seen.add(key)
-                perm_chunks.append(c)
+        if _is_table_lookup_query(query) or _is_doc_lookup_query(query):
+            for q in _lexical_supplement_queries(query):
+                for d in search_domains:
+                    extra = await vector_service.search_permanent_chunks_lexical(
+                        self.db,
+                        q,
+                        document_id=None,
+                        domain=d,
+                        category=permanent_category,
+                        limit=prefetch,
+                    )
+                    perm_chunks_all.extend(extra)
+
+        perm_chunks = _dedupe_and_rank(query, perm_chunks_all, limit=prefetch)
         if settings.RAG_FILTER_TOC_HEURISTIC:
             before = len(perm_chunks)
             perm_chunks = [c for c in perm_chunks if not _is_probably_toc_only_chunk(c)]
@@ -137,6 +375,7 @@ class QueryAgent:
                 "category": chunk.category,
                 "doc_name": chunk.doc_name,
                 "section_id": chunk.section_id,
+                "chunk_type": getattr(chunk, "chunk_type", None),
             })
 
         # 2. 임시 시방서 검색 (사용자 업로드 시방서가 있을 경우)
@@ -151,6 +390,19 @@ class QueryAgent:
             )
             if settings.RAG_FILTER_TOC_HEURISTIC:
                 temp_chunks = [c for c in temp_chunks if not _is_probably_toc_only_chunk(c)]
+            if _is_table_lookup_query(query) or _is_doc_lookup_query(query):
+                for q in _lexical_supplement_queries(query):
+                    extra = await vector_service.search_temp_chunks_lexical(
+                        self.db,
+                        q,
+                        spec_guid=spec_guid,
+                        org_id=org_id,
+                        limit=prefetch,
+                    )
+                    temp_chunks.extend(extra)
+                temp_chunks = _dedupe_and_rank(query, temp_chunks, limit=prefetch)
+                if settings.RAG_FILTER_TOC_HEURISTIC:
+                    temp_chunks = [c for c in temp_chunks if not _is_probably_toc_only_chunk(c)]
             temp_chunks = temp_chunks[:limit]
             for chunk in temp_chunks:
                 results.append({
@@ -163,6 +415,7 @@ class QueryAgent:
                     "category": chunk.category,
                     "doc_name": chunk.doc_name,
                     "section_id": chunk.section_id,
+                    "chunk_type": getattr(chunk, "chunk_type", None),
                 })
 
         return results

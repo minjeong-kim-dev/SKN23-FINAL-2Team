@@ -106,8 +106,19 @@ async def _load_drawing_for_review(
             return None, True
 
         if state.dirty_count > 0:
-            print(f"[S3_LOAD] drawing_id={drawing_id} BLOCKED dirty_count={state.dirty_count}")
-            return None, True
+            can_use_committed_deltas = (
+                state.change_mode == "INCREMENTAL_READY"
+                and state.delta_count > 0
+                and bool(state.current_snapshot_path)
+            )
+            if can_use_committed_deltas:
+                print(
+                    f"[S3_LOAD] drawing_id={drawing_id} ⚠ stale dirty_count={state.dirty_count} "
+                    "but INCREMENTAL_READY; using committed snapshot+deltas"
+                )
+            else:
+                print(f"[S3_LOAD] drawing_id={drawing_id} BLOCKED dirty_count={state.dirty_count}")
+                return None, True
 
         if state.delta_count > 0:
             try:
