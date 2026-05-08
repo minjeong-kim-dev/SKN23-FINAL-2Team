@@ -67,6 +67,19 @@ namespace CadSllmAgent.Services
         }
 
         /// <param name="focusDrawing">DWG에서 부분 추출(선택 스냅샷). 있으면 서버가 S3 풀 JSON과 맞춰 <c>context_mode=full_with_focus</c>로 병합·비교.</param>
+        public static void SafeWriteMessage(string message)
+        {
+            SafeTaskDispatcher.EnqueueSafeTask(() =>
+            {
+                try
+                {
+                    var doc = Autodesk.AutoCAD.ApplicationServices.Application.DocumentManager.MdiActiveDocument;
+                    doc?.Editor?.WriteMessage(message);
+                }
+                catch { }
+            });
+        }
+
         public static async Task SendCadDataAsync(CadDrawingData fullDrawing, CadDrawingData? focusDrawing = null, string domainType = "pipe")
         {
             var previous = _sendCts;
@@ -87,8 +100,7 @@ namespace CadSllmAgent.Services
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {
-                AcApp.DocumentManager.MdiActiveDocument?.Editor
-                    ?.WriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
+                SafeWriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
             }
             finally
             {
@@ -100,18 +112,22 @@ namespace CadSllmAgent.Services
         private static async Task SendCadDataChunkedAsync(
             CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType, CancellationToken cancellationToken)
         {
-            var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
             var activeIds = CadDataExtractor.GetActiveSelectionHandles();
             var sessionId = Guid.NewGuid().ToString();
-            var dwgNameC = AcApp.DocumentManager.MdiActiveDocument?.Name ?? "";
-            var computedDrawingIdC = ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, dwgNameC);
+            var computedDrawingIdC = ComputeDrawingId(
+                PluginEntry.OrgId,
+                PluginEntry.DeviceId,
+                GetActiveDrawingIdentityPath());
             var all = fullDrawing.Entities ?? new List<CadEntity>();
             int total = (int)Math.Ceiling(all.Count / (double)ExtractionEntityChunkSize);
             CadDrawingData? focus0 = focusDrawing;
 
+            SafeWriteMessage(
+                $"\n[CAD-Agent] 대용량 도면(Entity {all.Count}개) 분할 전송 시작... (세션: {sessionId})\n");
+
             if (focus0 != null && focus0.EntityCount > ExtractionEntityChunkSize)
             {
-                ed?.WriteMessage(
+                SafeWriteMessage(
                     $"\n[CAD-Agent] 경고: 선택 스냅샷 {focus0.EntityCount}개 → HTTP 한도로 앞 {ExtractionEntityChunkSize}개만 전송합니다.\n");
                 var slim = new CadDrawingData
                 {
@@ -172,7 +188,7 @@ namespace CadSllmAgent.Services
 
                 string json = JsonSerializer.Serialize(requestBody, _jsonOptions);
                 if (i == 0)
-                    ed?.WriteMessage(
+                    SafeWriteMessage(
                         $"\n[CAD-Agent] 도면 청크 전송 1/{total} (총 엔티티 {all.Count}개, {ExtractionEntityChunkSize}개/회)…");
 
                 // 5xx / 타임아웃 에 한해 최대 3회 지수 백오프 재시도
@@ -182,7 +198,7 @@ namespace CadSllmAgent.Services
                     if (attempt > 0)
                     {
                         int delaySec = 1 << attempt; // 2s, 4s
-                        ed?.WriteMessage($"\n[CAD-Agent] 재시도 {attempt}/2 — {delaySec}초 후…");
+                        SafeWriteMessage($"\n[CAD-Agent] 재시도 {attempt}/2 — {delaySec}초 후…");
                         await Task.Delay(TimeSpan.FromSeconds(delaySec), cancellationToken);
                     }
 
@@ -204,8 +220,8 @@ namespace CadSllmAgent.Services
                         if (statusCode >= 400 && statusCode < 500)
                         {
                             CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} HTTP {statusCode} (클라이언트 오류): {err}");
-                            ed?.WriteMessage($"\n[CAD-Agent] 청크 전송 실패 ({i + 1}/{total}): {response.StatusCode}");
-                            ed?.WriteMessage($"\n[상세]: {err}");
+                            SafeWriteMessage($"\n[CAD-Agent] 청크 전송 실패 ({i + 1}/{total}): {response.StatusCode}");
+                            SafeWriteMessage($"\n[상세]: {err}");
                             return;
                         }
 
@@ -213,8 +229,8 @@ namespace CadSllmAgent.Services
                         CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} 시도{attempt + 1} HTTP {statusCode}: {err}");
                         if (attempt == 2)
                         {
-                            ed?.WriteMessage($"\n[CAD-Agent] 청크 전송 최종 실패 ({i + 1}/{total}): {response.StatusCode}");
-                            ed?.WriteMessage($"\n[상세]: {err}");
+                            SafeWriteMessage($"\n[CAD-Agent] 청크 전송 최종 실패 ({i + 1}/{total}): {response.StatusCode}");
+                            SafeWriteMessage($"\n[상세]: {err}");
                             return;
                         }
                     }
@@ -222,13 +238,13 @@ namespace CadSllmAgent.Services
                     {
                         if (cancellationToken.IsCancellationRequested)
                         {
-                            ed?.WriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
+                            SafeWriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
                             return;
                         }
                         CadDebugLog.Error($"ApiClient chunk {i + 1}/{total} 시도{attempt + 1} 타임아웃");
                         if (attempt == 2)
                         {
-                            ed?.WriteMessage($"\n[CAD-Agent] 청크 {i + 1}/{total} 타임아웃 — 전송 중단");
+                            SafeWriteMessage($"\n[CAD-Agent] 청크 {i + 1}/{total} 타임아웃 — 전송 중단");
                             return;
                         }
                     }
@@ -236,7 +252,7 @@ namespace CadSllmAgent.Services
 
                 if (!chunkOk) return;
 
-                ed?.WriteMessage(
+                SafeWriteMessage(
                     (i < total - 1)
                         ? $"\n[CAD-Agent] 청크 {i + 1}/{total} OK — 이어서 전송…"
                         : $"\n[CAD-Agent] 마지막 청크 {total}/{total} OK. 서버가 병합·저장합니다.");
@@ -244,9 +260,13 @@ namespace CadSllmAgent.Services
 
             try
             {
-                DrawingRevisionTracker.SetDrawingContext(sessionId, computedDrawingIdC);
-                var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = sessionId };
-                AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
+                SafeTaskDispatcher.EnqueueSafeTask(() =>
+                {
+                    DrawingRevisionTracker.SetDrawingContext(sessionId, computedDrawingIdC);
+                    DrawingRevisionTracker.HookDocumentEvents(forceRehook: true);
+                    var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = sessionId };
+                    AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
+                });
             }
             catch (Exception exb)
             {
@@ -257,18 +277,34 @@ namespace CadSllmAgent.Services
                 $"SendCadDataAsync chunked OK session={sessionId} full={all.Count} " +
                 $"focus={fN} active={activeIds.Count} chunks={total} compare={dwgCompareMode}"
             );
-            ed?.WriteMessage(
+            SafeWriteMessage(
                 $"\n[CAD-Agent] 전체 {all.Count}개 엔티티 {total}회 분할 전송 완료. AI 쪽 세션: {sessionId}");
         }
 
+        public static async Task PostDebugLogAsync(string message, string drawingId = "", string sessionId = "")
+        {
+            try
+            {
+                var body = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    message,
+                    drawing_id = drawingId ?? "",
+                    session_id = sessionId ?? "",
+                }, _jsonOptions);
+                using var content = new System.Net.Http.StringContent(body, System.Text.Encoding.UTF8, "application/json");
+                await _httpClient.PostAsync("/api/v1/cad/drawings/debug/log", content);
+            }
+            catch { /* 디버그 전송 실패는 무시 */ }
+        }
+
         public static async Task<DirtyBatchResponse> SendDirtyBatchAsync(
-            string drawingId, DirtyBatch batch)
+            string drawingId, string sessionId, DirtyBatch batch)
         {
             try
             {
                 var body = new
                 {
-                    session_id    = DrawingRevisionTracker.CurrentCadSessionId,
+                    session_id    = sessionId,
                     org_id        = string.IsNullOrEmpty(PluginEntry.OrgId) ? "unknown" : PluginEntry.OrgId,
                     modified      = batch.Modified,
                     appended      = batch.Appended,
@@ -399,6 +435,20 @@ namespace CadSllmAgent.Services
             return Convert.ToHexString(hashBytes)[..32].ToLowerInvariant();
         }
 
+        private static string GetActiveDrawingIdentityPath()
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return "";
+            try
+            {
+                var filename = doc.Database?.Filename;
+                if (!string.IsNullOrWhiteSpace(filename))
+                    return filename;
+            }
+            catch { }
+            return doc.Name ?? "";
+        }
+
         internal static async Task PutToS3Async(string presignedUrl, byte[] content)
         {
             using var req = new System.Net.Http.HttpRequestMessage(
@@ -413,7 +463,6 @@ namespace CadSllmAgent.Services
         private static async Task SendCadDataSinglePostAsync(
             CadDrawingData fullDrawing, CadDrawingData? focusDrawing, string domainType, CancellationToken cancellationToken)
         {
-            var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
 
             try
             {
@@ -422,8 +471,10 @@ namespace CadSllmAgent.Services
                 var dwgCompareMode = hasFocus ? "full_with_focus" : "full_only";
 
                 var cacheSessionId = Guid.NewGuid().ToString();
-                var dwgName = AcApp.DocumentManager.MdiActiveDocument?.Name ?? "";
-                var computedDrawingId = ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, dwgName);
+                var computedDrawingId = ComputeDrawingId(
+                    PluginEntry.OrgId,
+                    PluginEntry.DeviceId,
+                    GetActiveDrawingIdentityPath());
                 var requestBody = new
                 {
                     session_id = cacheSessionId,
@@ -446,61 +497,66 @@ namespace CadSllmAgent.Services
                 string json = JsonSerializer.Serialize(requestBody, _jsonOptions);
                 var content = new StringContent(json, Encoding.UTF8, "application/json");
 
-                ed?.WriteMessage($"\n[CAD-Agent] AI 서버로 도면 데이터 전송 중... (MachineId: {PluginEntry.MachineId})");
+                SafeWriteMessage($"\n[CAD-Agent] AI 서버로 도면 데이터 전송 중... (MachineId: {PluginEntry.MachineId})");
 
                 var response = await _httpClient.PostAsync("/api/v1/cad/analyze", content, cancellationToken);
 
                 if (response.IsSuccessStatusCode)
                 {
-                    DrawingRevisionTracker.SetDrawingContext(cacheSessionId, computedDrawingId);
+                    SafeTaskDispatcher.EnqueueSafeTask(() =>
+                    {
+                        DrawingRevisionTracker.SetDrawingContext(cacheSessionId, computedDrawingId);
+                        DrawingRevisionTracker.HookDocumentEvents(forceRehook: true);
+                        try
+                        {
+                            var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = cacheSessionId };
+                            AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
+                        }
+                        catch (Exception exb)
+                        {
+                            CadDebugLog.Exception("ApiClient PostMessage CAD_ANALYZE_COMPLETE", exb);
+                        }
+                    });
+
                     CadDebugLog.Info(
                         $"SendCadDataAsync OK session={cacheSessionId} full={fullDrawing.EntityCount} " +
                         $"focus={(focusDrawing?.EntityCount ?? 0)} active={activeIds.Count} compare={dwgCompareMode}"
                     );
-                    try
-                    {
-                        var bridge = new { action = "CAD_ANALYZE_COMPLETE", session_id = cacheSessionId };
-                        AgentPalette.PostMessage(JsonSerializer.Serialize(bridge, _jsonOptions));
-                    }
-                    catch (Exception exb)
-                    {
-                        CadDebugLog.Exception("ApiClient PostMessage CAD_ANALYZE_COMPLETE", exb);
-                    }
 
                     if (focusDrawing != null && focusDrawing.EntityCount > 0)
                     {
-                        ed?.WriteMessage(
+                        SafeWriteMessage(
                             $"\n[CAD-Agent] 전송 성공 (전체 {fullDrawing.EntityCount}개 + 선택 스냅샷 {focusDrawing.EntityCount}개, 핸들 {activeIds.Count}개). "
                             + "전체 맥락과 관심 구간을 함께 분석합니다.");
                     }
                     else if (activeIds.Count > 0)
                     {
-                        ed?.WriteMessage(
+                        SafeWriteMessage(
                             $"\n[CAD-Agent] 전송 성공 (전체 도면, 선택 대상 {activeIds.Count}개). AI 분석이 시작되었습니다.");
                     }
                     else
                     {
-                        ed?.WriteMessage($"\n[CAD-Agent] 전송 성공 (전체 도면). AI 분석이 시작되었습니다.");
+                        SafeWriteMessage($"\n[CAD-Agent] 전송 성공 (전체 도면). AI 분석이 시작되었습니다.");
                     }
                 }
                 else
                 {
                     string errorDetail = await response.Content.ReadAsStringAsync();
                     CadDebugLog.Error($"ApiClient POST /cad/analyze HTTP {(int)response.StatusCode}: {errorDetail}");
-                    ed?.WriteMessage($"\n[CAD-Agent] 전송 실패: {response.StatusCode}");
-                    ed?.WriteMessage($"\n[상세 원인]: {errorDetail}");
-                    ed?.WriteMessage($"\n[CAD-Agent] 전체 기록: CADAGENTLOG 명령 (로그: {CadDebugLog.GetLogFilePath()})");
+                    SafeWriteMessage($"\n[CAD-Agent] 전송 실패: {response.StatusCode}");
+                    SafeWriteMessage($"\n[상세 원인]: {errorDetail}");
+                    SafeWriteMessage($"\n[CAD-Agent] 전체 기록: CADAGENTLOG 명령 (로그: {CadDebugLog.GetLogFilePath()})");
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                ed?.WriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
+                SafeWriteMessage("\n[CAD-Agent] 도면 분석 전송이 중단되었습니다.");
             }
             catch (Exception ex)
             {
                 CadDebugLog.Exception("ApiClient.SendCadDataAsync", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] 통신 오류: {ex.Message}");
-                ed?.WriteMessage($"\n[스택/파일] CADAGENTLOG | {ex.GetType().Name}: {ex.StackTrace}\n");
+                SafeWriteMessage($"\n[CAD-Agent] 통신 오류: {ex.Message}");
+                SafeWriteMessage($"\n[스택/파일] CADAGENTLOG | {ex.GetType().Name}: {ex.StackTrace}\n");
             }
         }
     }
@@ -512,6 +568,9 @@ namespace CadSllmAgent.Services
         public List<string> Erased       { get; set; } = new();
         public List<string> LayerAdded   { get; set; } = new();
         public List<string> LayerDeleted { get; set; } = new();
+        // 생성 시점의 drawing/session 컨텍스트 — 도면 전환 후 drain 시에도 올바른 ID 사용을 보장
+        public string DrawingId  { get; set; } = "";
+        public string SessionId  { get; set; } = "";
     }
 
     public class DirtyBatchResponse

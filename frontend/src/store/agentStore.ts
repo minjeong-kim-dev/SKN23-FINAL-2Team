@@ -14,6 +14,18 @@ export interface MessageSource {
   url?: string;
 }
 
+export interface SuggestedQuery {
+  label: string;
+  query: string;
+}
+
+export interface ResponseMeta {
+  answer_type?: string;
+  used_rag?: boolean;
+  suggested_queries?: SuggestedQuery[];
+  [key: string]: unknown;
+}
+
 export interface Message {
   id: string;
   sender: "user" | "agent" | "system";
@@ -26,6 +38,8 @@ export interface Message {
   streaming?: boolean;                 // true이면 ChatBubble이 타이핑 효과 적용
   thinkingLogs?: string[];             // 분석 과정 로그 (영구 보관용)
   thinkingTime?: number;               // 분석에 걸린 시간 (초)
+  response_meta?: ResponseMeta;        // 백엔드 response_meta (suggested_queries 등)
+  domain?: string;                     // 메시지 발신 시 도메인 ("elec" 등)
 }
 
 export interface Violation {
@@ -83,7 +97,11 @@ export interface DrawingState {
   changeMode:             DrawingChangeMode;
   dirtyCount:             number;
   deltaCount:             number;
+  deltaSize:              number;
   currentSnapshotId:      string | null;
+  currentSnapshotPath:    string | null;
+  latestDeltaPath:        string | null;
+  pendingAfterResync:     boolean;
   canReviewStaleSnapshot: boolean;
   lastError:              string | null;
 }
@@ -124,6 +142,7 @@ interface AgentState {
   setSelectedSpecIds: (ids: string[]) => void;
   setSelectedTempSpecIds: (ids: string[]) => void;
   setCadSessionId: (sessionId: string, unmappedLayers?: string[]) => void;
+  clearCadSessionId: () => void;
   setDomainMismatch: (info: DomainMismatchInfo) => void;
   clearDomainMismatch: () => void;
   clearCadUnmapped: () => void;
@@ -174,7 +193,7 @@ export const useAgentStore = create<AgentState>((set) => ({
           stepMs: payload.stepMs,
           totalMs: payload.totalMs,
         },
-        progressLogs: [...state.progressLogs, payload.message],
+        progressLogs: [...state.progressLogs, payload.message].slice(-5),
       };
     }),
   setReviewResults: (data) =>
@@ -198,6 +217,7 @@ export const useAgentStore = create<AgentState>((set) => ({
           : {}),
       },
     }),
+  clearCadSessionId: () => set({ cadEvent: null }),
   setDomainMismatch: (info) => set({ domainMismatch: info, isAnalyzing: false }),
   clearDomainMismatch: () => set({ domainMismatch: null }),
   clearCadUnmapped: () =>

@@ -375,6 +375,13 @@ class DrawingStateService:
 
         await self._assert_s3_object_exists(s3_key)
 
+        print(
+            f"[DELTA_COMMIT] drawing={drawing_id} delta_id={delta_id} s3={s3_uri} "
+            f"modified={len(changed_handles.modified)} appended={len(changed_handles.appended)} "
+            f"erased={len(changed_handles.erased)} layer_added={len(changed_handles.layer_added)} "
+            f"layer_deleted={len(changed_handles.layer_deleted)}"
+        )
+
         # delta list 추가 (RPUSH = 시간순)
         await self._redis.rpush(f"drawing:{drawing_id}:deltaPaths", s3_uri)
         await self._redis.expire(f"drawing:{drawing_id}:deltaPaths", STATUS_TTL)
@@ -407,6 +414,11 @@ class DrawingStateService:
         # 상태 결정
         dirty_count = await self._compute_dirty_count(drawing_id)
         status      = "REVIEW_REQUIRED" if dirty_count == 0 else "DIRTY"
+        print(
+            f"[DELTA_COMMIT] drawing={drawing_id} ✅ 저장 완료 "
+            f"new_delta_count={new_delta_count} new_delta_size={new_delta_size} "
+            f"dirty_count={dirty_count} status={status}"
+        )
 
         # compaction 판단 (commit 직후 threshold 초과 시 FULL_RESYNC_PENDING)
         _, compaction_reason = self._decide_next_mode(
@@ -524,9 +536,12 @@ class DrawingStateService:
         delta_paths: list[str] = await self._redis.lrange(
             f"drawing:{drawing_id}:deltaPaths", 0, -1
         )
+        snap_entity_count = len(snapshot.get("entities") or snapshot.get("elements") or [])
         if not delta_paths:
+            print(f"[MERGE] drawing={drawing_id} delta 없음 → snapshot 단독 반환 entities={snap_entity_count}")
             return snapshot
 
+        print(f"[MERGE] drawing={drawing_id} snapshot_entities={snap_entity_count} delta_count={len(delta_paths)} → merge 시작")
         deltas_raw = await asyncio.gather(
             *[self._s3.load_json(p) for p in delta_paths],
             return_exceptions=True,
@@ -534,16 +549,53 @@ class DrawingStateService:
         load_errors = [d for d in deltas_raw if isinstance(d, BaseException)]
         if load_errors:
             raise load_errors[0]
-        for d in deltas_raw:
-            if d.get("base_snapshot_id") != state.current_snapshot_id:
-                await self._redis.set(
-                    f"drawing:{drawing_id}:changeMode", "FULL_RESYNC_PENDING", ex=STATUS_TTL
-                )
-                raise ConflictError(
-                    f"Delta base_snapshot_id mismatch — FULL_RESYNC required"
-                )
 
-        return self.merge_snapshot_deltas(snapshot, list(deltas_raw))
+        # base_snapshot_id가 현재 snapshot과 다른 stale delta는 제거
+        valid_pairs = [
+            (p, d) for p, d in zip(delta_paths, deltas_raw)
+            if d.get("base_snapshot_id") == state.current_snapshot_id
+        ]
+        stale_count = len(delta_paths) - len(valid_pairs)
+        if stale_count > 0:
+            print(
+                f"[MERGE] drawing={drawing_id} ⚠ stale delta {stale_count}개 제거 "
+                f"(base_snapshot_id 불일치) valid={len(valid_pairs)}"
+            )
+            # deltaSize도 재계산 — stale 제거 후 inflate 방지 (compaction 임계치에 영향)
+            # 이미 메모리에 로드된 valid_pairs의 직렬화 크기로 근사 계산
+            import json as _json
+            recalculated_size = sum(
+                len(_json.dumps(d, ensure_ascii=False).encode()) for _, d in valid_pairs
+            )
+            pipe = self._redis.pipeline()
+            delta_paths_key = f"drawing:{drawing_id}:deltaPaths"
+            latest_delta_key = f"drawing:{drawing_id}:latestDeltaPath"
+            pipe.delete(delta_paths_key)
+            for p, _ in valid_pairs:
+                pipe.rpush(delta_paths_key, p)
+            if valid_pairs:
+                pipe.set(latest_delta_key, valid_pairs[-1][0], ex=STATUS_TTL)
+            else:
+                pipe.delete(latest_delta_key)
+            pipe.set(f"drawing:{drawing_id}:deltaCount", str(len(valid_pairs)), ex=STATUS_TTL)
+            pipe.set(f"drawing:{drawing_id}:deltaSize", str(recalculated_size), ex=STATUS_TTL)
+            await pipe.execute()
+
+        if not valid_pairs:
+            print(f"[MERGE] drawing={drawing_id} ⚠ 유효 delta 없음 → snapshot 단독 반환 entities={snap_entity_count}")
+            return snapshot
+
+        valid_deltas = [d for _, d in valid_pairs]
+        merged = self.merge_snapshot_deltas(snapshot, valid_deltas)
+        merged_entity_count = len(merged.get("entities") or merged.get("elements") or [])
+        total_modified = sum(len(d.get("modified") or []) for d in valid_deltas)
+        total_appended = sum(len(d.get("appended") or []) for d in valid_deltas)
+        total_erased   = sum(len(d.get("erased")   or []) for d in valid_deltas)
+        print(
+            f"[MERGE] drawing={drawing_id} ✅ merge 완료 result_entities={merged_entity_count} "
+            f"(modified={total_modified} appended={total_appended} erased={total_erased} across {len(valid_deltas)} deltas)"
+        )
+        return merged
 
     async def register_initial_snapshot(
         self,

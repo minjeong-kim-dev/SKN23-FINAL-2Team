@@ -8,6 +8,7 @@ Description : 도메인별 agent 실행 요청을 받고 LangGraph review workfl
 import time
 import json
 import logging
+from uuid import UUID
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel
@@ -68,6 +69,17 @@ from backend.utils.s3_manager import S3Manager as _S3Manager
 router = APIRouter()
 agent_service = AgentService()
 
+REVIEW_BLOCKING_CHANGE_MODES = {
+    "INCREMENTAL_PENDING",
+    "FULL_RESYNC_PENDING",
+    "FULL_RESYNC_RUNNING",
+}
+REVIEW_BLOCKING_STATUSES = {
+    "INCREMENTAL_PENDING",
+    "FULL_RESYNC_PENDING",
+    "FULL_RESYNC_RUNNING",
+}
+
 
 async def _load_drawing_for_review(
     drawing_id: str, session_id: str
@@ -81,30 +93,44 @@ async def _load_drawing_for_review(
         _dss = DrawingStateService(redis=get_redis_client(), s3=_s3)
         state = await _dss.get_state(drawing_id)
 
-        if state.change_mode in ("FULL_RESYNC_PENDING", "FULL_RESYNC_RUNNING"):
+        print(
+            f"[S3_LOAD] drawing_id={drawing_id} status={state.status} change_mode={state.change_mode} "
+            f"snapshot_id={state.current_snapshot_id} delta_count={state.delta_count} delta_size={state.delta_size}"
+        )
+
+        if (
+            state.change_mode in REVIEW_BLOCKING_CHANGE_MODES
+            or state.status in REVIEW_BLOCKING_STATUSES
+        ):
+            print(f"[S3_LOAD] drawing_id={drawing_id} ⛔ BLOCKED — change_mode={state.change_mode}")
+            return None, True
+
+        if state.dirty_count > 0:
+            print(f"[S3_LOAD] drawing_id={drawing_id} BLOCKED dirty_count={state.dirty_count}")
             return None, True
 
         if state.delta_count > 0:
             try:
+                print(f"[S3_LOAD] drawing_id={drawing_id} delta_count={state.delta_count} → load_merged_drawing 시작")
                 data = await _dss.load_merged_drawing(drawing_id)
+                entity_count = len(data.get("entities") or data.get("elements") or [])
+                print(f"[S3_LOAD] drawing_id={drawing_id} ✅ snapshot+delta merge 완료 entities={entity_count}")
                 return data, False
             except ConflictError:
-                logging.warning(
-                    "[agent_api] drawing_id=%s ConflictError in _load_drawing_for_review"
-                    " — FULL_RESYNC_PENDING 전환됨",
-                    drawing_id,
-                )
+                print(f"[S3_LOAD] drawing_id={drawing_id} ⚠ ConflictError — FULL_RESYNC_PENDING 전환됨")
                 return None, True
 
         if state.current_snapshot_path:
+            print(f"[S3_LOAD] drawing_id={drawing_id} delta 없음 → snapshot 단독 로드 path={state.current_snapshot_path}")
             data = await _s3.load_json(state.current_snapshot_path)
+            entity_count = len(data.get("entities") or data.get("elements") or [])
+            print(f"[S3_LOAD] drawing_id={drawing_id} ✅ snapshot 로드 완료 entities={entity_count}")
             return data, False
 
+        print(f"[S3_LOAD] drawing_id={drawing_id} ❌ snapshot_path 없음 → 로드 실패")
+
     except Exception as _e:
-        logging.warning(
-            "[agent_api] _load_drawing_for_review drawing_id=%s session_id=%s error=%s",
-            drawing_id, session_id, _e,
-        )
+        print(f"[S3_LOAD] drawing_id={drawing_id} session_id={session_id} ❌ 예외={_e}")
 
     return None, False
 
@@ -223,6 +249,14 @@ async def start_agent_review(
     auth_org_id: str = Depends(get_authenticated_org_id),
 ):
     try:
+        body.session_id = (body.session_id or "").strip()
+        if not body.session_id:
+            raise HTTPException(status_code=400, detail="session_id is required")
+        try:
+            UUID(body.session_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="session_id must be a valid UUID")
+
         _clear_review_cancel(body.session_id)
         try:
             state = await load_agent_state(db, body.session_id)
@@ -387,6 +421,8 @@ async def start_agent_review(
             job_id=job_id,
             message="에이전트 검토가 백그라운드에서 시작되었습니다."
         )
+    except HTTPException:
+        raise
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
     except Exception as exc:
@@ -467,6 +503,7 @@ async def run_agent_background_task(
             
             runtime_drawing_data = normalized_payload.get("drawing_data") or {}
             cache_key = cad_cache_id or session_id
+            _drawing_data_source = "payload" if runtime_drawing_data else "none"
 
             drawing_id_req = (drawing_id or "").strip()
             if drawing_id_req:
@@ -476,16 +513,25 @@ async def run_agent_background_task(
                         {
                             "action": "DRAWING_RESYNC",
                             "session_id": session_id,
-                            "message": "전체 재동기화 진행 중입니다. 완료 후 다시 시도해 주세요.",
+                            "message": "도면 변경사항 저장 또는 동기화가 진행 중입니다. 완료 후 다시 시도해 주세요.",
                         },
                         "ui",
                     )
                     return
                 if _loaded:
                     runtime_drawing_data = _loaded  # payload drawing_data를 최신본으로 override
+                    _drawing_data_source = "s3_snapshot_or_merge"
 
             if not runtime_drawing_data:
                 runtime_drawing_data = await cad_service.get_drawing_data(cache_key)
+                if runtime_drawing_data:
+                    _drawing_data_source = "s3_legacy_cache"
+
+            _entity_count = len(runtime_drawing_data.get("entities") or runtime_drawing_data.get("elements") or [])
+            print(
+                f"[DRAWING_LOAD] session={session_id} drawing_id={drawing_id_req or '(none)'} "
+                f"source={_drawing_data_source} entities={_entity_count}"
+            )
             if _is_review_cancelled(session_id):
                 return
                 
@@ -803,21 +849,22 @@ async def execute_agent(body: AgentExecuteRequest, db: AsyncSession = Depends(ge
         await save_agent_state(db, body.session_id, state)
         await cad_service.delete_focus_drawing(str(body.session_id))
 
+        _review_result = state.get("review_result") or {}
         return AgentExecuteResponse(
             status="success",
             message=f"{body.domain} agent graph executed successfully",
             data={
                 "session_id": body.session_id,
-                "domain": result["domain"],
-                "current_step": state["current_step"],
-                "active_object_ids": state["active_object_ids"],
-                "referenced_laws": state["review_result"]["referenced_laws"],
-                "review_result": state["review_result"],
+                "domain": result.get("domain", body.domain),
+                "current_step": state.get("current_step", ""),
+                "active_object_ids": state.get("active_object_ids", []),
+                "referenced_laws": _review_result.get("referenced_laws", []),
+                "review_result": _review_result,
                 "pending_fixes": state.get("pending_fixes", []),
                 "response_meta": state.get("response_meta")
                 or result.get("response_meta")
                 or {},
-                "received_payload": result["received_payload"],
+                "received_payload": result.get("received_payload", {}),
             },
         )
     except ValueError as exc:
@@ -953,13 +1000,34 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
                 entity_by[key] = ent
 
     fix_by_equip: dict = {}
+    fix_by_pair: dict[tuple[str, str], dict] = {}
+
+    def _index_fix_key(key: object, fix: dict) -> None:
+        key_s = str(key or "").strip()
+        if key_s:
+            fix_by_equip.setdefault(key_s, fix)
+
     for f in pending_fixes or []:
         if not isinstance(f, dict):
             continue
-        eq = f.get("equipment_id")
-        if eq is None or str(eq).strip() == "":
-            continue
-        fix_by_equip[str(eq).strip()] = f
+        eq = str(f.get("equipment_id") or "").strip()
+        vtype = str(f.get("violation_type") or "").strip()
+        if eq and vtype:
+            fix_by_pair.setdefault((eq, vtype), f)
+        _index_fix_key(eq, f)
+        _index_fix_key(f.get("handle"), f)
+        _index_fix_key(f.get("display_object_id"), f)
+        for key in f.get("related_handles") or []:
+            _index_fix_key(key, f)
+        proposed_fix = f.get("proposed_fix") or {}
+        if isinstance(proposed_fix, dict):
+            _index_fix_key(proposed_fix.get("target_handle"), f)
+            for key in proposed_fix.get("target_handles") or []:
+                _index_fix_key(key, f)
+            for key in proposed_fix.get("related_handles") or []:
+                _index_fix_key(key, f)
+            for key in proposed_fix.get("symbol_cluster_handles") or []:
+                _index_fix_key(key, f)
 
     domain_type = (state.get("session_meta") or {}).get("domain_type")
     org_for_role = state.get("org_id")
@@ -977,7 +1045,8 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         if not isinstance(v, dict):
             continue
         obj_id = str(v.get("object_id", "") or "").strip()
-        fix = fix_by_equip.get(obj_id) or {}
+        vtype = str(v.get("violation_type", "") or "").strip()
+        fix = fix_by_pair.get((obj_id, vtype)) or fix_by_equip.get(obj_id) or {}
         ent = _resolve_entity_for_violation(v, fix, entities, entity_by)
 
         if (
@@ -1040,6 +1109,10 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
 
         # bbox: C# RevCloud/ZoomToEntity 양쪽 모두 null이면 완전히 무기능 → 반드시 채움
         _bbox = _bbox_from_entity(ent)
+        if _bbox is None and fix:
+            stored = (fix.get("proposed_fix") or {}).get("_entity_bbox")
+            if isinstance(stored, dict) and all(k in stored for k in ("x1", "y1", "x2", "y2")):
+                _bbox = stored
 
         annotated_entities.append({
             "handle": _handle,
@@ -1146,7 +1219,7 @@ def _to_autofix(action: str, proposed: dict) -> dict | None:
     if a == "REPLACE_MATERIAL":
         return {"type": "ATTRIBUTE", "attribute_tag": "MATERIAL", "new_value": str(proposed.get("required_material", ""))}
     if a == "DELETE":
-        return {"type": "DELETE"}
+        return {"type": "DELETE", "modification_tier": 4}
     if a == "LAYER":
         return {"type": "LAYER", "new_layer": str(proposed.get("new_layer", ""))}
     if a in ("SCALE", "RESIZE"):

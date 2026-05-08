@@ -19,14 +19,19 @@ Modification History :
 import asyncio
 import json
 import logging
+import math
 import re as _re
+import time
+from collections import Counter
 from typing import Dict, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from backend.core.config import settings
+from backend.core.database import SessionLocal
 # from sqlalchemy.orm import Session (제거)
 
 from backend.services.agents.pipe.sub.query import QueryAgent
-from backend.services.agents.pipe.sub.review.parser import ParserAgent
+from backend.services.agents.pipe.sub.review.parser import ParserAgent, TextAttributeExtractor
 from backend.services.agents.pipe.sub.review.compliance import ComplianceAgent
 from backend.services.agents.pipe.sub.review.report import ReportAgent
 from backend.services.agents.pipe.sub.review.revision import RevisionAgent
@@ -36,9 +41,14 @@ from backend.services.agents.pipe.sub.geometry import GeometryPreprocessor
 from backend.services.agents.pipe.sub.deterministic_checker import run_deterministic_checks
 from backend.services.agents.pipe.sub.drawing_qa_checker import run_drawing_qa_checks
 from backend.services.cad_progress import emit_pipeline_step
+from backend.services import llm_service
 
 
 _GAS_LAYER_RE = _re.compile(r"GAS|가스", _re.IGNORECASE)
+_PIPE_SYMBOL_LAYER_RE = _re.compile(
+    r"GAS|PIPE|PIPING|배관|급수|급탕|배수|위생|소화|SPRINK|CWS|HWS|FIRE|^P[-_]|^M[-_]",
+    _re.IGNORECASE,
+)
 
 
 def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -> None:
@@ -70,12 +80,424 @@ def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -
             el["material"] = "GAS"
 
 
+_PIPE_TEXT_RAW = frozenset({"TEXT", "MTEXT", "MLEADER"})
+_PIPE_LINE_RAW = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
+_PIPE_SYMBOL_RAW = _PIPE_LINE_RAW | frozenset({"CIRCLE", "ELLIPSE"})
+_GENERIC_LAYER_RE = _re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", _re.IGNORECASE)
+_PIPE_LABEL_RE = _re.compile(
+    r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*A?)$|"
+    r"레듀샤|휴즈콕|밸브|VALVE|COCK|REDUCER",
+    _re.IGNORECASE,
+)
+_TITLE_TEXT_RE = _re.compile(
+    r"평면도|도면|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
+    _re.IGNORECASE,
+)
+
+
+_TITLE_TEXT_FALLBACK_RE = _re.compile(
+    r"평면도|도면명|도면번호|축척|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
+    _re.IGNORECASE,
+)
+
+
+_USER_SYMBOL_CLUSTER_PAD_MM = 35.0
+_USER_SYMBOL_CLUSTER_MAX_MM = 1400.0
+_USER_SYMBOL_MEMBER_MAX_MM = 1200.0
+_USER_SYMBOL_LINE_MEMBER_MAX_MM = 300.0
+
+
+def _xy(point: dict | None) -> tuple[float, float] | None:
+    if not isinstance(point, dict) or "x" not in point or "y" not in point:
+        return None
+    try:
+        return float(point["x"]), float(point["y"])
+    except (TypeError, ValueError):
+        return None
+
+
+def _element_position(el: dict) -> tuple[float, float] | None:
+    for key in ("position", "insert_point", "center", "start"):
+        p = _xy(el.get(key))
+        if p:
+            return p
+    bbox = el.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            return (
+                (float(bbox["x1"]) + float(bbox["x2"])) / 2.0,
+                (float(bbox["y1"]) + float(bbox["y2"])) / 2.0,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+    return None
+
+
+def _point_to_segment_distance(
+    point: tuple[float, float],
+    a: tuple[float, float] | None,
+    b: tuple[float, float] | None,
+) -> float:
+    if not a or not b:
+        return math.inf
+    ax, ay = a
+    bx, by = b
+    px, py = point
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _distance_to_pipe_line(point: tuple[float, float], el: dict) -> float:
+    vertices = el.get("vertices") or el.get("fit_points") or []
+    pts = [_xy(v) for v in vertices if isinstance(v, dict)]
+    pts = [p for p in pts if p]
+    if len(pts) >= 2:
+        return min(_point_to_segment_distance(point, pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+    return _point_to_segment_distance(point, _xy(el.get("start")), _xy(el.get("end")))
+
+
+def _symbol_line_length_mm(el: dict, unit_factor: float) -> float:
+    try:
+        value = el.get("length")
+        if value is not None:
+            return float(value) * unit_factor
+    except (TypeError, ValueError):
+        pass
+    s = _xy(el.get("start"))
+    e = _xy(el.get("end"))
+    if s and e:
+        return math.hypot(e[0] - s[0], e[1] - s[1]) * unit_factor
+    bbox = _element_bbox(el)
+    if bbox:
+        return _bbox_max_dim_mm(bbox, unit_factor)
+    return 0.0
+
+
+def _polyline_symbol_like(el: dict, unit_factor: float) -> bool:
+    raw = str(el.get("raw_type") or "").upper()
+    if raw not in {"POLYLINE", "LWPOLYLINE"}:
+        return False
+    if bool(el.get("is_closed")):
+        return True
+    try:
+        if float(el.get("area") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    vertices = el.get("vertices") or []
+    if len(vertices) < 4:
+        return False
+    bbox = el.get("bbox") or {}
+    try:
+        if "x1" in bbox:
+            w = abs(float(bbox["x2"]) - float(bbox["x1"])) * unit_factor
+            h = abs(float(bbox["y2"]) - float(bbox["y1"])) * unit_factor
+        elif "min_x" in bbox:
+            w = abs(float(bbox["max_x"]) - float(bbox["min_x"])) * unit_factor
+            h = abs(float(bbox["max_y"]) - float(bbox["min_y"])) * unit_factor
+        else:
+            pts = [_xy(v) for v in vertices if isinstance(v, dict)]
+            pts = [p for p in pts if p]
+            if len(pts) < 4:
+                return False
+            w = (max(p[0] for p in pts) - min(p[0] for p in pts)) * unit_factor
+            h = (max(p[1] for p in pts) - min(p[1] for p in pts)) * unit_factor
+    except (KeyError, TypeError, ValueError):
+        return False
+    if min(w, h) < 20.0:
+        return False
+    return max(w, h) / max(min(w, h), 1e-9) < 8.0
+
+
+def _bbox_from_points(points: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
+    pts = [p for p in points if p is not None]
+    if not pts:
+        return None
+    return (
+        min(p[0] for p in pts),
+        min(p[1] for p in pts),
+        max(p[0] for p in pts),
+        max(p[1] for p in pts),
+    )
+
+
+def _element_bbox(el: dict) -> tuple[float, float, float, float] | None:
+    bbox = el.get("bbox")
+    if isinstance(bbox, dict):
+        try:
+            if "x1" in bbox:
+                return float(bbox["x1"]), float(bbox["y1"]), float(bbox["x2"]), float(bbox["y2"])
+            if "min_x" in bbox:
+                return float(bbox["min_x"]), float(bbox["min_y"]), float(bbox["max_x"]), float(bbox["max_y"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    raw = str(el.get("raw_type") or "").upper()
+    if raw in {"LINE", "ARC"}:
+        return _bbox_from_points([p for p in (_xy(el.get("start")), _xy(el.get("end"))) if p])
+    if raw in {"POLYLINE", "LWPOLYLINE", "SPLINE"}:
+        pts = [
+            p for p in (_xy(v) for v in (el.get("vertices") or el.get("fit_points") or []) if isinstance(v, dict))
+            if p
+        ]
+        return _bbox_from_points(pts)
+    if raw in {"CIRCLE", "ELLIPSE"}:
+        center = _xy(el.get("center")) or _element_position(el)
+        try:
+            r = float(el.get("radius") or 0)
+        except (TypeError, ValueError):
+            r = 0.0
+        if center and r > 0:
+            return center[0] - r, center[1] - r, center[0] + r, center[1] + r
+
+    p = _element_position(el)
+    if p:
+        return p[0], p[1], p[0], p[1]
+    return None
+
+
+def _bbox_merge(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
+
+
+def _bbox_near(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    pad: float,
+) -> bool:
+    return not (
+        a[2] + pad < b[0]
+        or b[2] + pad < a[0]
+        or a[3] + pad < b[1]
+        or b[3] + pad < a[1]
+    )
+
+
+def _bbox_max_dim_mm(bbox: tuple[float, float, float, float], unit_factor: float) -> float:
+    return max(abs(bbox[2] - bbox[0]), abs(bbox[3] - bbox[1])) * unit_factor
+
+
+def _is_user_drawn_symbol_candidate(el: dict, unit_factor: float) -> bool:
+    raw = str(el.get("raw_type") or "").upper()
+    if raw not in _PIPE_SYMBOL_RAW or not el.get("handle"):
+        return False
+    # Nearby pipe text can promote compact fitting/valve glyph pieces to MEP;
+    # they still should not become pipe-run centerlines.
+    if str(el.get("layer_role") or "").lower() in {"arch", "aux"}:
+        return False
+
+    bbox = _element_bbox(el)
+    if not bbox:
+        return False
+    max_dim = _bbox_max_dim_mm(bbox, unit_factor)
+    if max_dim > _USER_SYMBOL_MEMBER_MAX_MM:
+        return False
+
+    layer = str(el.get("layer") or "").strip()
+    line_like = raw in {"LINE", "ARC", "SPLINE"}
+    if line_like and _symbol_line_length_mm(el, unit_factor) > _USER_SYMBOL_LINE_MEMBER_MAX_MM:
+        return False
+
+    if _GENERIC_LAYER_RE.match(layer):
+        return True
+    if raw in {"CIRCLE", "ELLIPSE"}:
+        return True
+    if _polyline_symbol_like(el, unit_factor):
+        return True
+    if raw in {"LINE", "ARC", "SPLINE"}:
+        role = str(el.get("layer_role") or "").lower()
+        layer = str(el.get("layer") or "")
+        return bool(role == "mep" or el.get("flag_for_piping_agent") or _PIPE_SYMBOL_LAYER_RE.search(layer))
+    return str(el.get("source_attributes") or "").lower() == "text_extracted"
+
+
+def _symbol_line_angle_bin(el: dict) -> int | None:
+    s = _xy(el.get("start"))
+    e = _xy(el.get("end"))
+    if not s or not e:
+        return None
+    angle = (math.degrees(math.atan2(e[1] - s[1], e[0] - s[0])) + 180.0) % 180.0
+    return int((angle + 22.5) // 45.0) % 4
+
+
+def _line_only_symbol_cluster_like(elements: list[dict]) -> bool:
+    if len(elements) < 3:
+        return False
+    raw_types = {str(el.get("raw_type") or "").upper() for el in elements}
+    if not raw_types.issubset({"LINE", "ARC", "SPLINE"}):
+        return False
+    if raw_types & {"ARC", "SPLINE"}:
+        return True
+    angle_bins = {
+        bin_value
+        for el in elements
+        for bin_value in [_symbol_line_angle_bin(el)]
+        if bin_value is not None
+    }
+    return len(angle_bins) >= 2
+
+
+def _mark_user_drawn_pipe_symbols(elements: list[dict], unit_factor: float) -> int:
+    """Mark compact user-drawn pipe symbols before topology building.
+
+    Some projects draw valve/meter symbols as loose LINE/POLYLINE/CIRCLE pieces
+    on layers such as L2/L6 instead of using INSERT blocks. Keep line-only
+    symbol fragments available for endpoint QA, while excluding closed/non-line
+    glyphs from pipe-run continuity topology.
+    """
+    candidates: list[tuple[dict, tuple[float, float, float, float]]] = []
+    for el in elements or []:
+        if not isinstance(el, dict) or el.get("exclude_from_pipe_topology"):
+            continue
+        if not _is_user_drawn_symbol_candidate(el, unit_factor):
+            continue
+        bbox = _element_bbox(el)
+        if bbox:
+            candidates.append((el, bbox))
+
+    if not candidates:
+        return 0
+
+    pad = _USER_SYMBOL_CLUSTER_PAD_MM / max(unit_factor, 1e-9)
+    seen: set[int] = set()
+    marked = 0
+    for i in range(len(candidates)):
+        if i in seen:
+            continue
+        stack = [i]
+        seen.add(i)
+        comp: list[int] = []
+        cluster_bbox = candidates[i][1]
+        while stack:
+            idx = stack.pop()
+            comp.append(idx)
+            cluster_bbox = _bbox_merge(cluster_bbox, candidates[idx][1])
+            for j, (_, other_bbox) in enumerate(candidates):
+                if j in seen:
+                    continue
+                if _bbox_near(candidates[idx][1], other_bbox, pad):
+                    seen.add(j)
+                    stack.append(j)
+
+        max_dim = _bbox_max_dim_mm(cluster_bbox, unit_factor)
+        if max_dim > _USER_SYMBOL_CLUSTER_MAX_MM:
+            continue
+
+        comp_elements = [candidates[idx][0] for idx in comp]
+        has_shape = any(
+            str(el.get("raw_type") or "").upper() in {"CIRCLE", "ELLIPSE"}
+            or _polyline_symbol_like(el, unit_factor)
+            for el in comp_elements
+        )
+        if len(comp_elements) < 2 and not has_shape:
+            continue
+        line_only_symbol = _line_only_symbol_cluster_like(comp_elements)
+        if not has_shape and not line_only_symbol:
+            continue
+
+        group_id = f"user_pipe_symbol:{marked + 1}"
+        for el in comp_elements:
+            el["geometry_role"] = "pipe_symbol"
+            el["connectivity_role"] = "symbol_fragment" if line_only_symbol and not has_shape else "symbol"
+            if has_shape:
+                el["exclude_from_pipe_topology"] = True
+            el["symbol_group_id"] = group_id
+            el["symbol_detection_reason"] = "compact_user_drawn_layer_symbol"
+            marked += 1
+
+    return marked
+
+
+def _enrich_nearby_pipe_lines_from_text(elements: list[dict], unit_factor: float) -> int:
+    """Propagate nearby TEXT/MTEXT/MLEADER pipe labels to line-like pipe elements."""
+    if not elements:
+        return 0
+    line_like = [
+        e for e in elements
+        if str(e.get("raw_type") or "").upper() in _PIPE_LINE_RAW
+        and e.get("handle")
+        and str(e.get("layer_role") or "").lower() not in {"arch", "aux"}
+        and not (
+            _GENERIC_LAYER_RE.match(str(e.get("layer") or "").strip())
+            and _polyline_symbol_like(e, unit_factor)
+            and not e.get("flag_for_piping_agent")
+        )
+    ]
+    if not line_like:
+        return 0
+
+    near_tol = max(250.0 / max(unit_factor, 1e-9), 80.0)
+    enriched = 0
+    for ann in elements:
+        if str(ann.get("raw_type") or "").upper() not in _PIPE_TEXT_RAW:
+            continue
+        text = str(ann.get("text") or ann.get("content") or "").strip()
+        if not text or (
+            len(text) > 8
+            and (_TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text))
+        ):
+            continue
+        extracted = TextAttributeExtractor.extract_from_text(text)
+        if not extracted and not _PIPE_LABEL_RE.search(text):
+            continue
+        if _re.search(r"^(?:G|GAS)\b|가스", text, _re.IGNORECASE):
+            extracted = {**extracted, "material": "GAS"}
+        if not extracted:
+            continue
+        pos = _element_position(ann)
+        if not pos:
+            continue
+        best = min(
+            ((_distance_to_pipe_line(pos, line), line) for line in line_like),
+            key=lambda item: item[0],
+            default=(math.inf, None),
+        )
+        dist, target = best
+        if not target or dist > near_tol:
+            continue
+        before = dict(target)
+        TextAttributeExtractor.enrich_element(target, extracted)
+        if target != before:
+            enriched += 1
+    return enriched
+
+
 _DOMAIN_RAG: dict[str, str] = {
     "GAS":   "가스 배관 안전규정 KGS 가스누설차단기 밸브 이격거리 설치위치 기준",
     "WATER": "급수 급탕 배관 이격거리 직경 재질 기준 규정",
     "FIRE":  "소화 스프링클러 배관 이격거리 헤드 간격 기준 규정",
     "HVAC":  "냉난방 공조 덕트 배관 이격거리 설치 기준 규정",
 }
+_PIPE_DOMAIN_CODES = frozenset(_DOMAIN_RAG.keys())
+_PIPE_CORE_RAG_QUERIES: tuple[str, ...] = (
+    "배관 도면검토 기준 관경 재질 압력 기울기 행거 지지 간격 밸브 접근성 관통부 방화 충전 이격거리",
+    "배관 CAD 설계도서 품질검토 끊김 연결불량 중복배관 고립배관 충돌 간섭 표기 누락 기준",
+)
+_PIPE_MAX_RAG_QUERIES = 8
+_PIPE_RAG_LIMIT_PER_QUERY = 6
+_PIPE_MAX_RAG_RESULTS = 18
+_PIPE_RAG_MAX_CONCURRENT = 4
+
+
+def _pipe_rag_max_concurrent() -> int:
+    setting_name = (
+        "PIPE_RAG_SSH_MAX_CONCURRENT"
+        if getattr(settings, "USE_SSH_TUNNEL", False)
+        else "PIPE_RAG_MAX_CONCURRENT"
+    )
+    try:
+        return max(1, int(getattr(settings, setting_name, _PIPE_RAG_MAX_CONCURRENT)))
+    except (TypeError, ValueError):
+        return _PIPE_RAG_MAX_CONCURRENT
+
+
 _DOMAIN_LAYER_RE = _re.compile(
     r"GAS|가스|FIRE|소화|SPRINK|CWS|HWS|급수|급탕|HVAC|냉난방", _re.IGNORECASE
 )
@@ -83,25 +505,6 @@ _DOMAIN_LAYER_RE = _re.compile(
 _FIRE_LAYER_WH_RE = _re.compile(r"FIRE|SP[-_]|소화|SPRINK", _re.IGNORECASE)
 _WATER_LAYER_WH_RE = _re.compile(r"CWS|HWS|급수|급탕|WATER", _re.IGNORECASE)
 _HVAC_LAYER_WH_RE  = _re.compile(r"HVAC|냉난방|공조|DUCT", _re.IGNORECASE)
-
-# drawing_title 키워드 → 도메인 매핑
-_TITLE_DOMAIN_MAP: list[tuple[_re.Pattern, str]] = [
-    (_re.compile(r"가스|GAS",            _re.IGNORECASE), "GAS"),
-    (_re.compile(r"소화|스프링클러|FIRE|SPRINK", _re.IGNORECASE), "FIRE"),
-    (_re.compile(r"급수|급탕|WATER|CWS|HWS",   _re.IGNORECASE), "WATER"),
-    (_re.compile(r"냉난방|공조|HVAC|덕트|DUCT",  _re.IGNORECASE), "HVAC"),
-]
-
-
-def _domain_from_title(drawing_title: str | None) -> str | None:
-    """도면 제목(사용자 입력)에서 도메인 코드 추출."""
-    if not drawing_title:
-        return None
-    for pattern, domain in _TITLE_DOMAIN_MAP:
-        if pattern.search(drawing_title):
-            return domain
-    return None
-
 
 def _extract_tex_keywords(elements: list[dict]) -> list[str]:
     """TEX 레이어 TEXT 엔티티에서 장비명·규격 키워드 추출 (상위 8개)."""
@@ -118,8 +521,148 @@ def _extract_tex_keywords(elements: list[dict]) -> list[str]:
                 break
     return keywords
 
+
+def _pipe_domain_evidence(elements: list[dict]) -> dict:
+    """Compact drawing evidence for LLM domain classification and debug metadata."""
+    layer_counts: Counter[str] = Counter()
+    material_counts: Counter[str] = Counter()
+    raw_type_counts: Counter[str] = Counter()
+    block_counts: Counter[str] = Counter()
+    text_samples: list[str] = []
+    seen_text: set[str] = set()
+
+    for el in elements or []:
+        layer = str(el.get("layer") or "").strip()
+        if layer:
+            layer_counts[layer] += 1
+        material = str(el.get("material") or "").strip().upper()
+        if material and material != "UNKNOWN":
+            material_counts[material] += 1
+        raw = str(el.get("raw_type") or el.get("type") or "").strip().upper()
+        if raw:
+            raw_type_counts[raw] += 1
+        block = str(el.get("name") or el.get("block_name") or "").strip()
+        if block:
+            block_counts[block] += 1
+        text = str(el.get("text") or el.get("content") or "").strip()
+        if text and text not in seen_text and len(text) <= 80 and len(text_samples) < 10:
+            seen_text.add(text)
+            text_samples.append(text)
+
+    return {
+        "layers": [name for name, _ in layer_counts.most_common(12)],
+        "materials": [name for name, _ in material_counts.most_common(8)],
+        "raw_types": [name for name, _ in raw_type_counts.most_common(8)],
+        "blocks": [name for name, _ in block_counts.most_common(8)],
+        "text_samples": text_samples,
+    }
+
+
+def _normalize_pipe_domain_codes(values: object) -> list[str]:
+    if isinstance(values, str):
+        raw_values = [values]
+    elif isinstance(values, list):
+        raw_values = values
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for value in raw_values:
+        code = str(value or "").strip().upper()
+        if code in _PIPE_DOMAIN_CODES and code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
+
+
+async def _classify_pipe_domain_hint_llm(
+    *,
+    domain_hint: str | None,
+    drawing_title: str | None,
+    tex_keywords: list[str] | None,
+    evidence: dict | None = None,
+) -> list[str]:
+    """Classify natural-language drawing metadata into pipe subdomain codes."""
+    exact = _normalize_pipe_domain_codes(domain_hint)
+    if exact:
+        return exact
+
+    hint = str(domain_hint or "").strip()
+    title = str(drawing_title or "").strip()
+    tex = [str(x).strip() for x in (tex_keywords or []) if str(x or "").strip()][:8]
+    ev = evidence or {}
+    if not hint and not title and not tex and not any(ev.values()):
+        return []
+
+    try:
+        result = await asyncio.wait_for(
+            llm_service.generate_answer(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You classify Korean/English CAD drawing metadata for a piping review agent. "
+                            "Return only JSON with fields domains and reason. "
+                            "domains must be an array using only these codes: GAS, WATER, FIRE, HVAC. "
+                            "Use multiple codes only when the metadata clearly contains multiple piping systems. "
+                            "Return an empty domains array when the metadata is too generic or not about piping."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                        {
+                            "domain_hint": hint,
+                            "drawing_title": title,
+                            "tex_keywords": tex,
+                            "drawing_evidence": ev,
+                        },
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.0,
+            ),
+            timeout=12.0,
+        )
+    except Exception as exc:
+        logging.debug("[WorkflowHandler] pipe domain LLM classification failed: %s", exc)
+        return []
+
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(result, dict):
+        return []
+    domains = _normalize_pipe_domain_codes(result.get("domains"))
+    if domains:
+        logging.info("[WorkflowHandler] pipe domain LLM classification=%s", domains)
+    return domains
+
 # confidence 임계값 — violations 분리 기준
 _CONFIDENCE_THRESHOLD = 0.7
+
+_PIPE_FALLBACK_SPEC = """\
+[배관 도면검토 내장 fallback 기준]
+주의: 이 문맥은 RAG 시방/법규 검색이 0건일 때만 사용하는 보수적 기본 점검 기준입니다.
+공식 법규 원문을 대체하지 않으며, reference_rule에는 "배관 기본 검토 기준(내장 fallback)"으로 표시하십시오.
+
+1. 배관 객체 식별
+- 배관, 밸브, 계량기, 펌프, 탱크, 행거, 관통부, 보온재, 가스·급수·급탕·소화·공조 관련 객체만 검토 대상으로 삼습니다.
+- 건축 벽체, 치수선, 문자표제, 해치, 범례, 일반 보조선은 배관 위반 대상으로 직접 지정하지 않습니다.
+
+2. 안전·시공성 기본 점검
+- 배관은 끊김, 고립 세그먼트, 연결 불일치, 중복 위치, 과도한 충돌 없이 연속성이 유지되어야 합니다.
+- 밸브·차단장치·계량기 주변은 접근·점검 가능한 위치여야 하며, 임의 삭제 또는 위험 수정은 제안 레이어/수동 확인 대상으로 분류합니다.
+- 관통부, 방화구획, 벽체 인접부는 충전·이격·간섭 여부를 보수적으로 점검합니다.
+
+3. 수치 근거
+- 도면에 관경, 기울기, 압력, 재질, 행거 간격, 보온 두께 같은 수치가 명확히 있는 경우에만 수치 위반을 생성합니다.
+- 수치 근거가 없거나 대상 객체가 불명확하면 confidence_score를 낮추거나 MANUAL_REVIEW로 제안합니다.
+"""
 
 
 async def _emit_review_progress(context: dict, stage: str, message: str) -> None:
@@ -146,14 +689,14 @@ async def _emit_review_progress(context: dict, stage: str, message: str) -> None
 def _build_domain_rag_queries(
     elements: list[dict],
     domain_hint: str | None = None,
-    drawing_title: str | None = None,
     tex_keywords: list[str] | None = None,
+    classified_domains: list[str] | None = None,
 ) -> list[str]:
-    """멀티쿼리: domain_hint + drawing_title + TEX 키워드 + elements 레이어/재질로 도메인 감지.
+    """멀티쿼리: LLM 분류 domain + TEX 키워드 + elements 레이어/재질로 도메인 감지.
 
     우선순위:
-    1. domain_hint (타이틀 블록 자동 추출)
-    2. drawing_title (사용자 입력 도면명)
+    1. classified_domains (domain_hint/drawing_title/TEX 메타데이터 LLM 분류)
+    2. 정규화된 domain_hint 코드
     3. TEX 레이어 장비명·규격 키워드
     4. elements material / layer 패턴
     """
@@ -165,22 +708,17 @@ def _build_domain_rag_queries(
             seen.add(q)
             queries.append(q)
 
-    # 1순위: domain_hint (타이틀 블록 자동 추출)
-    if domain_hint and domain_hint.upper() in _DOMAIN_RAG:
-        _add(_DOMAIN_RAG[domain_hint.upper()])
+    # 1순위: 자연어 메타데이터는 LLM 분류 결과만 사용한다.
+    for domain in _normalize_pipe_domain_codes(classified_domains):
+        _add(_DOMAIN_RAG[domain])
 
-    # 2순위: drawing_title (사용자 입력 도면명 — "1층 가스 배관 평면도" 등)
-    title_domain = _domain_from_title(drawing_title)
-    if title_domain:
-        _add(_DOMAIN_RAG[title_domain])
+    # 2순위: 이미 정규화된 enum 코드만 직접 수용한다.
+    for domain in _normalize_pipe_domain_codes(domain_hint):
+        _add(_DOMAIN_RAG[domain])
 
     # 3순위: TEX 레이어 장비명·규격 → 도메인 특화 쿼리 보강
     if tex_keywords:
         tex_str = " ".join(tex_keywords[:5])
-        # TEX 텍스트 자체도 도메인 판별에 활용
-        for pattern, domain in _TITLE_DOMAIN_MAP:
-            if pattern.search(tex_str):
-                _add(_DOMAIN_RAG[domain])
         # TEX 키워드를 쿼리에 직접 포함 (구체적인 장비 규정 검색)
         _add(f"배관 설비 법규 설치기준 규정 {tex_str}")
 
@@ -198,11 +736,229 @@ def _build_domain_rag_queries(
     if _HVAC_LAYER_WH_RE.search(layer_str):
         _add(_DOMAIN_RAG["HVAC"])
 
-    # 감지된 도메인 없음 → 기존 단일 쿼리 폴백
-    if not queries:
+    # 배관 전수 검토 공통 기준은 항상 포함해 도메인 분류 누락 시 recall을 보강한다.
+    for query in _PIPE_CORE_RAG_QUERIES:
+        _add(query)
+
+    if len(queries) < _PIPE_MAX_RAG_QUERIES:
         _add(_build_rag_query(elements))
 
-    return queries
+    return queries[:_PIPE_MAX_RAG_QUERIES]
+
+
+def _rag_result_key(row: dict) -> tuple:
+    """Return a stable key for RAG dedupe without dropping same-prefix clauses."""
+    source = str(row.get("source") or "")
+    doc_id = row.get("document_id")
+    chunk_index = row.get("chunk_index")
+    section_id = row.get("section_id")
+    if doc_id is not None or chunk_index is not None or section_id:
+        return ("chunk", source, str(doc_id or ""), str(chunk_index or ""), str(section_id or ""))
+    content = " ".join(str(row.get("content") or "").split())
+    return ("content", content[:500])
+
+
+def _merge_rag_batches(rag_batches: list) -> list[dict]:
+    """Merge multi-query RAG results, boosting repeated and uploaded-spec chunks."""
+    merged: dict[tuple, dict] = {}
+    first_order: dict[tuple, int] = {}
+    order = 0
+    for query_idx, batch in enumerate(rag_batches or []):
+        if isinstance(batch, Exception):
+            logging.warning("[WorkflowHandler] RAG query failed: %s", batch)
+            continue
+        for row in batch or []:
+            if not isinstance(row, dict) or not row.get("content"):
+                continue
+            key = _rag_result_key(row)
+            if key not in merged:
+                item = dict(row)
+                item["_rag_hit_count"] = 0
+                item["_rag_query_indices"] = []
+                merged[key] = item
+                first_order[key] = order
+                order += 1
+            item = merged[key]
+            row_hit_count = int(row.get("_rag_hit_count") or 1)
+            item["_rag_hit_count"] = int(item.get("_rag_hit_count") or 0) + row_hit_count
+            item.setdefault("_rag_query_indices", []).extend(row.get("_rag_query_indices") or [query_idx])
+
+    def _score(item: dict, key: tuple) -> tuple:
+        source_boost = 1 if str(item.get("source") or "") == "temp" else 0
+        hit_count = int(item.get("_rag_hit_count") or 0)
+        return (-source_boost, -hit_count, first_order.get(key, 10_000))
+
+    return [
+        item
+        for key, item in sorted(merged.items(), key=lambda kv: _score(kv[1], kv[0]))
+    ][: _PIPE_MAX_RAG_RESULTS]
+
+
+def _rag_doc_key(row: dict) -> str:
+    return str(row.get("document_id") or row.get("doc_name") or "").strip()
+
+
+def _rag_doc_summaries(rag_results: list[dict]) -> list[dict]:
+    docs: dict[str, dict] = {}
+    for row in rag_results or []:
+        if not isinstance(row, dict):
+            continue
+        key = _rag_doc_key(row)
+        if not key:
+            continue
+        doc = docs.setdefault(
+            key,
+            {
+                "document_id": str(row.get("document_id") or ""),
+                "doc_name": str(row.get("doc_name") or ""),
+                "source": str(row.get("source") or ""),
+                "domain": str(row.get("domain") or ""),
+                "category": str(row.get("category") or ""),
+                "sections": [],
+                "hit_count": 0,
+                "content_preview": "",
+            },
+        )
+        section = str(row.get("section_id") or "")
+        if section and section not in doc["sections"]:
+            doc["sections"].append(section)
+        doc["hit_count"] += int(row.get("_rag_hit_count") or 1)
+        if not doc["content_preview"]:
+            doc["content_preview"] = str(row.get("content") or "")[:350]
+    return list(docs.values())[:10]
+
+
+async def _assess_rag_documents_llm(
+    *,
+    rag_results: list[dict],
+    drawing_title: str | None,
+    domain_hint: str | None,
+    classified_domains: list[str],
+    domain_evidence: dict,
+) -> dict:
+    """Ask the LLM whether retrieved documents fit this pipe drawing."""
+    docs = _rag_doc_summaries(rag_results)
+    if not docs:
+        return {"documents": [], "missing_queries": []}
+
+    try:
+        result = await asyncio.wait_for(
+            llm_service.generate_answer(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You evaluate whether retrieved regulation/spec documents are suitable for a CAD piping drawing review. "
+                            "Return JSON only. For each document, provide document_id, doc_name, suitability_score from 0 to 1, "
+                            "and a short Korean reason. Also provide missing_queries: up to 3 Korean RAG queries for important "
+                            "laws/specs likely missing for this drawing. Do not invent exact law article numbers."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "drawing_title": drawing_title or "",
+                                "domain_hint": domain_hint or "",
+                                "classified_domains": classified_domains,
+                                "drawing_evidence": domain_evidence,
+                                "retrieved_documents": docs,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.0,
+            ),
+            timeout=15.0,
+        )
+    except Exception as exc:
+        logging.debug("[WorkflowHandler] RAG document suitability LLM failed: %s", exc)
+        return {"documents": [], "missing_queries": []}
+
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except json.JSONDecodeError:
+            return {"documents": [], "missing_queries": []}
+    if not isinstance(result, dict):
+        return {"documents": [], "missing_queries": []}
+
+    docs_out = result.get("documents") if isinstance(result.get("documents"), list) else []
+    queries = result.get("missing_queries") if isinstance(result.get("missing_queries"), list) else []
+    safe_queries = [str(q).strip() for q in queries if str(q or "").strip()][:3]
+    return {"documents": docs_out[:10], "missing_queries": safe_queries}
+
+
+def _apply_rag_doc_assessment(rag_results: list[dict], assessment: dict) -> list[dict]:
+    docs = assessment.get("documents") if isinstance(assessment, dict) else []
+    score_by_key: dict[str, tuple[float, str]] = {}
+    for doc in docs or []:
+        if not isinstance(doc, dict):
+            continue
+        keys = [
+            str(doc.get("document_id") or "").strip(),
+            str(doc.get("doc_name") or "").strip(),
+        ]
+        try:
+            score = max(0.0, min(1.0, float(doc.get("suitability_score"))))
+        except (TypeError, ValueError):
+            continue
+        reason = str(doc.get("reason") or "")
+        for key in keys:
+            if key:
+                score_by_key[key] = (score, reason)
+
+    out: list[dict] = []
+    for row in rag_results or []:
+        item = dict(row)
+        key = _rag_doc_key(item)
+        score, reason = score_by_key.get(key, (0.55, "문서 적합도 미판정"))
+        item["_doc_suitability_score"] = score
+        item["_doc_suitability_reason"] = reason
+        out.append(item)
+
+    def _score(item: dict) -> tuple:
+        source_boost = 1 if str(item.get("source") or "") == "temp" else 0
+        suitability = float(item.get("_doc_suitability_score") or 0.5)
+        hit_count = int(item.get("_rag_hit_count") or 1)
+        return (-source_boost, -suitability, -hit_count)
+
+    return sorted(out, key=_score)[: _PIPE_MAX_RAG_RESULTS]
+
+
+def _append_rag_results_unique(rag_results: list[dict], extra_results: list[dict] | None) -> list[dict]:
+    seen = {_rag_result_key(row) for row in rag_results if isinstance(row, dict)}
+    out = list(rag_results)
+    for row in extra_results or []:
+        if not isinstance(row, dict) or not row.get("content"):
+            continue
+        key = _rag_result_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+        if len(out) >= _PIPE_MAX_RAG_RESULTS:
+            break
+    return out
+
+
+def _format_spec_context(rag_results: list[dict]) -> str:
+    chunks: list[str] = []
+    for idx, row in enumerate(rag_results or [], start=1):
+        content = str(row.get("content") or "").strip()
+        if not content:
+            continue
+        header = (
+            f"[RAG {idx}] source={row.get('source') or '-'} "
+            f"doc={row.get('doc_name') or row.get('document_id') or '-'} "
+            f"section={row.get('section_id') or '-'} "
+            f"hits={row.get('_rag_hit_count') or 1} "
+            f"doc_score={row.get('_doc_suitability_score', 'n/a')}"
+        )
+        chunks.append(f"{header}\n{content}")
+    return "\n\n---\n\n".join(chunks)
 
 
 def _build_rag_query(elements: list[dict]) -> str:
@@ -326,32 +1082,84 @@ class PipeWorkflowHandler:
                         "도면 단위가 인치/feet라면 치수 검사 결과가 부정확할 수 있습니다."
                     )
                 _unit_factor = float(_raw_unit or 1.0)
+                _text_enriched = _enrich_nearby_pipe_lines_from_text(elements, _unit_factor)
+                if _text_enriched:
+                    logging.info(
+                        "[WorkflowHandler] TEXT/MLEADER pipe attributes propagated to %d line elements",
+                        _text_enriched,
+                    )
+                _symbol_marked = _mark_user_drawn_pipe_symbols(elements, _unit_factor)
+                if _symbol_marked:
+                    logging.info(
+                        "[WorkflowHandler] user-drawn pipe symbol pieces excluded from topology: %d",
+                        _symbol_marked,
+                    )
 
                 # #4 멀티쿼리: domain_hint + drawing_title + TEX 키워드 통합
                 domain_hint    = _drawing_data.get("domain_hint") or None
                 drawing_title  = _drawing_data.get("drawing_title") or None
                 tex_keywords   = _extract_tex_keywords(elements)
+                domain_evidence = _pipe_domain_evidence(elements)
                 if tex_keywords:
                     logging.info("[WorkflowHandler] TEX keywords for RAG: %s", tex_keywords)
-                rag_queries = _build_domain_rag_queries(
-                    elements,
+                classified_domains = await _classify_pipe_domain_hint_llm(
                     domain_hint=domain_hint,
                     drawing_title=drawing_title,
                     tex_keywords=tex_keywords,
+                    evidence=domain_evidence,
+                )
+                rag_queries = _build_domain_rag_queries(
+                    elements,
+                    domain_hint=domain_hint,
+                    tex_keywords=tex_keywords,
+                    classified_domains=classified_domains,
                 )
                 logging.info(
-                    "[WorkflowHandler] RAG queries (multi-domain, %d): %s",
-                    len(rag_queries), rag_queries,
+                    "[WorkflowHandler] RAG queries (multi-domain, %d, classified=%s): %s",
+                    len(rag_queries), classified_domains, rag_queries,
+                )
+                rag_concurrency = min(
+                    _pipe_rag_max_concurrent(),
+                    max(1, len(rag_queries)),
                 )
                 await _emit_review_progress(
                     context,
                     "pipe_review_rag_topology",
-                    f"Topology/Geometry/RAG 병렬 처리 시작 — RAG 쿼리 {len(rag_queries)}개",
+                    (
+                        "Topology/Geometry 병렬 + RAG 병렬 검색 시작 — "
+                        f"RAG 쿼리 {len(rag_queries)}개, 동시 {rag_concurrency}개"
+                    ),
                 )
 
                 t0_parallel = time.time()
 
-                # 병렬 실행: topology + geometry + 도메인별 RAG(동시)
+                # 병렬 실행: topology + geometry + RAG worker.
+                # RAG 내부 질의는 별도 AsyncSession으로 동시 실행한다.
+                async def _run_one_rag_query(q: str) -> list[dict]:
+                    async with SessionLocal() as rag_db:
+                        return await QueryAgent(rag_db).execute(
+                            q,
+                            spec_guid=context.get("spec_guid"),
+                            org_id=context.get("org_id"),
+                            domain="pipe",
+                            limit=_PIPE_RAG_LIMIT_PER_QUERY,
+                        )
+
+                async def _run_rag_queries_parallel(queries: list[str]) -> list:
+                    if not queries:
+                        return []
+                    max_concurrent = max(1, _pipe_rag_max_concurrent())
+                    sem = asyncio.Semaphore(min(max_concurrent, max(1, len(queries))))
+
+                    async def _one(q: str) -> list | Exception:
+                        async with sem:
+                            try:
+                                return await _run_one_rag_query(q)
+                            except Exception as exc:
+                                return exc
+
+                    return await asyncio.gather(*(_one(q) for q in queries))
+
                 parallel_tasks = [
                     asyncio.to_thread(
                         PipeTopologyBuilder().build, elements, _unit_factor  # #3
@@ -359,16 +1167,7 @@ class PipeWorkflowHandler:
                     asyncio.to_thread(
                         GeometryPreprocessor(unit_factor=_unit_factor).process, elements
                     ),
-                    *[
-                        self.query_agent.execute(
-                            q,
-                            spec_guid=context.get("spec_guid"),
-                            org_id=context.get("org_id"),
-                            domain="pipe",
-                            limit=5,
-                        )
-                        for q in rag_queries
-                    ],
+                    _run_rag_queries_parallel(rag_queries),
                 ]
                 parallel_results = await asyncio.gather(*parallel_tasks, return_exceptions=True)
 
@@ -389,26 +1188,36 @@ class PipeWorkflowHandler:
                 if isinstance(parallel_results[1], Exception):
                     logging.error("[WorkflowHandler] geometry 빌드 실패: %s", parallel_results[1])
 
-                # 멀티 RAG 결과 병합 + 중복 제거 (content 기준) — 개별 실패 무시
-                _seen_rag: set[str] = set()
-                rag_results: list[dict] = []
-                for _rag_batch in parallel_results[2:]:
-                    if isinstance(_rag_batch, Exception):
-                        logging.warning("[WorkflowHandler] RAG query failed: %s", _rag_batch)
-                        continue
-                    for _r in (_rag_batch or []):
-                        if not isinstance(_r, dict):
-                            continue
-                        _key = str(_r.get("content") or "")[:120]
-                        if _key not in _seen_rag:
-                            _seen_rag.add(_key)
-                            rag_results.append(_r)
+                # 멀티 RAG 결과 병합 — 반복 검색된 청크와 사용자 업로드 시방서 청크를 우선한다.
+                rag_batches = [] if isinstance(parallel_results[2], Exception) else (parallel_results[2] or [])
+                if isinstance(parallel_results[2], Exception):
+                    logging.warning("[WorkflowHandler] RAG queries failed: %s", parallel_results[2])
+                rag_results = _merge_rag_batches(rag_batches)
+                rag_doc_assessment = await _assess_rag_documents_llm(
+                    rag_results=rag_results,
+                    drawing_title=drawing_title,
+                    domain_hint=domain_hint,
+                    classified_domains=classified_domains,
+                    domain_evidence=domain_evidence,
+                )
+                supplemental_queries = [
+                    q for q in (rag_doc_assessment.get("missing_queries") or [])
+                    if q and q not in rag_queries
+                ][:3]
+                if supplemental_queries:
+                    logging.info(
+                        "[WorkflowHandler] supplemental RAG queries from doc assessment: %s",
+                        supplemental_queries,
+                    )
+                    supplemental_batches = await _run_rag_queries_parallel(supplemental_queries)
+                    rag_results = _merge_rag_batches([rag_results, *supplemental_batches])
+                rag_results = _apply_rag_doc_assessment(rag_results, rag_doc_assessment)
                 t_parallel = time.time() - t0_parallel
                 await _emit_review_progress(
                     context,
                     "pipe_review_rag_topology",
                     (
-                        "Topology/Geometry/RAG 병렬 처리 완료 "
+                        "Topology/Geometry 병렬 + RAG 병렬 검색 완료 "
                         f"(runs={topology['summary'].get('run_count', 0)}, "
                         f"unconnected={topology['summary'].get('unconnected_lines', 0)}, "
                         f"RAG={len(rag_results)}건)"
@@ -417,11 +1226,12 @@ class PipeWorkflowHandler:
 
                 # topology 결과 주입
                 parsed["pipe_topology"] = topology
+                _topo_summary = topology.get("summary") or {}
                 logging.info(
                     "[WorkflowHandler] topology runs=%d unconnected=%d blocks=%d | parallel=%.2fs",
-                    topology["summary"]["run_count"],
-                    topology["summary"]["unconnected_lines"],
-                    topology["summary"]["block_count"],
+                    _topo_summary.get("run_count", 0),
+                    _topo_summary.get("unconnected_lines", 0),
+                    _topo_summary.get("block_count", 0),
                     t_parallel,
                 )
 
@@ -436,66 +1246,108 @@ class PipeWorkflowHandler:
                     )
 
                 # RAG 결과
-                spec_context = "\n".join(
-                    r["content"] for r in rag_results if r.get("content")
-                )
+                fallback_spec_used = False
+                spec_context = _format_spec_context(rag_results)
 
                 if not spec_context:
+                    try:
+                        fallback_query = (
+                            "배관 설비 일반 기준 관경 재질 압력 기울기 지지 간격 "
+                            "밸브 위치 관통부 방화 충전 이격거리"
+                        )
+                        fallback_results = await _run_one_rag_query(fallback_query)
+                        rag_results = _append_rag_results_unique(rag_results, fallback_results)
+                        spec_context = _format_spec_context(rag_results)
+                        logging.info(
+                            "[WorkflowHandler] fallback RAG results=%d spec_context=%s",
+                            len(fallback_results or []),
+                            bool(spec_context),
+                        )
+                    except Exception as exc:
+                        logging.warning("[WorkflowHandler] fallback RAG query failed: %s", exc)
+
+                if not spec_context:
+                    fallback_spec_used = True
+                    spec_context = _PIPE_FALLBACK_SPEC
                     logging.warning(
                         "[WorkflowHandler] spec_context RAG 결과 없음 "
-                        "(target_id=%s). compliance 검증을 건너뜁니다.",
+                        "(target_id=%s). 내장 fallback 기준으로 compliance 검증을 계속합니다.",
                         effective_target,
                     )
-
-                # 4. 규정 검증 (spec_context 없으면 건너뜀) — 120초 타임아웃 적용
-                t0 = time.time()
-                try:
-                    llm_violations = (
-                        await asyncio.wait_for(
+                # 4. Run compliance LLM while deterministic/QA checks run in parallel.
+                async def _run_compliance_checks() -> tuple[list, float]:
+                    t0_inner = time.time()
+                    try:
+                        result = await asyncio.wait_for(
                             self.compliance_agent.check_compliance_parsed(
                                 effective_target, spec_context, parsed
                             ),
                             timeout=120.0,
                         )
-                        if spec_context
-                        else []
-                    )
-                except asyncio.TimeoutError:
-                    logging.error(
-                        "[WorkflowHandler] compliance 검증 타임아웃(120s) target=%s — 빈 violations 반환",
-                        effective_target,
-                    )
-                    llm_violations = []
-                t_compliance = time.time() - t0
-                await _emit_review_progress(
-                    context,
-                    "pipe_review_compliance",
-                    f"시방·규정 검증 완료 — LLM 후보 {len(llm_violations)}건",
-                )
+                    except asyncio.TimeoutError:
+                        logging.error(
+                            "[WorkflowHandler] compliance timeout(120s) target=%s; returning empty violations",
+                            effective_target,
+                        )
+                        result = []
+                    except Exception as exc:
+                        logging.exception("[WorkflowHandler] compliance failed: %s", exc)
+                        result = []
+                    return result, time.time() - t0_inner
 
-                # #1 확정적 위반 검출 (LLM 없이 코드 기반)
-                t0_det = time.time()
-                det_violations = run_deterministic_checks(
-                    elements, topology, geo, unit_factor=_unit_factor,
-                )
-                t_det = time.time() - t0_det
+                async def _run_deterministic_checks() -> tuple[list, float]:
+                    t0_inner = time.time()
+                    try:
+                        result = await asyncio.to_thread(
+                            run_deterministic_checks,
+                            elements,
+                            topology,
+                            geo,
+                            unit_factor=_unit_factor,
+                        )
+                    except Exception as exc:
+                        logging.exception("[WorkflowHandler] deterministic checks failed: %s", exc)
+                        result = []
+                    return result, time.time() - t0_inner
+
+                async def _run_qa_checks() -> tuple[list, float]:
+                    t0_inner = time.time()
+                    try:
+                        result = await asyncio.to_thread(
+                            run_drawing_qa_checks,
+                            elements,
+                            topology,
+                            geo,
+                            unit_factor=_unit_factor,
+                        )
+                    except Exception as exc:
+                        logging.exception("[WorkflowHandler] drawing QA checks failed: %s", exc)
+                        result = []
+                    return result, time.time() - t0_inner
+
+                compliance_task = asyncio.create_task(_run_compliance_checks())
+                det_task = asyncio.create_task(_run_deterministic_checks())
+                qa_task = asyncio.create_task(_run_qa_checks())
+
+                det_violations, t_det = await det_task
                 await _emit_review_progress(
                     context,
                     "pipe_review_deterministic",
-                    f"확정 규칙 검사 완료 — {len(det_violations)}건",
+                    f"결정 규칙 검사 완료 - {len(det_violations)}건",
                 )
 
-                # 도면 품질검사(QA): 법규 위반과 별도로 drafting issue를 산출하되
-                # report/fixes 흐름에 보이도록 violation-like schema로 함께 병합한다.
-                t0_qa = time.time()
-                qa_issues = run_drawing_qa_checks(
-                    elements, topology, geo, unit_factor=_unit_factor,
-                )
-                t_qa = time.time() - t0_qa
+                qa_issues, t_qa = await qa_task
                 await _emit_review_progress(
                     context,
                     "pipe_review_qa",
-                    f"도면 품질검사 완료 — 품질 이슈 {len(qa_issues)}건",
+                    f"도면 QA 검사 완료 - QA 이슈 {len(qa_issues)}건",
+                )
+
+                llm_violations, t_compliance = await compliance_task
+                await _emit_review_progress(
+                    context,
+                    "pipe_review_compliance",
+                    f"시방/규정 검증 완료 - LLM 후보 {len(llm_violations)}건",
                 )
 
                 # LLM + 확정적 violations + QA issues 병합 (handle+type 중복 제거)
@@ -579,11 +1431,18 @@ class PipeWorkflowHandler:
                         "meta": {
                             "unit_factor":        _unit_factor,
                             "rag_domain_count":   len(rag_queries),
+                            "rag_query_count":    len(rag_queries),
+                            "rag_result_count":   len(rag_results),
+                            "rag_classified_domains": classified_domains,
+                            "rag_domain_evidence": domain_evidence,
+                            "rag_doc_assessment": rag_doc_assessment,
+                            "rag_supplemental_queries": supplemental_queries,
                             "total_violations":   len(merged_violations),
                             "high_conf_count":    len(high_conf),
                             "low_conf_count":     len(low_conf),
                             "deterministic_count": len(det_violations),
                             "drawing_quality_count": len(qa_issues),
+                            "rag_fallback_spec_used": fallback_spec_used,
                         },
                     },
                 })

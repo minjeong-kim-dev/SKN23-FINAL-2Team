@@ -43,14 +43,15 @@ namespace CadSllmAgent.Services
             _pendingEntities = new List<AnnotatedEntity>();
         }
 
-        // 파이썬 서버에서 메시지가 오면 호출될 함수
         public static void HandleMessage(string jsonMessage)
         {
-            Document? doc = AcApp.DocumentManager.MdiActiveDocument;
-            Editor? ed = doc?.Editor;
-
-            try
+            SafeTaskDispatcher.EnqueueSafeTask(() =>
             {
+                Document? doc = AcApp.DocumentManager.MdiActiveDocument;
+                Editor? ed = doc?.Editor;
+
+                try
+                {
                 using var jsonDoc = JsonDocument.Parse(jsonMessage);
                 JsonElement root = jsonDoc.RootElement;
                 // CRIT-8: action 필드 없으면 KeyNotFoundException → TryGetProperty로 방어
@@ -116,8 +117,8 @@ namespace CadSllmAgent.Services
                 var jm = jsonMessage ?? "";
                 var preview = jm.Length > 200 ? jm.Substring(0, 200) + "…" : jm;
                 CadDebugLog.Exception("SocketMessageHandler.HandleMessage: " + preview, ex);
-                ed?.WriteMessage($"\n[CAD-Agent] 메시지 처리 오류: {ex.Message} (자세한 내용: CADAGENTLOG)");
             }
+            });
         }
 
         private static void HandleExtractData(Editor? ed, string domainType = "pipe")
@@ -239,7 +240,8 @@ namespace CadSllmAgent.Services
 
                 int success = 0;
                 var bulkSuccessHandles = new List<string>();
-                bool bulkLayerExecuted = false;
+                var autoFixSuccessHandles = new List<string>();
+                bool bulkFixExecuted = false;
                 int bulkTotalHandles = 0;
 
                 using (DrawingRevisionTracker.SuppressDirtyEvents())
@@ -247,29 +249,33 @@ namespace CadSllmAgent.Services
                     foreach (var entity in targets)
                     {
                         var fix = entity.Violation?.AutoFix;
-                        bool isBulkLayer = fix != null
-                            && string.Equals(fix.Type, "LAYER", StringComparison.OrdinalIgnoreCase)
+                        bool isBulkFix = fix != null
                             && fix.TargetHandles != null && fix.TargetHandles.Count > 0;
 
-                        if (isBulkLayer)
+                        if (isBulkFix)
                         {
-                            if (!bulkLayerExecuted)
+                            if (!bulkFixExecuted)
                             {
                                 var doc = AcApp.DocumentManager.MdiActiveDocument;
                                 if (doc != null)
                                 {
                                     bulkTotalHandles = fix!.TargetHandles!.Count;
-                                    var (sh, fh) = DrawingPatcher.ApplyBulkLayerFix(fix!, doc);
+                                    var (sh, fh) = DrawingPatcher.ApplyBulkFix(fix!, doc);
                                     if (sh.Count > 0) { success += sh.Count; bulkSuccessHandles.AddRange(sh); }
                                     if (fh.Count > 0)
-                                        ed?.WriteMessage($"\n[CAD-Agent] BulkLayer 실패: {fh.Count}건\n");
+                                        ed?.WriteMessage($"\n[CAD-Agent] BulkFix 실패: {fh.Count}건\n");
                                 }
-                                bulkLayerExecuted = true;
+                                bulkFixExecuted = true;
                             }
                         }
                         else
                         {
-                            if (DrawingPatcher.ApplyFix(entity)) success++;
+                            if (DrawingPatcher.ApplyFix(entity))
+                            {
+                                success++;
+                                if (!string.IsNullOrWhiteSpace(entity.Handle))
+                                    autoFixSuccessHandles.Add(entity.Handle);
+                            }
                         }
 
                         if (!string.IsNullOrEmpty(entity.Violation?.Id))
@@ -278,7 +284,9 @@ namespace CadSllmAgent.Services
                 }
 
                 if (bulkSuccessHandles.Count > 0)
-                    CommitBulkLayerAsync(bulkSuccessHandles);
+                    CommitAutoFixDeltaAsync(bulkSuccessHandles);
+                if (autoFixSuccessHandles.Count > 0)
+                    CommitAutoFixDeltaAsync(autoFixSuccessHandles);
                 CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count}");
                 RemovePendingTargets(violationId, targets);
                 if (success == 0)
@@ -292,7 +300,7 @@ namespace CadSllmAgent.Services
                     ed?.WriteMessage($"\n[CAD-Agent] 수정 승인 처리 완료: 자동 반영 {success}건, RevCloud 제거 완료.\n");
                 }
 
-                int totalForResult = bulkLayerExecuted ? bulkTotalHandles : targets.Count;
+                int totalForResult = bulkFixExecuted ? bulkTotalHandles : targets.Count;
                 SendFixResult(
                     violationId,
                     true,
@@ -375,17 +383,21 @@ namespace CadSllmAgent.Services
                     && hProp.ValueKind == JsonValueKind.String)
                     handleStr = hProp.GetString() ?? "";
 
-                bool isCreateMode = string.IsNullOrWhiteSpace(handleStr)
+                bool hasBulkTargets = fix.TargetHandles != null && fix.TargetHandles.Count > 0;
+                bool isCreateMode = (!hasBulkTargets && string.IsNullOrWhiteSpace(handleStr))
                                     || (fix.Type ?? "").StartsWith("CREATE", StringComparison.OrdinalIgnoreCase);
 
                 if (isCreateMode)
                 {
                     // ── 모드 A: 신규 객체 생성 ────────────────────────────────
                     bool success;
+                    string createdHandle = "";
                     using (DrawingRevisionTracker.SuppressDirtyEvents())
                     {
-                        success = DrawingPatcher.CreateEntity(fix);
+                        success = DrawingPatcher.CreateEntity(fix, out createdHandle);
                     }
+                    if (success && !string.IsNullOrWhiteSpace(createdHandle))
+                        CommitAutoFixDeltaAsync(new List<string> { createdHandle }, appended: true);
                     string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
 
                     if (success)
@@ -418,6 +430,57 @@ namespace CadSllmAgent.Services
                     // ── 모드 B: 기존 객체 속성 수정 ──────────────────────────
                     // AnnotatedEntity를 임시 생성하여 DrawingPatcher.ApplyFix()에 전달한다.
                     // _pendingEntities에 등록하지 않으므로 승인 흐름 없이 즉시 반영된다.
+                    if (hasBulkTargets)
+                    {
+                        var doc = AcApp.DocumentManager.MdiActiveDocument;
+                        var successHandles = new List<string>();
+                        var failedHandles = new List<string>();
+                        if (doc != null)
+                        {
+                            using (DrawingRevisionTracker.SuppressDirtyEvents())
+                            {
+                                var bulkResult = DrawingPatcher.ApplyBulkFix(fix, doc);
+                                successHandles = bulkResult.successHandles;
+                                failedHandles = bulkResult.failedHandles;
+                            }
+                        }
+                        else
+                        {
+                            failedHandles = fix.TargetHandles ?? new List<string>();
+                        }
+
+                        if (successHandles.Count > 0)
+                            CommitAutoFixDeltaAsync(successHandles);
+
+                        int totalCount = successHandles.Count + failedHandles.Count;
+                        bool allSucceeded = totalCount > 0 && failedHandles.Count == 0;
+                        bool anySucceeded = successHandles.Count > 0;
+                        string bulkViolationId = $"chat-bulk-{Guid.NewGuid():N}";
+
+                        ed?.WriteMessage(
+                            $"\n[CAD-Agent] Bulk CAD_ACTION 완료 (type={fix.Type}, success={successHandles.Count}, failed={failedHandles.Count})\n");
+                        CadDebugLog.Info(
+                            $"CAD_ACTION[BULK_MODIFY] type={fix.Type} success={successHandles.Count}/{totalCount}");
+
+                        _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            action = "FIX_RESULT",
+                            session_id = actionSessionId,
+                            payload = new
+                            {
+                                session_id      = actionSessionId,
+                                success        = anySucceeded,
+                                violation_id   = bulkViolationId,
+                                applied_count  = successHandles.Count,
+                                total_count    = totalCount,
+                                message        = allSucceeded
+                                    ? $"수정 완료: {_FixTypeLabel(fix.Type)} ({successHandles.Count}개 객체)"
+                                    : $"수정 일부 완료: {_FixTypeLabel(fix.Type)} ({successHandles.Count}/{totalCount}개 객체, 실패 {failedHandles.Count}개)",
+                            }
+                        }));
+                        return;
+                    }
+
                     var entity = new AnnotatedEntity
                     {
                         Handle    = handleStr,
@@ -435,6 +498,8 @@ namespace CadSllmAgent.Services
                     {
                         success = DrawingPatcher.ApplyFix(entity);
                     }
+                    if (success)
+                        CommitAutoFixDeltaAsync(new List<string> { handleStr });
 
                     if (success)
                         ed?.WriteMessage(
@@ -679,17 +744,16 @@ namespace CadSllmAgent.Services
             }
         }
 
-        private static async void CommitBulkLayerAsync(List<string> handles)
+        private static async void CommitAutoFixDeltaAsync(List<string> handles, bool appended = false)
         {
             try
             {
-                await DrawingRevisionTracker.CommitAutoFixDeltaAsync(handles);
-                CadDebugLog.Info(
-                    $"[SocketMessageHandler] CommitBulkLayerAsync 완료: {handles.Count}건");
+                await DrawingRevisionTracker.CommitAutoFixDeltaAsync(handles, appended);
+                CadDebugLog.Info($"[SocketMessageHandler] CommitAutoFixDeltaAsync completed: {handles.Count}");
             }
             catch (Exception ex)
             {
-                CadDebugLog.Exception("[SocketMessageHandler] CommitBulkLayerAsync", ex);
+                CadDebugLog.Exception("[SocketMessageHandler] CommitAutoFixDeltaAsync", ex);
             }
         }
 

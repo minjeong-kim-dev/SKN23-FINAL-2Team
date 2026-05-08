@@ -40,7 +40,9 @@ _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 # TPM 한도 초과 방지를 위해 규정 검증에 꼭 필요한 속성만 허용합니다.
 _ELEMENT_WHITELIST: frozenset[str] = frozenset({
     # 기본 식별
-    "handle", "id", "type", "layer", "name", "text",
+    "handle", "id", "type", "raw_type", "layer", "name", "text",
+    "layer_role", "source_layer_role", "metadata_role", "geometry_role",
+    "connectivity_role", "flag_for_piping_agent", "source_attributes",
     # 배관 핵심 속성
     "diameter_mm", "pressure_mpa", "slope_pct", "material",
     # 신규: 도면 표현 (도메인 판별·규정 매핑에 활용)
@@ -98,6 +100,24 @@ def _is_piping_equipment(el: dict) -> bool:
     return any(kw in name for kw in _PIPING_BLOCK_KEYWORDS)
 
 
+def _has_pipe_evidence(slim: dict) -> bool:
+    if slim.get("flag_for_piping_agent"):
+        return True
+    if str(slim.get("layer_role") or "").lower() == "mep":
+        return True
+    for key in (
+        "diameter_mm", "pressure_mpa", "slope_pct", "flow_rate_m3h",
+        "temp_c", "velocity_ms", "hanger_spacing_mm", "elevation_mm",
+    ):
+        value = slim.get(key)
+        if isinstance(value, (int, float)) and value != 0:
+            return True
+        if value not in (None, "", 0, 0.0):
+            return True
+    material = str(slim.get("material") or "").strip().upper()
+    return bool(material and material != "UNKNOWN")
+
+
 def _slim_element(el: dict) -> dict:
     """
     element dict에서 Whitelist에 있는 키만 남기고 모두 버립니다.
@@ -123,7 +143,12 @@ def _slim_element(el: dict) -> dict:
 
     # 의미 없는 단순 선형 객체(LINE)는 제거
     ent_type = slim.get("type", "").upper()
-    if ent_type in ("LINE", "LWPOLYLINE") and not slim.get("text") and not slim.get("name"):
+    if (
+        ent_type in ("LINE", "LWPOLYLINE")
+        and not slim.get("text")
+        and not slim.get("name")
+        and not _has_pipe_evidence(slim)
+    ):
         return {}
 
     # BLOCK/INSERT 속성 처리 (Phase 4)
@@ -211,6 +236,7 @@ def _slim_parsed_for_llm(parsed: dict) -> dict:
                 "virtual_connections": (topo.get("virtual_connections") or [])[:20],
                 "broken_gaps": (topo.get("broken_gaps") or [])[:30],
                 "connection_mismatches": (topo.get("connection_mismatches") or [])[:30],
+                "connection_overshoots": (topo.get("connection_overshoots") or [])[:30],
                 "summary": topo.get("summary") or {},
             }
         
@@ -229,6 +255,17 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
   - 좌표, handle, layer_role, topology, block 속성, RAG 규정 근거가 함께 맞을 때만 위반으로 확정하십시오.
   - 근거가 부족하면 violation을 만들지 말고 deterministic/low-confidence 결과에 맡기십시오.
 
+[RAG 문맥 사용 규칙]
+  - [시방서 규정]에는 `[RAG n] source=... doc=... section=... hits=... doc_score=...` 헤더가 붙을 수 있습니다.
+    hits가 큰 청크는 여러 검색 질의에서 반복 검색된 근거이므로 우선 참고하되, 본문 내용과 도면 데이터가
+    직접 일치할 때만 위반으로 작성하십시오.
+  - doc_score는 문서명이 현재 도면에 적합한지 별도 판독한 점수입니다. 낮은 doc_score 문서는
+    보조 참고로만 사용하고, 단독 근거로 확정 위반을 만들지 마십시오.
+  - source=temp는 사용자가 업로드한 시방서 청크일 수 있으므로 동일한 구체성의 permanent 근거보다 우선하십시오.
+  - `[배관 도면검토 내장 fallback 기준]` 문맥은 RAG 검색이 모두 실패한 경우의 보수적 기본 기준입니다.
+    이 경우 수치 기준을 새로 만들지 말고, 도면 데이터에 명확한 연결/충돌/누락 근거가 있는 항목만
+    낮은 신뢰도 또는 수동 검토 성격으로 보고하십시오.
+
 [건축·구조 참조 (arch_elements, 선택)]
   JSON에 `arch_elements` 배열이 있으면, 이는 A-/S- 레이어(건축·구조) 또는
   긴 축방향 선분에서 추정한 proxy_wall 입니다.
@@ -239,9 +276,10 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 [추가 공간 분석 필드]
   - pipe_topology   : pipe_runs(배관 경로 목록, handles·total_length_mm·connected_blocks·material·diameter_mm)
                       equipment_graph(블록 간 연결). 배관 경로별 길이·연결 장비 확인에 활용하십시오.
-                      virtual_connections는 TEXT/MTEXT 주석(G, GAS, 20A, DN 등) 때문에 도면상 끊긴
-                      표시 간격을 topology가 가상 연결로 복원한 정보입니다. 해당 구간은 단선/미연결
-                      위반으로 보고하지 마십시오.
+                      virtual_connections는 TEXT/MTEXT 주석(G, GAS, 20A, DN 등)이 도면상 끊긴
+                      표시 간격 안에 있는 컨텍스트 정보입니다. 물리 연결로 간주하지 마십시오.
+                      broken_gaps/connection_mismatches에 함께 기록된 경우 도면 QA 후보이며,
+                      법규 위반으로는 별도 확정하지 마십시오.
                       broken_gaps는 같은 방향·같은 스타일의 배관 후보 사이에 주석 없이 남은 미연결 gap입니다.
                       connection_mismatches는 T/L 접속처럼 끝점이 다른 배관 선분에 닿아야 할 가능성이 있는데
                       허용 오차 밖으로 빗나간 접속 후보입니다. 이 둘은 배관 연속성/접속 불량 판단 후보로 사용하되,
@@ -339,7 +377,7 @@ element의 layer_role, layer 값, type, attributes, pipe_topology를 함께 확�
 [배관 연속성 판단 제한]
 pipe_topology.summary.unconnected_lines 또는 단독 pipe_run만으로 즉시 위반을 만들지 마십시오.
 위반 보고는 실제 배관 중심선 후보로 남은 handle에 한정하며, 다음 경우는 위반에서 제외하십시오:
-  - virtual_connections로 연결된 주석 gap
+  - virtual_connections만으로 추정된 주석 gap
   - line_filter_reasons에 의해 제외된 리더선·치수선·심볼선·건축선
   - layer_role=arch/aux 객체
   - 도면 경계, 상세도 생략, 라이저/상하 연결 등 연결 의도를 2D 데이터만으로 확인할 수 없는 경우
@@ -593,6 +631,27 @@ _WATER_EVIDENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GAS_METER_FIRE_CLEARANCE_RE = re.compile(
+    r"(?:가스\s*(?:계량기|미터)|gas\s*meter|meter).*(?:화기|점화|불꽃|fire|ignition)|"
+    r"(?:화기|점화|불꽃|fire|ignition).*(?:가스\s*(?:계량기|미터)|gas\s*meter|meter)",
+    re.IGNORECASE,
+)
+_METER_EVIDENCE_RE = re.compile(
+    r"계량기|미터|METER|GM\b|GAS\s*METER",
+    re.IGNORECASE,
+)
+_LINE_LIKE_RAW_TYPES = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
+_TEXT_RAW_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER"})
+_HEIGHT_CLAIM_RE = re.compile(
+    r"설치\s*높이|높이|고도|표고|height|elevation|FL\s*[+.\-]|EL\s*[+.\-]|GL\s*[+.\-]",
+    re.IGNORECASE,
+)
+_HEIGHT_EVIDENCE_RE = re.compile(
+    r"(?:F\.?\s*L|E\.?\s*L|G\.?\s*L)\s*[+.\-]\s*[\d,]+(?:\.\d+)?|"
+    r"[\d,]+(?:\.\d+)?\s*H\b",
+    re.IGNORECASE,
+)
+
 
 def _element_domain_text(el: dict | None) -> str:
     """Return searchable object text used to confirm domain on nonstandard layers."""
@@ -626,6 +685,64 @@ def _element_domain_text(el: dict | None) -> str:
 
 def _domain_matches(layer: str, el: dict | None, pattern: re.Pattern) -> bool:
     return bool(pattern.search(layer or "") or pattern.search(_element_domain_text(el)))
+
+
+def _has_gas_meter_object_evidence(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+
+    raw = str(el.get("raw_type") or el.get("type") or "").upper()
+    if raw in _LINE_LIKE_RAW_TYPES or raw in _TEXT_RAW_TYPES:
+        return False
+
+    text = _element_domain_text(el)
+    return bool(_GAS_EVIDENCE_RE.search(text) and _METER_EVIDENCE_RE.search(text))
+
+
+def _filter_unsupported_gas_meter_fire_clearance(
+    violations: list,
+    handle_to_el: dict[str, dict],
+) -> list:
+    """Drop gas-meter/fire clearance claims attached to generic linework.
+
+    The 2 m gas-meter/fire rule needs a gas meter target. On project drawings,
+    layer names like L2/L6 are often user-defined, so a nearby gas label must
+    not turn a polyline symbol/frame into a gas meter clearance violation.
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+
+        joined = " ".join(
+            str(v.get(k) or "")
+            for k in (
+                "reference_rule",
+                "reason",
+                "violation_type",
+                "required_value",
+                "current_value",
+            )
+        )
+        if not _GAS_METER_FIRE_CLEARANCE_RE.search(joined):
+            clean.append(v)
+            continue
+
+        eq_id = str(v.get("equipment_id") or "")
+        el = handle_to_el.get(eq_id)
+        if _has_gas_meter_object_evidence(el):
+            clean.append(v)
+            continue
+
+        logging.warning(
+            "[ComplianceAgent] gas-meter/fire clearance removed: unsupported "
+            "target equipment_id=%s raw_type=%s layer=%s",
+            eq_id,
+            (el or {}).get("raw_type") or (el or {}).get("type"),
+            (el or {}).get("layer"),
+        )
+    return clean
 
 
 def _evidence_row(handle_to_evidence: dict[str, object], eq_id: str) -> tuple[str, dict | None]:
@@ -734,6 +851,82 @@ def _filter_missing_slope_claims(violations: list, handle_to_el: dict[str, dict]
     return clean
 
 
+def _element_has_height_evidence(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+
+    for key in ("elevation_mm", "height_mm", "install_height_mm"):
+        try:
+            if float(el.get(key) or 0) != 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    text = " ".join(
+        str(el.get(key) or "")
+        for key in ("text", "content", "name", "block_name")
+    )
+    attrs = el.get("attributes") or el.get("properties") or {}
+    if isinstance(attrs, dict):
+        text = " ".join([text, *(str(v) for v in attrs.values() if v is not None)])
+    if _HEIGHT_EVIDENCE_RE.search(text):
+        return True
+
+    start = el.get("start") or {}
+    end = el.get("end") or {}
+    try:
+        return abs(float(start.get("z") or 0) - float(end.get("z") or 0)) > 1e-9
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _filter_unmeasured_height_claims(
+    violations: list,
+    handle_to_el: dict[str, dict],
+) -> list:
+    """Drop installation-height violations when the drawing has no height datum.
+
+    In a 2D plan, a leader/text label such as "3M 가스 계량기" identifies the
+    equipment but does not provide installation height. Height claims are kept
+    only when the target element itself carries explicit FL/EL/GL/H/elevation
+    evidence.
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+
+        joined = " ".join(
+            str(v.get(k) or "")
+            for k in (
+                "reference_rule",
+                "reason",
+                "violation_type",
+                "required_value",
+                "current_value",
+            )
+        )
+        if not _HEIGHT_CLAIM_RE.search(joined):
+            clean.append(v)
+            continue
+
+        eq_id = str(v.get("equipment_id") or "")
+        el = handle_to_el.get(eq_id)
+        if _element_has_height_evidence(el):
+            clean.append(v)
+            continue
+
+        logging.warning(
+            "[ComplianceAgent] height claim removed: no height evidence "
+            "equipment_id=%s raw_type=%s layer=%s",
+            eq_id,
+            (el or {}).get("raw_type") or (el or {}).get("type"),
+            (el or {}).get("layer"),
+        )
+    return clean
+
+
 def _split_elements_by_json_size(elements: list) -> list[list]:
     """elements 를 JSON 직렬화 길이 기준으로 쪼갬(그리디, 최소 1개/청크)."""
     if not elements:
@@ -807,6 +1000,8 @@ class ComplianceAgent:
             result = _validate_violations(result)
             result = _filter_domain_mismatch(result, _handle_to_evidence)
             result = _filter_missing_slope_claims(result, _handle_to_el)
+            result = _filter_unmeasured_height_claims(result, _handle_to_el)
+            result = _filter_unsupported_gas_meter_fire_clearance(result, _handle_to_el)
             return _inject_confidence(result, _handle_to_el)
 
         # 청크 분할도 slim된 elements 기준으로 수행
@@ -875,6 +1070,8 @@ class ComplianceAgent:
         validated = _validate_violations(deduped)
         filtered = _filter_domain_mismatch(validated, _handle_to_evidence)
         filtered = _filter_missing_slope_claims(filtered, _handle_to_el)
+        filtered = _filter_unmeasured_height_claims(filtered, _handle_to_el)
+        filtered = _filter_unsupported_gas_meter_fire_clearance(filtered, _handle_to_el)
         return _inject_confidence(filtered, _handle_to_el)
 
     async def check_compliance(
@@ -950,11 +1147,10 @@ class ComplianceAgent:
             try:
                 d = json.loads(result)
             except Exception:
-                if settings.CAD_JSON_DEBUG:
-                    logging.getLogger(__name__).info(
-                        "[ComplianceAgent] json.loads fail raw_head=%r",
-                        (result or "")[:400],
-                    )
+                logging.getLogger(__name__).warning(
+                    "[ComplianceAgent] json.loads fail raw_head=%r",
+                    (result or "")[:400],
+                )
                 return []
             if settings.CAD_JSON_DEBUG and isinstance(d, dict):
                 viols2 = d.get("violations", [])

@@ -98,6 +98,17 @@ class ResyncFailIn(BaseModel):
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
+class CadDebugLogIn(BaseModel):
+    message: str
+    drawing_id: str = ""
+    session_id: str = ""
+
+@router.post("/debug/log")
+async def cad_debug_log(body: CadDebugLogIn):
+    print(f"[CAD_DEBUG] drawing_id={body.drawing_id or '(none)'} session={body.session_id or '(none)'} | {body.message}")
+    return {"ok": True}
+
+
 @router.get("/{drawing_id}/state")
 async def get_state(
     drawing_id: str,
@@ -127,12 +138,22 @@ async def dirty_bulk(
     body: DirtyBulkIn,
     svc: DrawingStateService = Depends(get_drawing_state_service),
 ):
+    print(
+        f"[DIRTY_BULK] drawing_id={drawing_id} session={body.session_id} "
+        f"modified={len(body.modified)} appended={len(body.appended)} "
+        f"erased={len(body.erased)}"
+    )
     batch = DirtyBatchIn(
         session_id=body.session_id, org_id=body.org_id,
         modified=body.modified, appended=body.appended, erased=body.erased,
         layer_added=body.layer_added, layer_deleted=body.layer_deleted,
     )
     result = await svc.apply_dirty_batch(drawing_id, batch)
+    print(
+        f"[DIRTY_BULK] drawing_id={drawing_id} → next_mode={result.next_mode} "
+        f"snapshot_id={result.current_snapshot_id} dirty_count={result.dirty_count}"
+    )
+    await _broadcast_state_changed(drawing_id, svc)
     return {
         "status":               result.status,
         "next_mode":            result.next_mode,
@@ -239,6 +260,7 @@ async def resync_start(
     result: ResyncStartResult = await svc.start_resync(drawing_id)
     if not result.acquired:
         raise HTTPException(status_code=409, detail="FULL_RESYNC already in progress")
+    await _broadcast_state_changed(drawing_id, svc)
     return {"acquired": True, "resync_token": result.resync_token}
 
 

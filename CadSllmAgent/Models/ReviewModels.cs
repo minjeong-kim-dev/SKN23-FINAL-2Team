@@ -106,6 +106,8 @@ namespace CadSllmAgent.Models
         [JsonPropertyName("confidence_score")]  public double? ConfidenceScore  { get; set; }
         /// <summary>신뢰도가 낮은 이유 (Python confidence_reason)</summary>
         [JsonPropertyName("confidence_reason")] public string? ConfidenceReason { get; set; }
+        [JsonPropertyName("proposed_action")] public Dictionary<string, JsonElement>? ProposedAction { get; set; }
+        [JsonPropertyName("related_handles")] public List<string>? RelatedHandles { get; set; }
         [JsonPropertyName("auto_fix")]    public AutoFix?    AutoFix     { get; set; }
     }
 

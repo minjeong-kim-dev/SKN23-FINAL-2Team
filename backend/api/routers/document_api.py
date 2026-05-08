@@ -143,20 +143,21 @@ async def upload_temp_document(
                     await document_service.update_document_status(db, doc_id, "error")
                     raise HTTPException(status_code=500, detail=f"RunPod API 통신 실패: {exc}")
 
-            result = response.json()
-            if result.get("status") != "COMPLETED":
-                await document_service.update_document_status(db, doc_id, "error")
-                reason = _runpod_worker_error_message(result)
-                logger.error("RunPod 워커 비정상 종료 status=%s body=%s", result.get("status"), result)
-                detail = (
-                    f"RunPod 워커 실패: {reason}"
-                    if reason
-                    else "RunPod 워커가 COMPLETED가 아닙니다. 엔드포인트 로그·GPU 워커 코드·입력 URL(S3 presigned)을 확인하세요."
-                )
-                raise HTTPException(status_code=500, detail=detail)
+        # RunPod 응답 검증 (for 루프 밖 — 정상 응답 경로)
+        result = response.json()
+        if result.get("status") != "COMPLETED":
+            await document_service.update_document_status(db, doc_id, "error")
+            reason = _runpod_worker_error_message(result)
+            logger.error("RunPod 워커 비정상 종료 status=%s body=%s", result.get("status"), result)
+            detail = (
+                f"RunPod 워커 실패: {reason}"
+                if reason
+                else "RunPod 워커가 COMPLETED가 아닙니다. 엔드포인트 로그·GPU 워커 코드·입력 URL(S3 presigned)을 확인하세요."
+            )
+            raise HTTPException(status_code=500, detail=detail)
 
-            worker_output = result.get("output", {})
-            chunk_count = worker_output.get("processed_chunks", 0)
+        worker_output = result.get("output", {})
+        chunk_count = worker_output.get("processed_chunks", 0)
 
         await document_service.backfill_chunks_org_id(db, str(doc_id), org_id)
         await document_service.update_document_status(db, doc_id, "completed")

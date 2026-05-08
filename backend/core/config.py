@@ -35,6 +35,11 @@ class Settings(BaseSettings):
     DB_NAME: str = "postgres"
     DB_USER: str = "postgres"
     DB_PASSWORD: str = ""
+    DB_POOL_SIZE: int | None = None
+    DB_MAX_OVERFLOW: int | None = None
+    DB_POOL_TIMEOUT: int = 20
+    SSH_DB_POOL_SIZE: int = 6
+    SSH_DB_MAX_OVERFLOW: int = 2
 
     AWS_ACCESS_KEY_ID: str | None = None
     AWS_SECRET_ACCESS_KEY: str | None = None
@@ -94,6 +99,8 @@ class Settings(BaseSettings):
     # RAG: 시방 PDF 앞부목·목차 표가 질의어(배관·자재·시공 등)와 잘 겹쳐 상위에만 걸리는 것 완화
     RAG_FILTER_TOC_HEURISTIC: bool = True
     RAG_QUERY_PREFETCH_CAP: int = 64
+    PIPE_RAG_MAX_CONCURRENT: int = 4
+    PIPE_RAG_SSH_MAX_CONCURRENT: int = 4
 
     @property
     def REDIS_URL(self) -> str:

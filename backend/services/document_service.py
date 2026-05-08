@@ -77,6 +77,8 @@ async def create_temp_document(
     )
     row = result.fetchone()
     await db.commit()
+    if row is None:
+        raise RuntimeError("create_temp_document: INSERT RETURNING returned no row")
     return row[0]
 
 
@@ -136,7 +138,7 @@ async def get_temp_documents_list(db: AsyncSession, org_id: str) -> list[dict]:
         ORDER BY created_at DESC
     """)
     result = await db.execute(query, {"org_id": org_id})
-    return [dict(row._mapping) for row in result.mappings().all()]
+    return [dict(row) for row in result.mappings().all()]
 
 
 async def get_temp_document_org(db: AsyncSession, doc_id: str) -> str | None:
@@ -157,7 +159,7 @@ async def list_temp_document_chunks_export(
     """temp_document_chunks 조회(API 응답용). dense_embedding 기본 제외."""
     base_cols = """
         id::text AS id, temp_document_id::text AS temp_document_id, org_id::text AS org_id,
-        chunk_index, content, sparse_embedding, domain, category, doc_name,
+        chunk_index, content, domain, category, doc_name,
         effective_date, section_id, chunk_type
     """
     if include_embedding:

@@ -12,6 +12,114 @@ const RECONNECT_DELAY_MS = 3_000;
 
 /** Redis `drawing:{id}` 키 — 팔레트 리마운트 후에도 USER_CHAT에서 복구 */
 export const LAST_CAD_SESSION_STORAGE_KEY = "skn23_last_cad_session_id";
+export type SocketConnectionStatus = "connecting" | "connected" | "disconnected";
+
+type AnyRecord = Record<string, any>;
+
+const isRecord = (value: unknown): value is AnyRecord =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+const firstString = (...values: unknown[]): string => {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return "";
+};
+
+const firstRecord = (...values: unknown[]): AnyRecord | undefined => {
+  for (const value of values) {
+    if (isRecord(value)) return value;
+  }
+  return undefined;
+};
+
+const extractPayload = (data: AnyRecord): AnyRecord | undefined =>
+  isRecord(data.payload) ? data.payload : undefined;
+
+const extractResponseMeta = (data: AnyRecord): AnyRecord | undefined => {
+  const payload = extractPayload(data);
+  const state = firstRecord(payload?.state, data.state);
+  const result = firstRecord(payload?.result, data.result);
+  const reviewResult = firstRecord(
+    payload?.review_result,
+    payload?.reviewResult,
+    data.review_result,
+    data.reviewResult,
+  );
+
+  const meta = firstRecord(
+    data.response_meta,
+    data.responseMeta,
+    payload?.response_meta,
+    payload?.responseMeta,
+    state?.response_meta,
+    state?.responseMeta,
+    result?.response_meta,
+    result?.responseMeta,
+    reviewResult?.response_meta,
+    reviewResult?.responseMeta,
+  );
+
+  if (!meta) {
+    const suggested =
+      data.suggested_queries ??
+      data.suggestedQueries ??
+      payload?.suggested_queries ??
+      payload?.suggestedQueries;
+    if (Array.isArray(suggested)) return { suggested_queries: suggested };
+    return undefined;
+  }
+
+  const directSuggested =
+    meta.suggested_queries ??
+    meta.suggestedQueries ??
+    data.suggested_queries ??
+    data.suggestedQueries ??
+    payload?.suggested_queries ??
+    payload?.suggestedQueries;
+
+  if (Array.isArray(directSuggested) && !Array.isArray(meta.suggested_queries)) {
+    return { ...meta, suggested_queries: directSuggested };
+  }
+
+  return meta;
+};
+
+const extractMessageText = (data: AnyRecord): string => {
+  const payload = extractPayload(data);
+  const state = firstRecord(payload?.state, data.state);
+  const result = firstRecord(payload?.result, data.result);
+  const reviewResult = firstRecord(
+    payload?.review_result,
+    payload?.reviewResult,
+    data.review_result,
+    data.reviewResult,
+  );
+
+  return firstString(
+    data.message,
+    data.assistant_response,
+    data.assistantResponse,
+    payload?.message,
+    payload?.assistant_response,
+    payload?.assistantResponse,
+    state?.assistant_response,
+    state?.assistantResponse,
+    result?.assistant_response,
+    result?.assistantResponse,
+    result?.final_message,
+    result?.finalMessage,
+    reviewResult?.final_message,
+    reviewResult?.finalMessage,
+  );
+};
+
+const extractSources = (data: AnyRecord): unknown[] | undefined => {
+  const payload = extractPayload(data);
+  if (Array.isArray(data.sources)) return data.sources;
+  if (Array.isArray(payload?.sources)) return payload.sources;
+  return undefined;
+};
 
 export const useSocket = () => {
   const ws = useRef<WebSocket | null>(null);
@@ -19,15 +127,16 @@ export const useSocket = () => {
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const connId = useRef(0);
   const [isConnected, setIsConnected] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<SocketConnectionStatus>("connecting");
   const analysisStartedAt = useRef<number | null>(null);
 
-  const setAnalyzing       = useAgentStore((state) => state.setAnalyzing);
+  const setAnalyzing        = useAgentStore((state) => state.setAnalyzing);
   const setPipelineProgress = useAgentStore((state) => state.setPipelineProgress);
-  const setReviewResults   = useAgentStore((state) => state.setReviewResults);
-  const addMessage         = useAgentStore((state) => state.addMessage);
-  const setActiveObjectIds = useAgentStore((s) => s.setActiveObjectIds);
-  const setCadSessionId    = useAgentStore((state) => state.setCadSessionId);
-  const setDomainMismatch  = useAgentStore((state) => state.setDomainMismatch);
+  const setReviewResults    = useAgentStore((state) => state.setReviewResults);
+  const addMessage          = useAgentStore((state) => state.addMessage);
+  const setActiveObjectIds  = useAgentStore((s) => s.setActiveObjectIds);
+  const setCadSessionId     = useAgentStore((state) => state.setCadSessionId);
+  const setDomainMismatch   = useAgentStore((state) => state.setDomainMismatch);
 
   const clearTimers = () => {
     if (pingTimer.current) {
@@ -48,13 +157,18 @@ export const useSocket = () => {
     clearTimers();
 
     const myId = ++connId.current;
+    setConnectionStatus("connecting");
     const socket = new WebSocket(WS_URL);
     ws.current = socket;
 
     socket.onopen = () => {
-      if (connId.current !== myId) { socket.close(); return; }
+      if (connId.current !== myId) {
+        socket.close();
+        return;
+      }
       console.log("[React] WebSocket 연결 성공");
       setIsConnected(true);
+      setConnectionStatus("connected");
       pingTimer.current = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ action: "PING" }));
@@ -64,7 +178,13 @@ export const useSocket = () => {
 
     socket.onmessage = (event) => {
       if (connId.current !== myId) return;
-      const data = JSON.parse(event.data);
+
+      let data: AnyRecord;
+      try {
+        data = JSON.parse(event.data);
+      } catch {
+        return;
+      }
 
       switch (data.action) {
         case "PONG":
@@ -72,9 +192,10 @@ export const useSocket = () => {
 
         case "CAD_DATA_READY": {
           console.log("Receive CAD_DATA_READY:", data);
+          const payload = extractPayload(data);
           const extractedIds: string[] | undefined =
-            data.payload?.active_object_ids || data.payload?.activeObjectIds;
-          const rawType = data.payload?.extraction_type as string | undefined;
+            payload?.active_object_ids || payload?.activeObjectIds;
+          const rawType = payload?.extraction_type as string | undefined;
           const mode = rawType === "focus" ? "focus" : "full";
 
           if (extractedIds && Array.isArray(extractedIds)) {
@@ -84,53 +205,63 @@ export const useSocket = () => {
           }
 
           if (data.session_id) {
-            const unmappedLayers = Array.isArray(data.payload?.unmapped_layers)
-              ? data.payload.unmapped_layers
+            const unmappedLayers = Array.isArray(payload?.unmapped_layers)
+              ? payload.unmapped_layers
               : undefined;
             setCadSessionId(data.session_id, unmappedLayers);
             try {
               localStorage.setItem(LAST_CAD_SESSION_STORAGE_KEY, String(data.session_id));
-            } catch { /* noop */ }
+            } catch {
+              /* noop */
+            }
           }
 
-          // drawing_id가 있으면 drawing state 초기화
-          const drawingId  = data.payload?.drawing_id;
-          const snapshotId = data.payload?.snapshot_id;
+          const drawingId = payload?.drawing_id;
+          const snapshotId = payload?.snapshot_id;
           if (drawingId) {
             useAgentStore.getState().setDrawingState({
               drawingId,
-              status:                 "LATEST",
-              changeMode:             "NONE",
-              dirtyCount:             0,
-              deltaCount:             0,
-              currentSnapshotId:      snapshotId ?? null,
+              status: "LATEST",
+              changeMode: "NONE",
+              dirtyCount: 0,
+              deltaCount: 0,
+              deltaSize: 0,
+              currentSnapshotId: snapshotId ?? null,
+              currentSnapshotPath: payload?.currentSnapshotPath ?? payload?.current_snapshot_path ?? null,
+              latestDeltaPath: null,
+              pendingAfterResync: false,
               canReviewStaleSnapshot: false,
-              lastError:              null,
+              lastError: null,
             });
           }
           break;
         }
 
         case "DRAWING_STATE_CHANGED": {
-          const p = data.payload;
+          const p = extractPayload(data);
           if (!p) break;
           useAgentStore.getState().setDrawingState({
-            drawingId:              p.drawing_id      ?? "",
-            status:                 p.status          ?? "LATEST",
-            changeMode:             p.change_mode     ?? "NONE",
-            dirtyCount:             p.dirty_count     ?? 0,
-            deltaCount:             p.delta_count     ?? 0,
-            currentSnapshotId:      p.current_snapshot_id ?? null,
+            drawingId: p.drawing_id ?? "",
+            status: p.status ?? "LATEST",
+            changeMode: p.change_mode ?? "NONE",
+            dirtyCount: p.dirty_count ?? 0,
+            deltaCount: p.delta_count ?? 0,
+            deltaSize: p.delta_size ?? 0,
+            currentSnapshotId: p.current_snapshot_id ?? null,
+            currentSnapshotPath: p.current_snapshot_path ?? null,
+            latestDeltaPath: p.latest_delta_path ?? null,
+            pendingAfterResync: p.pending_after_resync ?? false,
             canReviewStaleSnapshot: p.can_review_stale_snapshot ?? false,
-            lastError:              p.last_error      ?? null,
+            lastError: p.last_error ?? null,
           });
           break;
         }
 
         case "CAD_SELECTION_CHANGED":
         case "CAD_DATA_EXTRACTED": {
+          const payload = extractPayload(data);
           const selIds: string[] | undefined =
-            data.payload?.active_object_ids || data.payload?.activeObjectIds;
+            payload?.active_object_ids || payload?.activeObjectIds;
           if (selIds && Array.isArray(selIds)) {
             setActiveObjectIds(selIds, "focus");
           }
@@ -145,19 +276,35 @@ export const useSocket = () => {
           setPipelineProgress(null);
           setAnalyzing(false);
           analysisStartedAt.current = null;
+
           const t = Date.now();
-          const hasSources = Array.isArray(data.sources) && data.sources.length > 0;
+          const sources = extractSources(data);
+          const responseMeta = extractResponseMeta(data);
+          const payload = extractPayload(data);
+          const msgDomain = firstString(data.domain, payload?.domain);
+
+          if (import.meta.env.DEV) {
+            console.log("[WS CHAT_RESPONSE RAW]", data);
+            console.log("[WS CHAT_RESPONSE response_meta]", responseMeta);
+            console.log("[WS CHAT_RESPONSE suggested_queries]", responseMeta?.suggested_queries);
+          }
+
           addMessage({
             id: `c-${t}`,
             ts: t,
             sender: "agent",
-            text: data.message ?? data.payload?.message ?? "",
+            text: extractMessageText(data),
             timestamp: new Date().toISOString(),
-            sources: hasSources ? data.sources : undefined,
+            sources,
             streaming: true,
             thinkingLogs: currentLogs,
             thinkingTime: thinkingTime > 0 ? thinkingTime : 0,
-          });
+            response_meta: responseMeta as any,
+            responseMeta: responseMeta as any,
+            suggested_queries: responseMeta?.suggested_queries as any,
+            suggestedQueries: responseMeta?.suggested_queries as any,
+            domain: msgDomain || undefined,
+          } as any);
           break;
         }
 
@@ -165,7 +312,7 @@ export const useSocket = () => {
           analysisStartedAt.current = Date.now();
           setAnalyzing(true);
           setPipelineProgress({
-            message: data.message || "분석 시작 중...",
+            message: (data.message as string) || "분석 시작 중...",
             stepMs: 0,
             totalMs: 0,
             pipelineStartedAtIso: new Date().toISOString(),
@@ -176,7 +323,7 @@ export const useSocket = () => {
         case "AGENT_PROGRESS": {
           if (data.message) {
             setPipelineProgress({
-              message: data.message,
+              message: data.message as string,
               stepMs: 0,
               totalMs: 0,
               pipelineStartedAtIso: new Date().toISOString(),
@@ -188,18 +335,16 @@ export const useSocket = () => {
         }
 
         case "PIPELINE_PROGRESS": {
-          const p = data.payload as {
+          const p = extractPayload(data) as {
             message?: string;
             total_elapsed_ms?: number;
             step_elapsed_ms?: number;
             stage?: string;
             pipeline_started_at?: string;
-          } | null;
+          } | undefined;
+
           if (!p?.message) break;
           if (p.stage === "cad_data_ready") {
-            // ✅ 수정: cad_data_ready는 도면 데이터가 백엔드에 도착한 중간 단계.
-            // 분석을 종료하지 않고, 진행 메시지만 업데이트 (isAnalyzing 유지).
-            // 이전 코드: setAnalyzing(false) → pendingReviewRef 기반 검토 트리거가 차단되던 버그
             setPipelineProgress({
               pipelineStartedAtIso: p.pipeline_started_at,
               message: "도면 데이터 준비 완료, 에이전트 분석 시작 중...",
@@ -209,6 +354,7 @@ export const useSocket = () => {
             });
             break;
           }
+
           setPipelineProgress({
             pipelineStartedAtIso: p.pipeline_started_at,
             message: p.message,
@@ -225,10 +371,14 @@ export const useSocket = () => {
           const startTime = analysisStartedAt.current || Date.now();
           const thinkingTime = Math.floor((Date.now() - startTime) / 1000);
 
-          const entities = data.payload?.annotated_entities || [];
-          setReviewResults(data.payload);
+          const payload = extractPayload(data);
+          const entities = Array.isArray(payload?.annotated_entities)
+            ? payload.annotated_entities
+            : [];
+          setReviewResults({ annotated_entities: entities });
           setAnalyzing(false);
           analysisStartedAt.current = null;
+
           const t = Date.now();
           if (entities.length > 0) {
             const n = entities.length;
@@ -239,7 +389,9 @@ export const useSocket = () => {
               ? " **수정 및 검토** 탭에서 **수정 승인**을 누르면 CAD에 반영됩니다."
               : " **수정 및 검토** 탭에서 내용을 확인하세요.";
             addMessage({
-              id: `r-${t}`, ts: t, sender: "agent",
+              id: `r-${t}`,
+              ts: t,
+              sender: "agent",
               text: `${n}건의 검토·수정 항목이 있습니다.${tail}`,
               timestamp: new Date().toISOString(),
               thinkingLogs: currentLogs,
@@ -247,7 +399,9 @@ export const useSocket = () => {
             });
           } else {
             addMessage({
-              id: `r-${t}`, ts: t, sender: "agent",
+              id: `r-${t}`,
+              ts: t,
+              sender: "agent",
               text: "검토 완료: 대기 항목이 없습니다.",
               timestamp: new Date().toISOString(),
               thinkingLogs: currentLogs,
@@ -260,12 +414,57 @@ export const useSocket = () => {
         case "DRAWING_EMPTY": {
           const t = Date.now();
           addMessage({
-            id: `d-${t}`, ts: t, sender: "agent",
+            id: `d-${t}`,
+            ts: t,
+            sender: "agent",
             text: "추출된 도면 데이터가 없습니다. 레이어가 켜져 있는지, 또는 선택된 객체가 유효한지 확인하세요.",
             timestamp: new Date().toISOString(),
           });
           setPipelineProgress(null);
           setAnalyzing(false);
+          break;
+        }
+
+        case "DRAWING_RESYNC": {
+          const payload = extractPayload(data);
+          const t = Date.now();
+          addMessage({
+            id: `sync-${t}`,
+            ts: t,
+            sender: "agent",
+            text: firstString(
+              data.message,
+              payload?.message,
+              "도면 변경사항 저장 또는 재동기화가 진행 중입니다. 완료 후 다시 시도해 주세요.",
+            ),
+            timestamp: new Date().toISOString(),
+          });
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
+          break;
+        }
+
+        case "CAD_DISCONNECTED": {
+          const isReviewWaiting = useAgentStore.getState().isAnalyzing;
+          if (!isReviewWaiting) break;
+
+          const payload = extractPayload(data);
+          const t = Date.now();
+          addMessage({
+            id: `cad-off-${t}`,
+            ts: t,
+            sender: "agent",
+            text: firstString(
+              data.message,
+              payload?.message,
+              "AutoCAD 플러그인이 연결되어 있지 않습니다. CAD Agent를 다시 연결한 뒤 검토해 주세요.",
+            ),
+            timestamp: new Date().toISOString(),
+          });
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
           break;
         }
 
@@ -291,28 +490,31 @@ export const useSocket = () => {
         }
 
         case "DOMAIN_MISMATCH": {
-          const p = data.payload || {};
+          const p = extractPayload(data) || {};
           setAnalyzing(false);
           setDomainMismatch({
-            predicted_domain:    p.predicted_domain,
+            predicted_domain: p.predicted_domain,
             predicted_domain_kr: p.predicted_domain_kr,
-            original_domain:     p.original_domain,
-            original_domain_kr:  p.original_domain_kr,
-            probabilities:       p.probabilities || {},
-            session_id:          data.session_id || "",
-            message:             p.message || "",
+            original_domain: p.original_domain,
+            original_domain_kr: p.original_domain_kr,
+            probabilities: p.probabilities || {},
+            session_id: (data.session_id as string) || "",
+            message: p.message || "",
           });
           break;
         }
 
         case "FIX_RESULT": {
-          const p = data.payload as {
+          const p = extractPayload(data) as {
             violation_id?: string;
             success?: boolean;
             applied_count?: number;
             total_count?: number;
             message?: string;
-          } | null;
+          } | undefined;
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
           const t = Date.now();
           addMessage({
             id: `fix-${t}`,
@@ -327,13 +529,15 @@ export const useSocket = () => {
         }
 
         case "CREATE_RESULT": {
-          // DrawCommandParser → CAD_ACTION → C# HandleCadAction → CREATE_RESULT 피드백
-          const p = data.payload as {
+          const p = extractPayload(data) as {
             success?: boolean;
             type?: string;
             layer?: string;
             message?: string;
-          } | null;
+          } | undefined;
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
           const t = Date.now();
           addMessage({
             id: `cr-${t}`,
@@ -355,13 +559,34 @@ export const useSocket = () => {
     socket.onclose = () => {
       if (connId.current !== myId) return;
       console.log("[React] WebSocket 연결 끊김 — 3초 후 재연결 시도");
+      if (useAgentStore.getState().isAnalyzing) {
+        const t = Date.now();
+        addMessage({
+          id: `ws-close-${t}`,
+          ts: t,
+          sender: "agent",
+          text: "서버 연결이 끊겨 진행 중인 요청을 중단했습니다. 연결이 복구되면 다시 시도해 주세요.",
+          timestamp: new Date().toISOString(),
+        });
+      }
+      setPipelineProgress(null);
+      setAnalyzing(false);
+      analysisStartedAt.current = null;
       setIsConnected(false);
+      setConnectionStatus("disconnected");
       clearTimers();
-      reconnectTimer.current = setTimeout(connect, RECONNECT_DELAY_MS);
+      reconnectTimer.current = setTimeout(() => {
+        setConnectionStatus("connecting");
+        connect();
+      }, RECONNECT_DELAY_MS);
     };
 
     socket.onerror = () => {
+      setPipelineProgress(null);
+      setAnalyzing(false);
+      analysisStartedAt.current = null;
       setIsConnected(false);
+      setConnectionStatus("disconnected");
       socket.close();
     };
   }, [
@@ -407,5 +632,5 @@ export const useSocket = () => {
     }
   }, []);
 
-  return { sendMessage, isConnected };
+  return { sendMessage, isConnected, connectionStatus };
 };

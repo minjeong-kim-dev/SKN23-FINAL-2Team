@@ -211,7 +211,7 @@ class FireWorkflowHandler:
                     mapping_table=context.get("mapping_table"),
                 )
                 elements = parsed.get("elements", [])
-
+                fire_topology = parsed.get("fire_topology") or {}
                 # 2a. Signal-to-Candidate 파이프라인 (Stage 1~3)
                 signals    = self.signal_extractor.extract(parsed)
                 candidates = self.candidate_generator.generate(signals)
@@ -237,7 +237,6 @@ class FireWorkflowHandler:
                     else:
                         effective_target = "ALL"
 
-                fire_topology = parsed.get("fire_topology") or {}
                 _spr_topo = fire_topology.get("sprinkler") or {}
                 nearest_spacings   = _spr_topo.get("nearest_distances") or []
                 spacing_candidates = (
@@ -385,7 +384,24 @@ class FireWorkflowHandler:
                     (el.get("id") or ""): el.get("position", {})
                     for el in elements
                 }
-                fixes = self.revision_agent.calculate_fix(violations, current_layout)
+                neighbor_map = {
+                    str(c.get("head") or ""): str(c.get("nearest_head") or "")
+                    for c in spacing_candidates
+                    if c.get("head") and c.get("nearest_head")
+                }
+                element_meta = {
+                    (el.get("id") or ""): {
+                        "block_name": el.get("block_name") or "",
+                        "layer": el.get("layer") or "",
+                        "fire_category": el.get("fire_category") or "",
+                    }
+                    for el in elements
+                }
+                fixes = self.revision_agent.calculate_fix(
+                    violations, current_layout,
+                    neighbor_map=neighbor_map,
+                    element_meta=element_meta,
+                )
 
                 logging.info(
                     "[FireDebug] call_review_agent report_items=%s fixes=%s",

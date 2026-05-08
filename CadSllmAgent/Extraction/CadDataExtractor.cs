@@ -495,16 +495,53 @@ namespace CadSllmAgent.Extraction
         }
 
         /// <summary>전체 추출 (DrawingRevisionTracker 용 wrapper)</summary>
-        public static CadDrawingData ExtractFull(Document doc) => Extract();
+        /// LockDocument 범위 안에서 호출되므로 MdiActiveDocument == doc 이 보장되나
+        /// 명시적으로 doc 을 검증해 잘못된 컨텍스트에서의 호출을 조기 감지한다.
+        public static CadDrawingData ExtractFull(Document doc)
+        {
+            if (doc == null) throw new ArgumentNullException(nameof(doc));
+            if (!ReferenceEquals(doc, AcApp.DocumentManager.MdiActiveDocument))
+                throw new InvalidOperationException(
+                    "[CadDataExtractor] ExtractFull: doc is not MdiActiveDocument. " +
+                    "Call from within LockDocument + ExecuteInApplicationContext.");
+            return Extract();
+        }
 
         /// <summary>지정된 handle 집합에 해당하는 엔티티만 추출</summary>
         public static List<CadEntity> ExtractByHandles(Document doc, HashSet<string> handles)
         {
             if (handles.Count == 0) return new List<CadEntity>();
-            var full = Extract();
-            return (full.Entities ?? new List<CadEntity>())
-                .Where(e => !string.IsNullOrEmpty(e.Handle) && handles.Contains(e.Handle))
-                .ToList();
+
+            var result = new List<CadEntity>();
+            using var tr = doc.Database.TransactionManager.StartTransaction();
+
+            foreach (var handleStr in handles)
+            {
+                if (string.IsNullOrWhiteSpace(handleStr)) continue;
+
+                try
+                {
+                    if (!long.TryParse(handleStr, System.Globalization.NumberStyles.HexNumber, null, out var h))
+                        continue;
+
+                    var objId = doc.Database.GetObjectId(false, new Handle(h), 0);
+                    if (objId.IsNull) continue;
+
+                    if (tr.GetObject(objId, OpenMode.ForRead, false) is Entity ent)
+                    {
+                        var cadEnt = BuildCadEntity(tr, ent);
+                        if (cadEnt != null)
+                            result.Add(cadEnt);
+                    }
+                }
+                catch
+                {
+                    // 삭제되었거나 현재 DB에서 찾을 수 없는 handle은 delta의 erased/dirty 정보로 처리된다.
+                }
+            }
+
+            tr.Commit();
+            return result;
         }
 
         public static string ToJson(CadDrawingData data) =>

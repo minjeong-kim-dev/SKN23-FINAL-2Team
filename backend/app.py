@@ -22,6 +22,7 @@ from backend.api.routers import (
     cad_interop, session_api, websocket,
     license_api,
     drawing_state_router,
+    plugin_api,
 )
 from backend.workers.scheduler import setup_scheduler
 from backend.core.database import engine
@@ -106,6 +107,7 @@ app.include_router(health_api.router, prefix="/api/v1", tags=["health"])
 app.include_router(cad_interop.router, prefix="/api/v1/cad", tags=["cad"])
 app.include_router(drawing_state_router.router, prefix="/api/v1/cad/drawings", tags=["drawing-state"])
 app.include_router(license_api.router, prefix="/api/v1/licenses", tags=["licenses"])
+app.include_router(plugin_api.router, prefix="/api/v1/plugin", tags=["plugin"])
 
 # 2. WebSocket 라우터 등록 (prefix 없이 직접 연결)
 app.include_router(websocket.router)
