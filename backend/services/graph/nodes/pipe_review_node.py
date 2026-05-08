@@ -748,23 +748,81 @@ def _lines_to_bullet_block(p: str) -> str:
 def _spec_text_to_readable_markdown(s: str) -> str:
     """
     `---` 로 이어 붙은 시방/규정 덩어리 → 제목(###)+목록/문단.
-    (LLM 직답·청크 본문 공통)
+    RAG 원문은 요약하지 않고, 표는 원형을 최대한 보존합니다.
     """
     if not s or not s.strip():
         return s
     s = s.strip()
+    if _contains_backslash_table(s):
+        return _backslash_table_to_markdown(s)
+    if _contains_markdown_table(s):
+        return s
     parts = re.split(r"(?:\r?\n)\s*---\s*(?:\r?\n)?|\n\s*---\s*\n|\s+---\s+|\n---\n", s)
     parts = [p.strip() for p in parts if p.strip()]
     if not parts:
         return s
     if len(parts) == 1:
         return _lines_to_bullet_block(parts[0])
-    blocks: list[str] = [f"### {i} · 요약\n\n{_lines_to_bullet_block(p)}" for i, p in enumerate(parts, 1)]
+    blocks: list[str] = [f"### {i} · 원문 발췌\n\n{_lines_to_bullet_block(p)}" for i, p in enumerate(parts, 1)]
     return "\n\n".join(blocks)
 
 
-def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 5) -> str:
-    """RAG 청크 리스트 → 제목(####)+본문(가독성 정리)."""
+def _contains_markdown_table(text: str) -> bool:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    table_lines = sum(1 for ln in lines if ln.count("|") >= 2)
+    separator_lines = sum(1 for ln in lines if re.fullmatch(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?", ln))
+    return table_lines >= 2 and (separator_lines >= 1 or table_lines >= 3)
+
+
+def _split_backslash_table_row(line: str) -> list[str]:
+    stripped = (line or "").strip().strip("\\")
+    if stripped.count("\\") < 2:
+        return []
+    return [p.strip() for p in re.split(r"\s*\\+\s*", stripped) if p.strip()]
+
+
+def _contains_backslash_table(text: str) -> bool:
+    rows = [_split_backslash_table_row(ln) for ln in (text or "").splitlines()]
+    rows = [row for row in rows if len(row) >= 2]
+    return len(rows) >= 2
+
+
+def _backslash_table_to_markdown(text: str) -> str:
+    """DB content의 backslash 구분 표를 값 손실 없이 Markdown 표로만 정규화합니다."""
+    lines = (text or "").splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        row = _split_backslash_table_row(lines[i])
+        if len(row) < 2:
+            out.append(lines[i])
+            i += 1
+            continue
+
+        block: list[list[str]] = []
+        while i < len(lines):
+            next_row = _split_backslash_table_row(lines[i])
+            if len(next_row) < 2:
+                break
+            block.append(next_row)
+            i += 1
+
+        if len(block) < 2:
+            out.extend(" \\ ".join(r) for r in block)
+            continue
+
+        width = max(len(r) for r in block)
+        normalized = [r + [""] * (width - len(r)) for r in block]
+        header = normalized[0]
+        out.append("| " + " | ".join(header) + " |")
+        out.append("| " + " | ".join(["---"] * width) + " |")
+        for data_row in normalized[1:]:
+            out.append("| " + " | ".join(data_row) + " |")
+    return "\n".join(out).strip()
+
+
+def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 8) -> str:
+    """RAG 청크 리스트 → 원문 발췌. 표/조항은 LLM 요약 없이 그대로 보여줍니다."""
     out_parts: list[str] = []
     n = 0
     for r in chunks:
@@ -779,10 +837,16 @@ def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 5)
         name = (r.get("doc_name") or f"시방 발췌 {n}").strip()
         if len(name) > 100:
             name = name[:97] + "…"
-        inner = (
-            _spec_text_to_readable_markdown(content) if ("---" in content) else _lines_to_bullet_block(content)
-        )
-        out_parts.append(f"#### {name}\n\n{inner}")
+        meta: list[str] = []
+        if r.get("section_id"):
+            meta.append(f"section={r.get('section_id')}")
+        if r.get("chunk_index") is not None:
+            meta.append(f"chunk={r.get('chunk_index')}")
+        if r.get("chunk_type"):
+            meta.append(f"type={r.get('chunk_type')}")
+        meta_line = f"`{' · '.join(meta)}`\n\n" if meta else ""
+        inner = _spec_text_to_readable_markdown(content)
+        out_parts.append(f"#### {n}. {name}\n\n{meta_line}{inner}")
     if not out_parts:
         return "관련 시방 조항을 찾지 못했습니다."
     return "\n\n".join(out_parts)
@@ -815,16 +879,7 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
         if agent == "query" and isinstance(result, list):
             ch_list = [r for r in result if isinstance(r, dict) and (r.get("content") or "").strip()]
             if ch_list:
-                context_text = _rag_chunks_to_readable_markdown(ch_list)
-                prompt = (
-                    f"다음은 검색된 배관 시방서 및 규정 내용입니다. 이 정보를 바탕으로 사용자의 질문에 자연스럽고 친절하게 요약된 답변을 작성해주세요.\n"
-                    f"답변은 Markdown 형식을 사용하여 보기 좋게 정리해주세요.\n\n"
-                    f"[검색 결과]\n{context_text}\n\n"
-                    f"사용자 질문: {state.get('user_request')}"
-                )
-                from backend.services import llm_service
-                summary = await llm_service.generate_answer([{"role": "user", "content": prompt}])
-                final_message = summary if isinstance(summary, str) else context_text
+                final_message = _rag_chunks_to_readable_markdown(ch_list)
             else:
                 final_message = "관련 시방 조항을 찾지 못했습니다."
                 
@@ -835,6 +890,8 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             response_meta = {
                 "answer_type": "rag_query",
                 "used_rag": bool(result),
+                "answer_mode": "exact_rag_excerpt",
+                "summarized": False,
                 "retrieval": _retrieval_block_compact(meta_rows),
             }
 
@@ -866,6 +923,7 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                     "related_handles": v.get("related_handles"),
                     "group_id": v.get("group_id"),
                     "display_object_id": v.get("display_object_id"),
+                    "proposed_action": v.get("proposed_action"),
                 }
                 for idx, v in enumerate(low_conf)
                 if isinstance(v, dict)

@@ -303,8 +303,6 @@ async def _selected_command_fix_for_pipe(
     user_request = (context.get("user_request") or "").strip()
     if not user_request:
         return None
-    if not _DIRECT_MODIFY_RE.search(user_request):
-        return None
 
     active_ids_str = {str(x) for x in active_ids if x}
     active_ids_ordered = [str(x) for x in (context.get("active_object_ids_ordered") or []) if x]
@@ -314,6 +312,24 @@ async def _selected_command_fix_for_pipe(
             handles.append(handle)
     if not handles:
         handles = sorted(active_ids_str)
+
+    entity_by_handle = {
+        str(e.get("handle") or e.get("id")): e
+        for e in elements or []
+        if isinstance(e, dict) and (e.get("handle") or e.get("id"))
+    }
+    parser_cmd = await PipeDrawCommandParser().parse(user_request, handles, entity_by_handle)
+    result = _command_result_from_cad_cmd(parser_cmd, user_request) if parser_cmd is not None else None
+    if result is not None:
+        logging.info(
+            "[PipeActionAgent] pipe draw command parser handled request handles=%d fixes=%d",
+            len(handles),
+            len(result.get("fixes") or []),
+        )
+        return result
+
+    if not _DIRECT_MODIFY_RE.search(user_request):
+        return None
 
     cad_cmd = await _llm_modify_cad_cmd(user_request, handles, elements)
     result = _command_result_from_cad_cmd(cad_cmd, user_request) if cad_cmd is not None else None

@@ -58,6 +58,7 @@ namespace CadSllmAgent
                 //    기존 Document의 핸들러는 HookSelectionEvents 내부에서 자동 해제됨
                 // 이거 지우면 가만 안둠 !!!!!!!! (중요중요중요)
                 CadDataExtractor.HookSelectionEvents(forceRehook: true);
+                DrawingRevisionTracker.RefreshSnapshotBaselineForActiveDocument("document_activated");
 
                 var dir = TempSpecLinkService.GetActiveDwgDirectory();
                 if (!string.IsNullOrEmpty(dir))

@@ -136,6 +136,7 @@ namespace CadSllmAgent.UI
                                     PluginEntry.OrgId    = p.TryGetProperty("org_id",    out var o) ? (o.GetString() ?? "") : "";
                                     PluginEntry.DeviceId = p.TryGetProperty("device_id", out var d) ? (d.GetString() ?? "") : "";
                                     Log($"[CAD-Agent] SESSION_INFO 수신 → OrgId={PluginEntry.OrgId}, DeviceId={PluginEntry.DeviceId}");
+                                    DrawingRevisionTracker.RefreshSnapshotBaselineForActiveDocument("session_info");
                                 }
                                 else if (action == "TEMP_SPEC_SELECTION")
                                 {

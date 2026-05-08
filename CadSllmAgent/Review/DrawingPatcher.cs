@@ -844,6 +844,13 @@ namespace CadSllmAgent.Review
             if (fix.NewText == null) return false;
             if (obj is MText mt) { mt.Contents = fix.NewText; return true; }
             else if (obj is DBText dt) { dt.TextString = fix.NewText; return true; }
+            else if (obj is MLeader ml && ml.ContentType == ContentType.MTextContent && ml.MText != null)
+            {
+                var leaderText = ml.MText;
+                leaderText.Contents = fix.NewText;
+                ml.MText = leaderText;
+                return true;
+            }
             return false;
         }
 
@@ -852,6 +859,13 @@ namespace CadSllmAgent.Review
             if (fix.NewHeight == null) return false;
             if (obj is MText mt) { mt.TextHeight = fix.NewHeight.Value; return true; }
             else if (obj is DBText dt) { dt.Height = fix.NewHeight.Value; return true; }
+            else if (obj is MLeader ml && ml.ContentType == ContentType.MTextContent && ml.MText != null)
+            {
+                var leaderText = ml.MText;
+                leaderText.TextHeight = fix.NewHeight.Value;
+                ml.MText = leaderText;
+                return true;
+            }
             return false;
         }
 

@@ -69,7 +69,8 @@ _TITLE_TEXT_FALLBACK_RE = re.compile(
     re.IGNORECASE,
 )
 _PIPE_ANNOTATION_TEXT_RE = re.compile(
-    r"가스|GAS|LPG|LNG|배관|누설|경보기|차단기|콕|후크콕|레듀샤|밸브|VALVE|"
+    r"가스|GAS|LPG|LNG|배관|누설|경보기|차단기|콕|후크콕|휴즈콕|퓨즈콕|"
+    r"레듀샤|레듀셔|리듀서|REDUCER|밸브|VALVE|"
     r"\bDN\s*\d+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\s*A\b|\bG\b",
     re.IGNORECASE,
 )
@@ -510,6 +511,20 @@ def _filter_by_handles(entities: list[dict], handles: set[str]) -> list[dict]:
     return [e for e in entities if str(e.get("handle", "")) in handles]
 
 
+def _append_pipe_annotation_text_context(target: list[dict], candidates: list[dict]) -> list[dict]:
+    """Keep pipe annotation TEXT context available after focus/active filtering."""
+    seen = {str(e.get("handle") or "") for e in target if isinstance(e, dict)}
+    out = list(target)
+    for e in candidates:
+        h = str(e.get("handle") or "")
+        if not h or h in seen:
+            continue
+        if _is_pipe_annotation_text_entity(e):
+            out.append(e)
+            seen.add(h)
+    return out
+
+
 def _bbox_extents(b: dict[str, Any] | None) -> tuple[float, float, float, float] | None:
     if not b or not isinstance(b, dict):
         return None
@@ -777,8 +792,10 @@ def build_pipe_review_layout(
             if isinstance(e, dict) and e.get("handle")
         }
         target_mep = _filter_by_handles(mep_all, fh)
+        target_mep = _append_pipe_annotation_text_context(target_mep, mep_all)
     elif active_ids:
         target_mep = _filter_by_handles(mep_all, set(active_ids))
+        target_mep = _append_pipe_annotation_text_context(target_mep, mep_all)
 
     layer_name_roles = _build_layer_name_roles(entities, db_role_map, ncs_mep_prefix)
     layers_indexed = _build_layers_indexed(drawing_data, layer_name_roles)
