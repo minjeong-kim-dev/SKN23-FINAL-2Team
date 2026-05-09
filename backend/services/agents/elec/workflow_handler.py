@@ -299,7 +299,14 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             )
             return {
                 "agent": "review",
-                "result": {"report": report, "fixes": fixes, "rag_references": rag_results},
+                "result": {
+                    "report": report,
+                    "fixes": fixes,
+                    "rag_references": rag_results,
+                    # KPI(recall_lower_bound) 산출용 — det_violations 는 위 254행에서 violations 에
+                    # 합쳐졌지만, 평가 모듈은 "결정론적 검사가 잡은 집합"을 따로 알아야 함.
+                    "deterministic_violations": det_violations or [],
+                },
             }
 
         # ── call_action_agent ─────────────────────────────────────────────────

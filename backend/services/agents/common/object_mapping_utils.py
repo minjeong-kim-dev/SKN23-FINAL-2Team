@@ -21,7 +21,7 @@ from backend.services.agents.common.multi_object_mapper import (
 _log = logging.getLogger(__name__)
 
 # ── 도메인별 레이어 보너스 (공용 상수) ────────────────────────────────────────
-# (과거 L4 등 특정 레이어 가산점이 있었으나, 모호성 제거를 위해 보수적으로 운영)
+# (과거 특정 레이어 가산점이 있었으나, 모호성 제거를 위해 보수적으로 운영)
 PIPE_LAYER_BONUS = None
 ELEC_LAYER_BONUS = None
 ARCH_LAYER_BONUS = LayerBonusConfig(block_layer="A-AREA", text_layer="A-ANNO", bonus=15.0)
@@ -83,7 +83,7 @@ async def run_object_mapping(
     arch_handles: set[str] = set()
     if filter_arch_layers:
         from backend.services.arch_pipe_layer_split import split_entities_by_layer_role
-        # 고도화된 통계 기반 분류기 사용 (L4, L3 등 대응)
+        # 고도화된 통계 기반 분류기 사용 (프로젝트별 혼합 레이어 대응)
         arch_list, _, _, _, _ = split_entities_by_layer_role(
             raw, drawing_data=drawing_data
         )

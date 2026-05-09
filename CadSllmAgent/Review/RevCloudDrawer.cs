@@ -238,8 +238,8 @@ namespace CadSllmAgent.Review
                 cloud = BuildCloudPolyline(x1, y1, x2, y2);
             cloud.Layer = targetLayer;
             cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(ColorMethod.ByAci, colorIdx);
-            if (isLowConf)
-                cloud.Linetype = "DASHED";  // ACAD 기본 DASHED 선종류 (없으면 BYLAYER)
+            if (isLowConf && EnsureLinetype(db, tr, "DASHED"))
+                cloud.Linetype = "DASHED";  // ACAD 기본 DASHED 선종류 (없으면 BYLAYER 유지)
             btr.AppendEntity(cloud);
             tr.AddNewlyCreatedDBObject(cloud, true);
 
@@ -640,6 +640,31 @@ namespace CadSllmAgent.Review
             var layer = new LayerTableRecord { Name = layerName };
             lt.Add(layer);
             tr.AddNewlyCreatedDBObject(layer, true);
+        }
+
+        // 도면에 등록되지 않은 Linetype을 ACAD 표준 라이브러리에서 로드한다.
+        // 로드 실패 시 호출자는 BYLAYER 로 두어야 한다 (eKeyNotFound 방지).
+        private static bool EnsureLinetype(Database db, Transaction tr, string linetypeName)
+        {
+            if (string.IsNullOrWhiteSpace(linetypeName)) return false;
+
+            var ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+            if (ltt.Has(linetypeName)) return true;
+
+            foreach (var fileName in new[] { "acad.lin", "acadiso.lin" })
+            {
+                try
+                {
+                    db.LoadLineTypeFile(linetypeName, fileName);
+                    ltt = (LinetypeTable)tr.GetObject(db.LinetypeTableId, OpenMode.ForRead);
+                    if (ltt.Has(linetypeName)) return true;
+                }
+                catch
+                {
+                    // 다음 표준 파일로 폴백
+                }
+            }
+            return false;
         }
 
         private static void RegisterXDataApp(Database db, Transaction tr)

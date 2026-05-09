@@ -20,6 +20,10 @@ _ORPHAN_ANNOTATION_NEAR_MM = 250.0
 _PIPE_ANNOTATION_SUPPRESS_NEAR_MM = 300.0
 _GENERIC_ANNOTATION_SEGMENT_NEAR_MM = 700.0
 _GENERIC_CONNECTABLE_MIN_MM = 1500.0
+_PIPE_AXIS_FIX_COS_TOL = 0.98
+_PIPE_AXIS_POINT_TOL_MM = 2.0
+_EXISTING_CONNECTION_TOL_MM = 2.0
+_WEAK_TOPOLOGY_EVIDENCE = frozenset({"layer_annotation_style", "near_pipe_annotation"})
 _QA_FIX_LAYER = "AI_PIPE_QA_FIX"
 _PIPE_LAYER_RE = re.compile(
     r"GAS|PIPE|PIPING|배관|급수|급탕|배수|위생|소화|SPRINK|CWS|HWS|FIRE|"
@@ -27,6 +31,8 @@ _PIPE_LAYER_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_LAYER_RE = re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", re.IGNORECASE)
+_PIPE_SIZE_TEXT_RE = re.compile(r"^\s*\d{2,3}(?:\s+\d{2,3}){0,2}\s*$")
+_SANITARY_SYSTEM_TEXT_RE = re.compile(r"^\s*(?:D|S|V|SD|FD|VP|CW|HW|CWS|HWS)\s*$", re.IGNORECASE)
 
 
 def _raw_type(el: dict) -> str:
@@ -137,6 +143,40 @@ def _dist(a: tuple[float, float] | None, b: tuple[float, float] | None) -> float
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def _unit_vector(
+    a: tuple[float, float] | None,
+    b: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    if not a or not b:
+        return None
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = math.hypot(dx, dy)
+    if length <= 1e-9:
+        return None
+    return dx / length, dy / length
+
+
+def _line_axis(el: dict) -> tuple[float, float] | None:
+    start, end = _endpoints(el)
+    return _unit_vector(start, end)
+
+
+def _axis_aligned(
+    axis: tuple[float, float] | None,
+    a: tuple[float, float] | None,
+    b: tuple[float, float] | None,
+    *,
+    unit_factor: float = 1.0,
+) -> bool:
+    move_axis = _unit_vector(a, b)
+    if not axis or not move_axis or not a or not b:
+        return False
+    dot_ok = abs(axis[0] * move_axis[0] + axis[1] * move_axis[1]) >= _PIPE_AXIS_FIX_COS_TOL
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    offset_mm = abs(dx * axis[1] - dy * axis[0]) * unit_factor
+    return dot_ok and offset_mm <= _PIPE_AXIS_POINT_TOL_MM
+
+
 def _line_length_mm(el: dict, unit_factor: float) -> float:
     value = el.get("length")
     try:
@@ -169,10 +209,17 @@ def _point_segment_distance(
 
 def _is_strong_pipe_note_text(text: str) -> bool:
     compact = str(text or "").replace(" ", "").upper()
+    values = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", text or "")]
     return bool(
         compact in {"G", "GAS", "LPG", "LNG"}
+        or _SANITARY_SYSTEM_TEXT_RE.match(text or "")
         or compact.startswith("DN")
         or compact.endswith("A") and compact[:-1].replace(".", "", 1).isdigit()
+        or (
+            _PIPE_SIZE_TEXT_RE.match(text or "")
+            and values
+            and all(10.0 <= v <= 300.0 for v in values)
+        )
     )
 
 
@@ -192,6 +239,9 @@ def _pipe_annotation_points(elements: list[dict]) -> list[tuple[str, tuple[float
 
 def _is_generic_non_pipe_layer(el: dict) -> bool:
     layer = str(el.get("layer") or "").strip()
+    role = str(el.get("layer_role") or "").lower()
+    if role == "mep" or bool(el.get("flag_for_piping_agent")):
+        return False
     return bool(_GENERIC_LAYER_RE.match(layer) and not _PIPE_LAYER_RE.search(layer))
 
 
@@ -297,19 +347,64 @@ def _has_element_pipe_evidence(el: dict) -> bool:
     )
 
 
+def _has_local_pipe_attrs(el: dict) -> bool:
+    """Return True for pipe evidence attached to the entity itself.
+
+    Upstream layer statistics are useful context, but user-visible continuity
+    QA needs evidence attached to the entity itself or to a trusted pipe layer.
+    """
+    attrs = el.get("attributes") or el.get("properties") or {}
+    material = str(el.get("material") or "").upper()
+    return bool(
+        el.get("flag_for_piping_agent")
+        or el.get("diameter_mm")
+        or material not in {"", "UNKNOWN", "NONE"}
+        or attrs.get("SIZE")
+        or attrs.get("DIAMETER")
+        or attrs.get("MATERIAL")
+        or attrs.get("TAG_NAME")
+    )
+
+
 def _has_only_annotation_style_evidence(el: dict, run: dict | None = None) -> bool:
-    if not _is_generic_non_pipe_layer(el):
-        return False
     topology_evidence = bool(
         run
         and _handle(el) in {str(h) for h in (run.get("handles") or [])}
-        and str(el.get("topology_pipe_evidence") or "") == "layer_annotation_style"
+        and str(el.get("topology_pipe_evidence") or "") in _WEAK_TOPOLOGY_EVIDENCE
     )
+    return bool(topology_evidence and not _has_local_pipe_attrs(el))
+
+
+def _has_strong_pipe_evidence(el: dict, run: dict | None = None) -> bool:
+    attrs = el.get("attributes") or el.get("properties") or {}
+    layer = str(el.get("layer") or "").strip()
+    role = str(el.get("layer_role") or "").lower()
+    material = str(el.get("material") or "").upper()
+    run_material = str((run or {}).get("material") or "").upper()
+    has_local_attrs = bool(
+        el.get("flag_for_piping_agent")
+        or el.get("diameter_mm")
+        or material not in {"", "UNKNOWN", "NONE"}
+        or attrs.get("SIZE")
+        or attrs.get("DIAMETER")
+        or attrs.get("MATERIAL")
+        or attrs.get("TAG_NAME")
+    )
+    if has_local_attrs or _PIPE_LAYER_RE.search(layer):
+        return True
+    if _is_generic_non_pipe_layer(el):
+        return False
+    if (run or {}).get("connected_blocks"):
+        return True
     return bool(
-        topology_evidence
-        and not _has_element_pipe_evidence(el)
-        and not _has_explicit_pipe_evidence(el, run)
+        role == "mep"
+        or (run or {}).get("diameter_mm")
+        or run_material not in {"", "UNKNOWN", "NONE"}
     )
+
+
+def _is_weak_generic_pipe_candidate(el: dict, run: dict | None = None) -> bool:
+    return bool(_is_generic_non_pipe_layer(el) and not _has_strong_pipe_evidence(el, run))
 
 
 def _is_connectable_pipe_geometry(
@@ -323,8 +418,8 @@ def _is_connectable_pipe_geometry(
 
     A symbol/leader can be pipe-related, especially after nearby text such as
     "G" or "20A" enriches it with pipe attributes. That is useful context for
-    topology, but it should not by itself make a generic-layer symbol a pipe
-    centerline whose endpoints must connect.
+    topology, but weak inferred context should not by itself make a symbol or
+    leader a pipe centerline whose endpoints must connect.
     """
     if _raw_type(el) not in _LINE_TYPES or _is_arch_or_aux(el):
         return False
@@ -336,14 +431,14 @@ def _is_connectable_pipe_geometry(
     role = str(el.get("layer_role") or "").lower()
     pipe_layer = bool(_PIPE_LAYER_RE.search(layer))
 
-    if _GENERIC_LAYER_RE.match(layer) and not pipe_layer:
-        # User-drawn symbols often live on generic layers such as L2/L6. Layer
-        # mapping may still mark them as MEP, so require real pipe evidence for
+    if _is_generic_non_pipe_layer(el) and not pipe_layer:
+        # User-drawn symbols often live on ambiguous project layers. Layer
+        # mapping can still mark them as MEP, so require real pipe evidence for
         # QA. Topology's layer_annotation_style hint is intentionally weak: it
         # may help build candidate runs, but it must not create user-visible
         # gap/mismatch/dangling issues by itself.
         length_mm = _line_length_mm(el, unit_factor)
-        # For generic CAD layers, run-level material can be inherited from a
+        # For weak inferred candidates, run-level material can be inherited from a
         # nearby note after topology groups weak lines. Treat only element-local
         # evidence as strong enough to emit QA.
         explicit_evidence = _has_element_pipe_evidence(el)
@@ -356,7 +451,7 @@ def _is_connectable_pipe_geometry(
             return False
         if (
             allow_weak_annotation_context
-            and str(el.get("topology_pipe_evidence") or "") == "layer_annotation_style"
+            and str(el.get("topology_pipe_evidence") or "") in _WEAK_TOPOLOGY_EVIDENCE
             and length_mm >= _MIN_DANGLING_LENGTH_MM
         ):
             return True
@@ -388,6 +483,33 @@ def _fix_point(point: dict | None) -> dict[str, float] | None:
         return None
 
 
+def _has_existing_line_connection(
+    point: dict | None,
+    el_map: dict[str, dict],
+    *,
+    owner_handle: str,
+    target_handle: str,
+    unit_factor: float,
+) -> bool:
+    """Return True when the point is already connected to another line entity."""
+    p = _dict_point(point)
+    if not p:
+        return False
+    tol = _EXISTING_CONNECTION_TOL_MM / max(unit_factor, 1e-9)
+    excluded = {str(owner_handle or ""), str(target_handle or "")}
+    for handle, el in el_map.items():
+        if str(handle) in excluded:
+            continue
+        if _raw_type(el) not in _LINE_TYPES or _is_arch_or_aux(el):
+            continue
+        if el.get("exclude_from_pipe_topology") or str(el.get("connectivity_role") or "").lower() == "symbol":
+            continue
+        start, end = _endpoints(el)
+        if _point_segment_distance(p, start, end) <= tol:
+            return True
+    return False
+
+
 def _pipe_layer(el: dict, fallback: str = _QA_FIX_LAYER) -> str:
     layer = str(el.get("layer") or "").strip()
     if layer and layer.upper() not in {"0", "DEFPOINTS"}:
@@ -401,10 +523,17 @@ def _text_value(el: dict) -> str:
 
 def _is_orphan_pipe_annotation_text(text: str) -> bool:
     compact = str(text or "").replace(" ", "").upper()
+    values = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", text or "")]
     return bool(
         compact in {"G", "GAS", "LPG", "LNG"}
+        or _SANITARY_SYSTEM_TEXT_RE.match(text or "")
         or compact.startswith("DN")
         or (compact.endswith("A") and compact[:-1].replace(".", "", 1).isdigit())
+        or (
+            _PIPE_SIZE_TEXT_RE.match(text or "")
+            and values
+            and all(10.0 <= v <= 300.0 for v in values)
+        )
     )
 
 
@@ -428,15 +557,111 @@ def _create_line_fix(
     }
 
 
+def _create_aligned_gap_fix(
+    a_el: dict,
+    b_el: dict,
+    *,
+    start: dict | None,
+    end: dict | None,
+    layer: str,
+    reason: str,
+    unit_factor: float,
+) -> dict[str, Any] | None:
+    s = _dict_point(start)
+    e = _dict_point(end)
+    if not s or not e:
+        return None
+    if not (
+        _axis_aligned(_line_axis(a_el), s, e, unit_factor=unit_factor)
+        and _axis_aligned(_line_axis(b_el), s, e, unit_factor=unit_factor)
+    ):
+        return None
+    return _create_line_fix(start=start, end=end, layer=layer, reason=reason)
+
+
+def _manual_connection_review_action(
+    *,
+    start: dict | None,
+    end: dict | None,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "type": "MANUAL_REVIEW",
+        "reason": reason,
+        "cloud_shape": "SEGMENT",
+        "cloud_from": start,
+        "cloud_to": end,
+    }
+
+
+def _create_aligned_endpoint_geometry_fix(
+    el: dict,
+    *,
+    endpoint: dict | None,
+    target: dict | None,
+    reason: str,
+    unit_factor: float,
+) -> dict[str, Any] | None:
+    ep = _dict_point(endpoint)
+    tp = _dict_point(target)
+    if not ep or not tp or not _axis_aligned(_line_axis(el), ep, tp, unit_factor=unit_factor):
+        return None
+
+    rt = _raw_type(el)
+    start, end = _endpoints(el)
+    target_point = {"x": round(tp[0], 3), "y": round(tp[1], 3)}
+    tol = 0.01
+    base: dict[str, Any] = {
+        "type": "GEOMETRY",
+        "modification_tier": 2,
+        "reason": reason,
+    }
+
+    if rt == "LINE":
+        if _dist(ep, start) <= tol:
+            return {**base, "new_start": target_point}
+        if _dist(ep, end) <= tol:
+            return {**base, "new_end": target_point}
+        return None
+
+    if rt in {"POLYLINE", "LWPOLYLINE"}:
+        raw_vertices = el.get("vertices") or []
+        vertices: list[dict[str, float]] = []
+        for v in raw_vertices:
+            p = _pt({"p": v}, "p") if isinstance(v, dict) else None
+            if not p:
+                return None
+            try:
+                bulge = float(v.get("bulge") or 0.0)
+            except (TypeError, ValueError):
+                bulge = 0.0
+            vertices.append({"x": round(p[0], 3), "y": round(p[1], 3), "bulge": round(bulge, 6)})
+        if len(vertices) < 2:
+            return None
+        first = (vertices[0]["x"], vertices[0]["y"])
+        last = (vertices[-1]["x"], vertices[-1]["y"])
+        if _dist(ep, first) <= tol:
+            vertices[0]["x"], vertices[0]["y"] = target_point["x"], target_point["y"]
+            return {**base, "new_vertices": vertices}
+        if _dist(ep, last) <= tol:
+            vertices[-1]["x"], vertices[-1]["y"] = target_point["x"], target_point["y"]
+            return {**base, "new_vertices": vertices}
+    return None
+
+
 def _create_overshoot_trim_fix(
     el: dict,
     *,
     touch_point: dict | None,
     overshoot_end: dict | None,
+    unit_factor: float,
 ) -> dict[str, Any] | None:
     touch = _fix_point(touch_point)
     tail = _dict_point(overshoot_end)
     if not touch or not tail:
+        return None
+    touch_tuple = (touch["x"], touch["y"])
+    if not _axis_aligned(_line_axis(el), tail, touch_tuple, unit_factor=unit_factor):
         return None
 
     rt = _raw_type(el)
@@ -614,11 +839,13 @@ def run_drawing_qa_checks(
             continue
         ea = el_map.get(ha, {})
         eb = el_map.get(hb, {})
+        run_a = run_by_handle.get(ha)
+        run_b = run_by_handle.get(hb)
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
         if not (
-            _is_connectable_pipe_geometry(ea, run_by_handle.get(ha), unit_factor=unit_factor)
-            and _is_connectable_pipe_geometry(eb, run_by_handle.get(hb), unit_factor=unit_factor)
+            _is_connectable_pipe_geometry(ea, run_a, unit_factor=unit_factor)
+            and _is_connectable_pipe_geometry(eb, run_b, unit_factor=unit_factor)
         ):
             continue
         gap_mm = float(gap.get("gap_mm") or 0)
@@ -629,11 +856,18 @@ def run_drawing_qa_checks(
             or _generic_line_near_pipe_annotation(eb, annotation_points, unit_factor)
         ):
             continue
-        proposed = _create_line_fix(
+        weak_generic_pair = (
+            _is_weak_generic_pipe_candidate(ea, run_a)
+            or _is_weak_generic_pipe_candidate(eb, run_b)
+        )
+        proposed = _create_aligned_gap_fix(
+            ea,
+            eb,
             start=gap.get("from_point"),
             end=gap.get("to_point"),
             layer=_pipe_layer(ea),
             reason="끊어진 배관 끝점 사이에 연결 선분을 생성합니다.",
+            unit_factor=unit_factor,
         )
         if proposed:
             proposed.update({
@@ -641,6 +875,17 @@ def run_drawing_qa_checks(
                 "cloud_from": gap.get("from_point"),
                 "cloud_to": gap.get("to_point"),
             })
+        else:
+            if weak_generic_pair:
+                continue
+            proposed = _manual_connection_review_action(
+                start=gap.get("from_point"),
+                end=gap.get("to_point"),
+                reason=(
+                    "Detected pipe endpoints are close, but the gap is not aligned "
+                    "with both pipe axes. Review endpoint and angle before fixing."
+                ),
+            )
         issues.append(_issue(
             equipment_id=ha,
             issue_type="drawing_quality_pipe_gap",
@@ -655,7 +900,11 @@ def run_drawing_qa_checks(
             related_handles=[ha, hb],
             group_id=f"pipe_gap:{ha}:{hb}",
             display_object_id=f"{ha} <-> {hb}",
-            confidence_reason="topology_broken_gap",
+            confidence_reason=(
+                "topology_broken_gap_aligned_weak_generic"
+                if weak_generic_pair
+                else "topology_broken_gap"
+            ),
             proposed_action=proposed,
         ))
 
@@ -666,19 +915,21 @@ def run_drawing_qa_checks(
             continue
         ea = el_map.get(ha, {})
         eb = el_map.get(hb, {})
+        run_a = run_by_handle.get(ha)
+        run_b = run_by_handle.get(hb)
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
         allow_weak_annotation_context = ha in virtual_handles or hb in virtual_handles
         if not (
             _is_connectable_pipe_geometry(
                 ea,
-                run_by_handle.get(ha),
+                run_a,
                 unit_factor=unit_factor,
                 allow_weak_annotation_context=allow_weak_annotation_context,
             )
             and _is_connectable_pipe_geometry(
                 eb,
-                run_by_handle.get(hb),
+                run_b,
                 unit_factor=unit_factor,
                 allow_weak_annotation_context=allow_weak_annotation_context,
             )
@@ -687,11 +938,29 @@ def run_drawing_qa_checks(
         offset_mm = float(item.get("offset_mm") or 0)
         if offset_mm <= 0:
             continue
-        proposed = _create_line_fix(
-            start=item.get("endpoint"),
-            end=item.get("nearest_point"),
-            layer=_pipe_layer(ea),
-            reason="접속점과 대상 배관 사이에 짧은 연결 선분을 생성합니다.",
+        if _has_existing_line_connection(
+            item.get("endpoint"),
+            el_map,
+            owner_handle=ha,
+            target_handle=hb,
+            unit_factor=unit_factor,
+        ):
+            continue
+        if (
+            _has_only_annotation_style_evidence(ea, run_a)
+            or _has_only_annotation_style_evidence(eb, run_b)
+        ):
+            continue
+        weak_generic_pair = (
+            _is_weak_generic_pipe_candidate(ea, run_a)
+            or _is_weak_generic_pipe_candidate(eb, run_b)
+        )
+        proposed = _create_aligned_endpoint_geometry_fix(
+            ea,
+            endpoint=item.get("endpoint"),
+            target=item.get("nearest_point"),
+            reason="Extend the pipe endpoint along its existing axis to the detected connection point.",
+            unit_factor=unit_factor,
         )
         if proposed:
             proposed.update({
@@ -699,6 +968,17 @@ def run_drawing_qa_checks(
                 "cloud_from": item.get("endpoint"),
                 "cloud_to": item.get("nearest_point"),
             })
+        else:
+            if weak_generic_pair:
+                continue
+            proposed = _manual_connection_review_action(
+                start=item.get("endpoint"),
+                end=item.get("nearest_point"),
+                reason=(
+                    "Detected connection point is not aligned with the existing "
+                    "pipe axis. Review endpoint and angle before fixing."
+                ),
+            )
         issues.append(_issue(
             equipment_id=ha,
             issue_type="drawing_quality_connection_mismatch",
@@ -712,7 +992,11 @@ def run_drawing_qa_checks(
             related_handles=[ha, hb],
             group_id=f"pipe_connection:{ha}:{hb}",
             display_object_id=f"{ha} <-> {hb}",
-            confidence_reason="topology_connection_mismatch",
+            confidence_reason=(
+                "topology_connection_mismatch_aligned_weak_generic"
+                if weak_generic_pair
+                else "topology_connection_mismatch"
+            ),
             proposed_action=proposed,
         ))
 
@@ -723,19 +1007,21 @@ def run_drawing_qa_checks(
             continue
         ea = el_map.get(ha, {})
         eb = el_map.get(hb, {})
+        run_a = run_by_handle.get(ha)
+        run_b = run_by_handle.get(hb)
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
         allow_weak_annotation_context = ha in virtual_handles or hb in virtual_handles
         if not (
             _is_connectable_pipe_geometry(
                 ea,
-                run_by_handle.get(ha),
+                run_a,
                 unit_factor=unit_factor,
                 allow_weak_annotation_context=allow_weak_annotation_context,
             )
             and _is_connectable_pipe_geometry(
                 eb,
-                run_by_handle.get(hb),
+                run_b,
                 unit_factor=unit_factor,
                 allow_weak_annotation_context=allow_weak_annotation_context,
             )
@@ -744,11 +1030,32 @@ def run_drawing_qa_checks(
         overshoot_mm = float(item.get("overshoot_mm") or 0)
         if overshoot_mm <= 0:
             continue
+        if _has_existing_line_connection(
+            item.get("overshoot_end"),
+            el_map,
+            owner_handle=hb,
+            target_handle=ha,
+            unit_factor=unit_factor,
+        ):
+            continue
+        if (
+            _has_only_annotation_style_evidence(ea, run_a)
+            or _has_only_annotation_style_evidence(eb, run_b)
+        ):
+            continue
+        weak_generic_pair = (
+            _is_weak_generic_pipe_candidate(ea, run_a)
+            or _is_weak_generic_pipe_candidate(eb, run_b)
+        )
         proposed_action = _create_overshoot_trim_fix(
             eb,
             touch_point=item.get("touch_point"),
             overshoot_end=item.get("overshoot_end"),
-        ) or {
+            unit_factor=unit_factor,
+        )
+        if not proposed_action and weak_generic_pair:
+            continue
+        proposed_action = proposed_action or {
             "type": "MANUAL_REVIEW",
             "reason": "Review whether the short tail should be trimmed at the connection point.",
         }

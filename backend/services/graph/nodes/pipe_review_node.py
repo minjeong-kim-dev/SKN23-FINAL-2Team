@@ -955,6 +955,13 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                     "drawing_quality_count": qa_count,
                     "low_confidence_count": len(low_conf),
                 },
+                # KPI(recall_lower_bound) 산출용 — 결정론적으로 잡힌 위반의 equipment_id 집합.
+                "deterministic_equipment_ids": sorted({
+                    str(v.get("equipment_id") or v.get("handle") or "")
+                    for v in det_items if isinstance(v, dict) and (v.get("equipment_id") or v.get("handle"))
+                }),
+                # KPI(sllm_latency_ms) 산출용 — 워크플로우가 채워두면 그대로, 없으면 빈 리스트.
+                "sllm_durations_ms": list(result.get("sllm_durations_ms") or []),
             }
 
         # ── action 결과 (LLM 선택 객체 분석) — 동일 intent로 복수 호출 시 누적 ──
