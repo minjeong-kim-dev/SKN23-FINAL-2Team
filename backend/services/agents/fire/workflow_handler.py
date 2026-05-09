@@ -92,6 +92,145 @@ def _build_spacing_candidate_violations(
     return []
 
 
+def _fmt_mm(value: Any) -> str:
+    try:
+        return f"{float(value):.0f}mm"
+    except (TypeError, ValueError):
+        return str(value or "")
+
+
+def _required_mm(value: Any) -> str:
+    text = _fmt_mm(value)
+    return f"{text} 이하" if text else ""
+
+
+def _equipment_label(category: str) -> str:
+    return {
+        "detector": "감지기",
+        "sprinkler": "스프링클러",
+        "extinguisher": "소화기",
+        "hydrant": "소화전",
+    }.get(category, category or "설비")
+
+
+def _violation_key(violation: dict) -> tuple[str, str]:
+    return (
+        str(violation.get("violation_type") or ""),
+        str(violation.get("equipment_id") or ""),
+    )
+
+
+def _hard_candidate_to_violation(candidate: Any) -> dict | None:
+    """Convert code-confirmed numeric candidates into violations."""
+    if not getattr(candidate, "numeric_violation", False):
+        return None
+
+    evidence = getattr(candidate, "evidence", None)
+    if evidence is None:
+        return None
+
+    equipment_id = str(getattr(evidence, "equipment_id", "") or "").strip()
+    if not equipment_id:
+        return None
+
+    candidate_type = str(getattr(candidate, "candidate_type", "") or "")
+    category = str(getattr(candidate, "equipment_category", "") or getattr(evidence, "fire_category", "") or "")
+    observed = getattr(evidence, "observed_value", None)
+    threshold = getattr(candidate, "applied_threshold", None) or getattr(evidence, "threshold", None)
+    context = getattr(evidence, "context", None) or {}
+    reference_rule = getattr(candidate, "rule_id", "") or getattr(candidate, "rule_topic", "")
+
+    if candidate_type == "coverage":
+        return {
+            "equipment_id": equipment_id,
+            "violation_type": "coverage_error",
+            "fire_category": "extinguisher",
+            "severity": getattr(candidate, "severity_hint", "") or "CRITICAL",
+            "reference_rule": reference_rule,
+            "reason": (
+                f"소화기 커버리지 공백입니다. 이 지점에서 가장 가까운 소화기까지 "
+                f"{_fmt_mm(observed)}로 기준 {_required_mm(threshold)}를 초과합니다. "
+                "보행거리 20m 기준을 직선거리로 근사한 수치 확정 후보입니다."
+            ),
+            "current_value": _fmt_mm(observed),
+            "required_value": _required_mm(threshold),
+            "x": context.get("x"),
+            "y": context.get("y"),
+            "nearest_extinguisher_id": context.get("nearest_extinguisher_id", ""),
+            "distance_mm": observed,
+            "threshold_mm": threshold,
+        }
+
+    if candidate_type == "spacing":
+        label = _equipment_label(category)
+        return {
+            "equipment_id": equipment_id,
+            "violation_type": "spacing_error",
+            "fire_category": category,
+            "severity": getattr(candidate, "severity_hint", "") or "CRITICAL",
+            "reference_rule": reference_rule,
+            "reason": (
+                f"{label} 간격이 {_fmt_mm(observed)}로 기준 "
+                f"{_required_mm(threshold)}를 초과합니다. 코드가 계산한 수치 확정 후보입니다."
+            ),
+            "current_value": _fmt_mm(observed),
+            "required_value": _required_mm(threshold),
+            "nearest_head": context.get("nearest_head", ""),
+            "distance_mm": observed,
+            "threshold_mm": threshold,
+        }
+
+    return None
+
+
+def _ensure_hard_candidate_violations(violations: list, candidates: list) -> list:
+    result = list(violations or [])
+    existing = {
+        _violation_key(v)
+        for v in result
+        if isinstance(v, dict)
+    }
+
+    for candidate in candidates or []:
+        violation = _hard_candidate_to_violation(candidate)
+        if not violation:
+            continue
+        key = _violation_key(violation)
+        if key in existing:
+            continue
+        result.append(violation)
+        existing.add(key)
+
+    return result
+
+
+def _filter_spacing_violations(violations: list, hard_spacing: list) -> list:
+    """LLM이 hard candidate 없이 생성한 spacing_error를 제거한다.
+
+    equipment_id 우선 매칭 → fire_category 폴백 순서로 hard candidate와 연결.
+    coverage_error 등 다른 violation_type은 무조건 통과.
+    """
+    _hard_by_id = {
+        str(c.evidence.equipment_id): c.equipment_category
+        for c in hard_spacing
+        if c.evidence is not None
+    }
+    _hard_cats = {c.equipment_category for c in hard_spacing}
+
+    def _keep(v: dict) -> bool:
+        if v.get("violation_type") != "spacing_error":
+            return True
+        eq_id = str(v.get("equipment_id") or "")
+        cat   = str(v.get("fire_category") or "")
+        if eq_id and eq_id in _hard_by_id:
+            return True
+        if cat and cat in _hard_cats:
+            return True
+        return False
+
+    return [v for v in violations if _keep(v)]
+
+
 def _build_compact_review_payload(parsed: dict, spacing_candidates: list) -> dict:
     """
     Compliance LLM 입력 전용 축약 payload.
@@ -212,10 +351,97 @@ class FireWorkflowHandler:
                 )
                 elements = parsed.get("elements", [])
                 fire_topology = parsed.get("fire_topology") or {}
+                extinguisher_elements = [
+                    el for el in elements
+                    if isinstance(el, dict) and el.get("fire_category") == "extinguisher"
+                ]
+                ex_block_samples = [
+                    {
+                        "id": el.get("id"),
+                        "handle": el.get("handle"),
+                        "block_name": el.get("block_name"),
+                        "layer": el.get("layer"),
+                        "category": el.get("fire_category"),
+                        "role": el.get("fire_object_role"),
+                    }
+                    for el in elements
+                    if isinstance(el, dict)
+                    and str(el.get("block_name") or "").upper().startswith("EX")
+                ][:8]
+                logging.debug(
+                    "[FireExtDebug] extinguishers=%d coverage_gaps=%d EX_samples=%s",
+                    len(extinguisher_elements),
+                    len(((fire_topology.get("extinguisher") or {}).get("coverage_gaps") or [])),
+                    ex_block_samples,
+                )
                 # 2a. Signal-to-Candidate 파이프라인 (Stage 1~3)
                 signals    = self.signal_extractor.extract(parsed)
                 candidates = self.candidate_generator.generate(signals)
                 candidate_queries = self.query_builder.build_queries(candidates)
+                _signal_counts: dict[str, int] = {}
+                for _s in signals:
+                    _signal_counts[_s.signal_type] = _signal_counts.get(_s.signal_type, 0) + 1
+                _candidate_counts: dict[str, int] = {}
+                for _c in candidates:
+                    _candidate_counts[_c.candidate_type] = _candidate_counts.get(_c.candidate_type, 0) + 1
+                _category_counts: dict[str, int] = {}
+                for _el in elements:
+                    if isinstance(_el, dict):
+                        _cat = str(_el.get("fire_category") or "unknown")
+                        _category_counts[_cat] = _category_counts.get(_cat, 0) + 1
+                _candidate_category_counts: dict[str, int] = {}
+                for _c in candidates:
+                    _cat = str(_c.equipment_category or "unknown")
+                    _candidate_category_counts[_cat] = _candidate_category_counts.get(_cat, 0) + 1
+                _detector_samples = [
+                    {
+                        "id": el.get("id"),
+                        "handle": el.get("handle"),
+                        "block_name": el.get("block_name"),
+                        "layer": el.get("layer"),
+                        "role": el.get("fire_object_role"),
+                    }
+                    for el in elements
+                    if isinstance(el, dict) and el.get("fire_category") == "detector"
+                ][:6]
+                _sprinkler_samples = [
+                    {
+                        "id": el.get("id"),
+                        "handle": el.get("handle"),
+                        "block_name": el.get("block_name"),
+                        "layer": el.get("layer"),
+                        "raw_type": el.get("raw_type"),
+                        "role": el.get("fire_object_role"),
+                    }
+                    for el in elements
+                    if isinstance(el, dict) and el.get("fire_category") == "sprinkler"
+                ][:6]
+                _ex_samples = [
+                    {
+                        "id": el.get("id"),
+                        "handle": el.get("handle"),
+                        "block_name": el.get("block_name"),
+                        "layer": el.get("layer"),
+                        "category": el.get("fire_category"),
+                        "role": el.get("fire_object_role"),
+                    }
+                    for el in elements
+                    if isinstance(el, dict)
+                    and str(el.get("block_name") or "").upper().startswith("EX")
+                ][:6]
+                logging.debug(
+                    "[FireReviewDebug] elements=%d extinguishers=%d coverage_gaps=%d "
+                    "categories=%s signals=%s candidates=%s candidate_categories=%s queries=%d",
+                    len(elements),
+                    len(extinguisher_elements),
+                    len(((fire_topology.get("extinguisher") or {}).get("coverage_gaps") or [])),
+                    _category_counts, _signal_counts, _candidate_counts,
+                    _candidate_category_counts, len(candidate_queries),
+                )
+                logging.debug(
+                    "[FireReviewSamples] detectors=%s sprinklers=%s EX=%s",
+                    _detector_samples, _sprinkler_samples, _ex_samples,
+                )
 
                 logging.info(
                     "[FireWorkflow] signals=%d candidates=%d candidate_queries=%d",
@@ -242,7 +468,6 @@ class FireWorkflowHandler:
                 spacing_candidates = (
                     (_spr_topo.get("violation_candidates") or []) +
                     ((fire_topology.get("detector") or {}).get("violation_candidates") or []) +
-                    ((fire_topology.get("extinguisher") or {}).get("violation_candidates") or []) +
                     ((fire_topology.get("hydrant") or {}).get("violation_candidates") or [])
                 )
                 sprinkler_count = len([
@@ -317,6 +542,10 @@ class FireWorkflowHandler:
                 spec_context = "\n".join(
                     r["content"] for r in rag_results if r.get("content")
                 )
+                logging.debug(
+                    "[FireReviewDebug] rag_results=%d spec_context_chars=%d",
+                    len(rag_results or []), len(spec_context or ""),
+                )
                 if not spec_context:
                     logging.warning(
                         "[FireWorkflowHandler] spec_context RAG 결과 없음 "
@@ -326,6 +555,8 @@ class FireWorkflowHandler:
 
                 # 4. 규정 검증 (타임아웃 보호)
                 violations = []
+                hard_spacing   = [c for c in candidates if c.numeric_violation and c.candidate_type != "coverage"]
+                coverage_cands = [c for c in candidates if c.candidate_type == "coverage"]
                 if spec_context:
                     try:
                         compliance_parsed = _build_compact_review_payload(
@@ -333,11 +564,10 @@ class FireWorkflowHandler:
                             spacing_candidates,
                         )
                         # numeric_violation=True 후보에 대해 재판단 금지 힌트 생성
-                        hard_candidates = [c for c in candidates if c.numeric_violation]
                         candidates_hint = ""
-                        if hard_candidates:
+                        if hard_spacing or coverage_cands:
                             lines = ["\n\n[코드 사전 계산 결과 — 재판단 금지]"]
-                            for c in hard_candidates:
+                            for c in hard_spacing:
                                 ev = c.evidence
                                 threshold_str = (
                                     f"{c.applied_threshold}mm"
@@ -349,13 +579,32 @@ class FireWorkflowHandler:
                                     f"— 기준 {threshold_str} 초과 위반 확정. "
                                     "NFSC 조항 인용 및 reason 작성만 하십시오."
                                 )
+                            if coverage_cands:
+                                lines.append("\n[소화기 커버리지 공백 — 수치 확정, 재판단 금지]")
+                                lines.append("coverage_error 후보는 코드가 계산한 수치 확정 결과입니다.")
+                                lines.append("violation_type을 coverage_error로 고정하고 아래 필드를 그대로 출력에 유지하십시오:")
+                                lines.append("  x, y, nearest_extinguisher_id, fire_category, distance_mm, threshold_mm")
+                                for c in coverage_cands:
+                                    ev   = c.evidence
+                                    ctx  = ev.context or {}
+                                    thr  = c.applied_threshold
+                                    lines.append(
+                                        f"  {c.candidate_id}: "
+                                        f"equipment_id={ev.equipment_id}, "
+                                        f"x={ctx.get('x')}, y={ctx.get('y')}, "
+                                        f"nearest_extinguisher_id={ctx.get('nearest_extinguisher_id')}, "
+                                        f"fire_category=extinguisher, "
+                                        f"distance_mm={ev.observed_value}, threshold_mm={thr}. "
+                                        "NFSC 조항 인용 및 reason 작성만 하십시오."
+                                    )
                             candidates_hint = "\n".join(lines)
                         logging.debug(
-                            "[FireDebug] compact_payload elements=%d nearest=%d candidates=%d hard=%d",
+                            "[FireDebug] compact_payload elements=%d nearest=%d candidates=%d hard=%d coverage=%d",
                             len(compliance_parsed.get("elements") or []),
                             len((compliance_parsed.get("fire_topology") or {}).get("nearest_sprinkler_distances") or []),
                             len((compliance_parsed.get("fire_topology") or {}).get("spacing_violation_candidates") or []),
-                            len(hard_candidates),
+                            len(hard_spacing),
+                            len(coverage_cands),
                         )
                         violations = await asyncio.wait_for(
                             self.compliance_agent.check_compliance_parsed(
@@ -364,17 +613,79 @@ class FireWorkflowHandler:
                             ),
                             timeout=120.0,
                         )
+                        # coverage_error candidate → violation 필드 보장 merge
+                        _cov_map = {
+                            ("coverage_error", c.evidence.equipment_id): c
+                            for c in candidates
+                            if c.candidate_type == "coverage"
+                        }
+                        if _cov_map:
+                            _CFIELDS = {
+                                "fire_category", "x", "y", "nearest_extinguisher_id",
+                                "distance_mm", "threshold_mm", "current_value", "required_value",
+                            }
+                            def _merge_cov(v: dict) -> dict:
+                                if v.get("violation_type") != "coverage_error":
+                                    return v
+                                c = _cov_map.get(("coverage_error", v.get("equipment_id")))
+                                if c is None:
+                                    return v
+                                ev, ctx = c.evidence, c.evidence.context or {}
+                                fb = {
+                                    "fire_category":           "extinguisher",
+                                    "x":                       ctx.get("x"),
+                                    "y":                       ctx.get("y"),
+                                    "nearest_extinguisher_id": ctx.get("nearest_extinguisher_id", ""),
+                                    "distance_mm":             ev.observed_value,
+                                    "threshold_mm":            c.applied_threshold,
+                                    "current_value": (
+                                        f"{float(ev.observed_value):.0f}mm"
+                                        if ev.observed_value is not None else ""
+                                    ),
+                                    "required_value": (
+                                        f"{c.applied_threshold:.0f}mm 이하"
+                                        if c.applied_threshold is not None else ""
+                                    ),
+                                }
+                                for field in _CFIELDS:
+                                    if (field not in v or v.get(field) in (None, "")) and fb.get(field) is not None:
+                                        v[field] = fb[field]
+                                return v
+                            violations = [_merge_cov(v) for v in violations]
+                        llm_violation_count = len(violations or [])
+                        violations = _ensure_hard_candidate_violations(
+                            violations,
+                            hard_spacing + coverage_cands,
+                        )
+                        violations = _filter_spacing_violations(violations, hard_spacing)
+                        logging.debug(
+                            "[FireReviewDebug] llm_violations=%d final_violations=%d "
+                            "hard_spacing=%d coverage=%d",
+                            llm_violation_count, len(violations or []),
+                            len(hard_spacing), len(coverage_cands),
+                        )
                     except asyncio.TimeoutError:
                         logging.error(
                             "[FireWorkflowHandler] compliance 검증 타임아웃(120s) — 빈 violations 반환"
                         )
-                        violations = []
+                        violations = _ensure_hard_candidate_violations(
+                            [],
+                            hard_spacing + coverage_cands,
+                        )
+                        violations = _filter_spacing_violations(violations, hard_spacing)
 
                 # 4-1. 낙서/노이즈 자동 위반 추가는 비활성화.
                 # TEXT/MTEXT/HATCH는 일반 도면 주석·해치로 정상 사용되는 경우가 많아
                 # 소방 법규 검토 결과에 포함하면 오탐이 과도하게 발생한다.
 
                 # 5. 리포트 생성
+                if not spec_context:
+                    violations = _ensure_hard_candidate_violations(
+                        [],
+                        hard_spacing + coverage_cands,
+                    )
+                    violations = _filter_spacing_violations(violations, hard_spacing)
+
                 report = self.report_agent.generate(
                     violations, drawing_id=context.get("current_drawing_id", "")
                 )
@@ -389,6 +700,15 @@ class FireWorkflowHandler:
                     for c in spacing_candidates
                     if c.get("head") and c.get("nearest_head")
                 }
+                for v in violations or []:
+                    if not isinstance(v, dict):
+                        continue
+                    if v.get("violation_type") != "spacing_error":
+                        continue
+                    _target = str(v.get("equipment_id") or "")
+                    _nearest = str(v.get("nearest_head") or "")
+                    if _target and _nearest:
+                        neighbor_map.setdefault(_target, _nearest)
                 element_meta = {
                     (el.get("id") or ""): {
                         "block_name": el.get("block_name") or "",

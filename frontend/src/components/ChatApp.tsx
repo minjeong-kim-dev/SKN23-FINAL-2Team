@@ -86,6 +86,7 @@ export default function ChatApp() {
     progressLine,
     setActiveObjectIds,
     drawingState,
+    fileFingerprint,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -497,6 +498,7 @@ export default function ChatApp() {
           sessionId: sid,
           cadCacheId,
           drawingId: drawingState?.drawingId || undefined,
+          fileFingerprint: fileFingerprint || undefined,
           domain,
           activeObjectIds: activeObjectIds,
           reviewMode: mode,
@@ -606,6 +608,7 @@ export default function ChatApp() {
         sessionId: sid,
         cadCacheId: cadEvent?.sessionId || undefined,
         drawingId: drawingState!.drawingId,
+        fileFingerprint: fileFingerprint || undefined,
         domain: domainCode,
         activeObjectIds,
         reviewMode: mode,
@@ -673,6 +676,7 @@ export default function ChatApp() {
         sessionId: sid,
         cadCacheId,
         drawingId: drawingState?.drawingId || undefined,
+        fileFingerprint: fileFingerprint || undefined,
         domain: domainMismatch.original_domain,
         activeObjectIds,
         reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",

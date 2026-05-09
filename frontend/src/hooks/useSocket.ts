@@ -234,6 +234,13 @@ export const useSocket = () => {
               lastError: null,
             });
           }
+
+          // file_fingerprint: CAD 파일 변경 감지용으로 저장 (없으면 null)
+          const fp = typeof payload?.file_fingerprint === "string" && payload.file_fingerprint
+            ? payload.file_fingerprint
+            : null;
+          useAgentStore.getState().setFileFingerprint(fp);
+
           break;
         }
 

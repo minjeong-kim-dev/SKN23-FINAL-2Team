@@ -85,7 +85,7 @@ export function ViolationDetailModal({
               className="truncate text-[13px] font-semibold"
               style={{ color: C.textPrimary }}
             >
-              {v?.rule || v?.description || "위반 항목"}
+              {v?.description || v?.rule || "위반 항목"}
             </span>
           </div>
 
@@ -474,7 +474,7 @@ export function ViolationPane({
                         )}
                       </div>
                       <p className="text-[12px] font-semibold" style={{ color: C.textPrimary }}>
-                        {v?.rule || v?.description || `수정 제안 ${index + 1}`}
+                        {v?.description || v?.rule || `수정 제안 ${index + 1}`}
                       </p>
                       {v?.suggestion && (
                         <p className="mt-1 line-clamp-2 text-[11px] leading-relaxed text-slate-400">

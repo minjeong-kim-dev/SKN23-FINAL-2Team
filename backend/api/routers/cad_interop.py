@@ -186,6 +186,10 @@ async def analyze_cad(
     active_object_ids = raw_payload.get("active_object_ids", [])
     session_id = payload.get("session_id")
     drawing_id = raw_payload.get("drawing_id") or ""
+    # C#이 선택적으로 전달하는 파일 fingerprint (file_path + file_size + last_write_time 조합 등)
+    file_fingerprint: str = (
+        raw_payload.get("file_fingerprint") or raw_payload.get("drawing_fingerprint") or ""
+    )
     # C# ApiClient: review_tool(신규) / piping_tool(구형 호환), domain_type, dwg_compare_mode (추적용)
     _pt = raw_payload.get("review_tool") or raw_payload.get("piping_tool")
     _dc = raw_payload.get("dwg_compare_mode")
@@ -402,6 +406,20 @@ async def analyze_cad(
                     detail="S3에 snapshot을 저장하지 못했습니다. 자격 증명·버킷·네트워크를 확인하세요.",
                 )
             dss = DrawingStateService(redis=get_redis_client(), s3=S3Manager())
+            if file_fingerprint:
+                fp_result = await dss.check_and_store_fingerprint(drawing_id, file_fingerprint)
+                if fp_result == "mismatch":
+                    logging.warning(
+                        "[CAD Interop] file_fingerprint mismatch — drawing_id=%s가 다른 파일로 재사용됨. "
+                        "stale dirty/delta 캐시를 정리합니다.",
+                        drawing_id,
+                    )
+                    await dss.clear_stale_caches(drawing_id)
+                else:
+                    logging.info(
+                        "[CAD Interop] file_fingerprint %s drawing_id=%s",
+                        fp_result, drawing_id,
+                    )
             await dss.register_initial_snapshot(
                 drawing_id=drawing_id,
                 snapshot_id=snapshot_id,
@@ -476,6 +494,7 @@ async def analyze_cad(
             "drawing_id": drawing_id or None,
             "snapshot_id": snapshot_id,
             "currentSnapshotPath": effective_s3_uri if drawing_id else None,  # Issue 3
+            "file_fingerprint": file_fingerprint or None,
         }
         fe = drawing_data.get("focus_extraction")
         if isinstance(fe, dict):

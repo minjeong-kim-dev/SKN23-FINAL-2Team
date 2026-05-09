@@ -293,6 +293,19 @@ class FireAgent(BaseAgent):
                 ent = entity_by_id.get(str(eq_id))
                 if ent and isinstance(ent.get("bbox"), dict):
                     proposed["_entity_bbox"] = ent["bbox"]
+            if not proposed.get("_entity_bbox") and str(proposed.get("action") or "").upper() == "CREATE_BLOCK":
+                try:
+                    bx = float(proposed.get("base_x"))
+                    by = float(proposed.get("base_y"))
+                    pad = 1_000.0
+                    proposed["_entity_bbox"] = {
+                        "x1": bx - pad,
+                        "y1": by - pad,
+                        "x2": bx + pad,
+                        "y2": by + pad,
+                    }
+                except (TypeError, ValueError):
+                    pass
             result.append({
                 "fix_id": str(uuid.uuid4()),
                 "equipment_id": eq_id,

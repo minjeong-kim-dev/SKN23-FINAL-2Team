@@ -597,6 +597,42 @@ class DrawingStateService:
         )
         return merged
 
+    # ── file_fingerprint guard ─────────────────────────────────────────────────
+
+    async def check_and_store_fingerprint(
+        self, drawing_id: str, fingerprint: str
+    ) -> str:
+        """
+        drawing_id별 파일 fingerprint를 확인하고 저장한다.
+        반환값: "new" (최초 등록) | "match" (동일 파일) | "mismatch" (파일 변경)
+        fingerprint는 C#에서 file_path + file_size + last_write_time 조합으로 생성.
+        """
+        key = f"drawing:{drawing_id}:fileFingerprint"
+        stored = await self._redis.get(key)
+        await self._redis.set(key, fingerprint, ex=SNAPSHOT_TTL)
+        if stored is None:
+            return "new"
+        if stored == fingerprint:
+            return "match"
+        return "mismatch"
+
+    async def clear_stale_caches(self, drawing_id: str) -> None:
+        """
+        fingerprint mismatch 시 이전 파일의 dirty set·delta 카운터를 정리한다.
+        currentSnapshotPath 등 기존 스냅샷 포인터는 제거하지 않는다
+        — 뒤따르는 register_initial_snapshot이 덮어쓰기 때문.
+        """
+        pipe = self._redis.pipeline(transaction=True)
+        for suffix in ("modified", "appended", "erased", "layerAdded", "layerDeleted"):
+            pipe.delete(f"drawing:{drawing_id}:dirty:{suffix}")
+        pipe.delete(f"drawing:{drawing_id}:dirtyCount")
+        pipe.delete(f"drawing:{drawing_id}:deltaPaths")
+        pipe.delete(f"drawing:{drawing_id}:deltaCount")
+        pipe.delete(f"drawing:{drawing_id}:deltaSize")
+        pipe.delete(f"drawing:{drawing_id}:latestDeltaPath")
+        await pipe.execute()
+        log.info("[DrawingStateService] stale caches cleared drawing=%s", drawing_id)
+
     async def register_initial_snapshot(
         self,
         drawing_id: str,

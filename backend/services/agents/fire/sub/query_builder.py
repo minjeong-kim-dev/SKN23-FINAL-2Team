@@ -48,6 +48,11 @@ QUERY_REGISTRY: dict[tuple[str, str], list[str]] = {
     ("missing", "detector"): [
         "감지기 설치 의무 대상 기준 NFSC",
     ],
+    ("coverage", "extinguisher"): [
+        "소화기 보행거리 20m 설치 기준 NFSC",
+        "소화기 커버리지 보행거리 20m 기준",
+        "소화기 설치 위치 보행거리 기준",
+    ],
     ("coverage", "sprinkler"): [
         "스프링클러 헤드 설치 수량 바닥면적 기준",
         "스프링클러 헤드 배치 커버리지 기준",
