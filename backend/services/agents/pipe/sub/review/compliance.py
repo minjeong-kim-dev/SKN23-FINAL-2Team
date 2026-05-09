@@ -362,8 +362,8 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
     낮은 신뢰도 또는 수동 검토 성격으로 보고하십시오.
 
 [건축·구조 참조 (arch_elements, 선택)]
-  JSON에 `arch_elements` 배열이 있으면, 이는 A-/S- 레이어(건축·구조) 또는
-  긴 축방향 선분에서 추정한 proxy_wall 입니다.
+  JSON에 `arch_elements` 배열이 있으면, 이는 A-/S- 레이어 등에서 분리된 건축·구조 참조입니다.
+  arch_elements가 없을 때만 긴 축방향 선분에서 추정한 proxy_wall이 대용으로 주입될 수 있습니다.
   배관·설비(elements)의 위치가 벽/슬라브/기둥(건축)과의 이격, 관통, 층고 관계로 평가될 때
   `arch_elements`의 좌표·레이어를 활용하십시오. **위반 equipment_id는 반드시 elements(배관)의 id/handle**만
   사용하고, `arch_elements`는 근거 설명용으로만 인용하십시오.
@@ -371,7 +371,7 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 [추가 공간 분석 필드]
   - pipe_topology   : pipe_runs(배관 경로 목록, handles·total_length_mm·connected_blocks·material·diameter_mm)
                       equipment_graph(블록 간 연결). 배관 경로별 길이·연결 장비 확인에 활용하십시오.
-                      virtual_connections는 TEXT/MTEXT 주석(G, GAS, 20A, DN 등)이 도면상 끊긴
+                      virtual_connections는 TEXT/MTEXT 주석(G, GAS, 20A, DN, D/S, 100 등)이 도면상 끊긴
                       표시 간격 안에 있는 컨텍스트 정보입니다. 물리 연결로 간주하지 마십시오.
                       broken_gaps/connection_mismatches에 함께 기록된 경우 도면 QA 후보이며,
                       법규 위반으로는 별도 확정하지 마십시오.
@@ -383,7 +383,7 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
                       대상에서 제외된 선분 통계입니다. 제외된 선분의 부재나 단절은 배관 연속성
                       위반 근거로 삼지 마십시오.
   - mep_clearances  : MEP 블록 간 bbox 이격(separation_mm). 설비 간 간격 규정 위반 판단에 활용.
-  - wall_clearances : MEP 블록과 proxy_wall 간 이격(separation_mm). 벽체 이격 규정 판단에 활용.
+  - wall_clearances : MEP 블록과 arch_reference/proxy_wall 간 이격(separation_mm). wall_source로 출처를 구분하며 벽체 이격 규정 판단에 활용.
 
 [도면 데이터 필드 설명]
 각 설비(element)는 다음 필드를 가집니다:
@@ -443,7 +443,7 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
 9. 색상, 레이어 기반 도메인 확인
    색상은 사용자·프로젝트별로 달라질 수 있으므로 단독 확정 근거가 아닙니다.
    DB 매핑/레이어 역할(layer_role), layer명, type, attributes, pipe_topology를 종합해 도메인을 판단하십시오.
-   layer_role=arch 또는 arch_elements/proxy_wall로 분리된 객체에는 배관 규정을 적용하지 마십시오.
+   layer_role=arch 또는 arch_elements/arch_reference/proxy_wall로 분리된 객체에는 배관 규정을 적용하지 마십시오.
    layer_role=mep 또는 배관 속성·연결 topology·설비명/주석 등 명시 근거가 있는 객체만 배관 검토 대상으로 보십시오.
 10. 3D 측정 불가 한계 명시
     2D 평면도에는 높이, 깊이 없음 -> 3D 공간 규정(최소 설치 높이 등) 검증 금지.
@@ -976,8 +976,8 @@ def _has_strong_pipe_target_for_support_claim(el: dict | None) -> bool:
     if _has_explicit_pipe_object_evidence(el):
         return True
 
-    # Generic CAD layers such as L2/L6 are user-defined. A plain short LINE on
-    # those layers is not enough evidence to create hanger/support violations.
+    # Ambiguous CAD layers are user-defined. A plain short LINE without
+    # entity-level pipe evidence is not enough to create hanger/support issues.
     if raw in _LINE_LIKE_RAW_TYPES and _GENERIC_LAYER_RE.match(layer.strip()):
         return False
 
@@ -1087,8 +1087,8 @@ def _filter_unsupported_gas_meter_fire_clearance(
     """Drop gas-meter/fire clearance claims attached to generic linework.
 
     The 2 m gas-meter/fire rule needs a gas meter target. On project drawings,
-    layer names like L2/L6 are often user-defined, so a nearby gas label must
-    not turn a polyline symbol/frame into a gas meter clearance violation.
+    layer names are often user-defined, so a nearby gas label must not turn a
+    polyline symbol/frame into a gas meter clearance violation.
     """
     clean: list = []
     for v in violations or []:

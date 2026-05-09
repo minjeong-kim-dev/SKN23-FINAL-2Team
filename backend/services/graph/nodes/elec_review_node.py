@@ -1113,6 +1113,7 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             fixes  = result.get("fixes")  or []
             items  = report.get("items")  or []
             rag_refs = result.get("rag_references") or []
+            det_items = result.get("deterministic_violations") or []
 
             violations    = _violations_from_items(items)
             pending_fixes = _build_pending_fixes(fixes, items, retrieved_laws)
@@ -1132,6 +1133,19 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                 "answer_type": "review",
                 "used_rag": bool(rmeta),
                 "retrieval": _retrieval_block_compact(rmeta),
+                "review_categories": {
+                    "rag_reference_count": len(rag_refs),
+                    "deterministic_count": len(det_items),
+                },
+                # KPI(recall_lower_bound) 산출용 — 결정론적으로 잡힌 위반의 object_id 집합.
+                "deterministic_equipment_ids": sorted({
+                    str(v.get("object_id") or v.get("equipment_id") or v.get("handle") or "")
+                    for v in det_items
+                    if isinstance(v, dict)
+                    and (v.get("object_id") or v.get("equipment_id") or v.get("handle"))
+                }),
+                # KPI(sllm_latency_ms) 산출용 — 워크플로우가 채워두면 그대로, 없으면 빈 리스트.
+                "sllm_durations_ms": list(result.get("sllm_durations_ms") or []),
             }
 
         # ── action 결과 (LLM 선택 객체 분석) ────────────────────────────────

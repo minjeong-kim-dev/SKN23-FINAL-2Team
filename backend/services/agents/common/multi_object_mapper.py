@@ -21,7 +21,7 @@ Description : 도면 내 다중 CAD 객체 간 최적 매핑을 결정하는 공
               # 1. 점수 계산 (레이어 보너스는 도메인별로 다르게 설정)
               score = calculate_mapping_score(
                   text_entity, block_entity,
-                  layer_bonus_config={"block_layer": "L4", "text_layer": "TEX", "bonus": 20.0},
+                  layer_bonus_config={"block_layer": "PIPE-BLOCK", "text_layer": "PIPE-TEXT", "bonus": 20.0},
               )
 
               # 2. 최적 매핑 자동 선택

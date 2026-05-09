@@ -52,8 +52,8 @@ def pipe_drawing_type_from_text(text: str | None) -> str:
 
 def classify_pipe_drawing_type(
     drawing_title: str | None,
-    tex_keywords: list[str] | None = None,
+    text_keywords: list[str] | None = None,
 ) -> str:
-    """Classify the drawing type from the title plus extracted TEX keywords."""
-    text = " ".join([str(drawing_title or ""), *(str(x) for x in (tex_keywords or []))])
+    """Classify the drawing type from the title plus extracted text keywords."""
+    text = " ".join([str(drawing_title or ""), *(str(x) for x in (text_keywords or []))])
     return pipe_drawing_type_from_text(text)

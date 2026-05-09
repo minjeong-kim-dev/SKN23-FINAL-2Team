@@ -14,6 +14,7 @@ Modification History :
 
 import logging
 import re
+import unicodedata
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +93,26 @@ _TABLE_CHUNK_TYPES = {
     "표",
     "별표",
 }
+_INSTALL_SPEC_QUERY_RE = re.compile(
+    r"(?:KCS|KDS|설치|시공|공사|기준|법규|검사|검토|설비)",
+    re.IGNORECASE,
+)
+_MATERIAL_STANDARD_QUERY_RE = re.compile(
+    r"(?:KS\s*[BD]|KSB|KSD|규격|치수|허용차|플랜지|탄소강관|강관)",
+    re.IGNORECASE,
+)
+_DRAIN_QUERY_RE = re.compile(r"배수|오수|통기|위생|DRAIN|SANIT|SEWER|VENT", re.IGNORECASE)
+_DRAIN_DOC_RE = re.compile(r"배수통기|오수|통기|DRAIN|SANIT|SEWER|VENT", re.IGNORECASE)
+_GAS_QUERY_RE = re.compile(r"가스|KGS|GAS|LPG|LNG", re.IGNORECASE)
+_GAS_DOC_RE = re.compile(r"도시가스|액화석유가스|가스|GAS|LPG|LNG", re.IGNORECASE)
+_INSULATION_QUERY_RE = re.compile(r"보온|단열|INSULATION", re.IGNORECASE)
+_INSULATION_DOC_RE = re.compile(r"보온|단열|INSULATION", re.IGNORECASE)
+_WATER_QUERY_RE = re.compile(r"급수|급탕|냉수|온수|WATER|CWS|HWS", re.IGNORECASE)
+_WATER_DOC_RE = re.compile(r"급수|급탕|WATER", re.IGNORECASE)
+
+
+def _nfc(value: object) -> str:
+    return unicodedata.normalize("NFC", str(value or ""))
 
 
 def _is_table_lookup_query(query: str) -> bool:
@@ -188,19 +209,48 @@ def _query_terms(query: str) -> list[str]:
 
 
 def _candidate_rank_score(query: str, row: object, base_rank: int) -> float:
-    text = str(getattr(row, "content", None) or "")
-    section = str(getattr(row, "section_id", None) or "")
-    doc_name = str(getattr(row, "doc_name", None) or "")
+    query_nfc = _nfc(query)
+    text = _nfc(getattr(row, "content", None))
+    section = _nfc(getattr(row, "section_id", None))
+    doc_name = _nfc(getattr(row, "doc_name", None))
+    category = _nfc(getattr(row, "category", None)).upper()
     haystack = f"{doc_name}\n{section}\n{text}".lower()
     score = 1000.0 - float(base_rank)
-    terms = _query_terms(query)
+    terms = _query_terms(query_nfc)
     if terms:
         score += sum(12.0 for term in terms if term.lower() in haystack)
-    if _is_table_lookup_query(query) and _is_table_like_chunk(row):
+    if _is_table_lookup_query(query_nfc) and _is_table_like_chunk(row):
         score += 90.0
-    if _is_doc_lookup_query(query) and (section or doc_name):
+    if _is_doc_lookup_query(query_nfc) and (section or doc_name):
         score += 25.0
-    if _EXPLICIT_TOC_RE.search(text) and not re.search(r"(?:목차|contents)", query or "", re.IGNORECASE):
+    if _INSTALL_SPEC_QUERY_RE.search(query_nfc) and not _MATERIAL_STANDARD_QUERY_RE.search(query_nfc):
+        if category in {"KCS", "KDS", "법령"}:
+            score += 80.0
+        elif category in {"KSB", "KSD"}:
+            score -= 140.0
+    if _DRAIN_QUERY_RE.search(query_nfc):
+        if _DRAIN_DOC_RE.search(doc_name):
+            score += 260.0
+        elif _WATER_DOC_RE.search(doc_name):
+            score -= 90.0
+    if _GAS_QUERY_RE.search(query_nfc):
+        if _GAS_DOC_RE.search(doc_name):
+            score += 260.0
+        elif (
+            _WATER_DOC_RE.search(doc_name)
+            or _INSULATION_DOC_RE.search(doc_name)
+            or _DRAIN_DOC_RE.search(doc_name)
+        ):
+            score -= 90.0
+    if _INSULATION_QUERY_RE.search(query_nfc):
+        if _INSULATION_DOC_RE.search(doc_name):
+            score += 280.0
+        elif category in {"KSB", "KSD"} and _INSTALL_SPEC_QUERY_RE.search(query_nfc):
+            score -= 120.0
+    if _WATER_QUERY_RE.search(query_nfc) and not _DRAIN_QUERY_RE.search(query_nfc):
+        if _WATER_DOC_RE.search(doc_name):
+            score += 180.0
+    if _EXPLICIT_TOC_RE.search(text) and not re.search(r"(?:목차|contents)", query_nfc, re.IGNORECASE):
         score -= 120.0
     # 표지/머리말 청크는 doc_name 메타데이터가 우선이고 본문 근거로 부적합하므로 강한 페널티.
     if _is_cover_or_header_chunk(row):

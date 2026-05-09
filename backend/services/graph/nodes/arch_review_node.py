@@ -421,6 +421,7 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             report   = result.get("report") or {}
             fixes    = result.get("fixes") or []
             rag_refs = result.get("rag_references") or []
+            det_items = result.get("deterministic_violations") or []
 
             # ArchAgent 정적 헬퍼 재사용:
             #   _violations_from_report_items: item.get("handle") → object_id (RevCloud 위치 결정)
@@ -448,7 +449,23 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                 final_message += f"\n\n---\n[출처] 검토 참고 {rag_cite} (총{len(rag_refs)}건)"
 
             current_step  = "pending_fix_review"
-            response_meta = {"answer_type": "review", "used_rag": bool(rag_refs)}
+            response_meta = {
+                "answer_type": "review",
+                "used_rag": bool(rag_refs),
+                "review_categories": {
+                    "rag_reference_count": len(rag_refs),
+                    "deterministic_count": len(det_items),
+                },
+                # KPI(recall_lower_bound) 산출용 — 결정론적 검사가 추가되면 자동으로 활성화.
+                # 현재 arch 도메인은 deterministic_checker 미구현이라 빈 리스트.
+                "deterministic_equipment_ids": sorted({
+                    str(v.get("object_id") or v.get("equipment_id") or v.get("handle") or "")
+                    for v in det_items
+                    if isinstance(v, dict)
+                    and (v.get("object_id") or v.get("equipment_id") or v.get("handle"))
+                }),
+                "sllm_durations_ms": list(result.get("sllm_durations_ms") or []),
+            }
 
         # ── action 결과 ────────────────────────────────────────────────────────
         elif agent == "action":

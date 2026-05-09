@@ -50,9 +50,11 @@ _ANNOTATION_NEAR_TOL_MM = 120.0
 _ANGLE_COS_TOL = math.cos(math.radians(8.0))
 _GAP_AXIS_COS_TOL = math.cos(math.radians(12.0))
 _PIPE_ANNOTATION_RE = re.compile(
-    r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d{1,4}(?:\.\d+)?\s*A|\d{2,4}(?:\.\d+)?)$",
+    r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d{1,4}(?:\.\d+)?\s*A)$",
     re.IGNORECASE,
 )
+_PIPE_SIZE_TEXT_RE = re.compile(r"^\s*\d{2,3}(?:\s+\d{2,3}){0,2}\s*$")
+_SANITARY_SYSTEM_TEXT_RE = re.compile(r"^\s*(?:D|S|V|SD|FD|VP|CW|HW|CWS|HWS)\s*$", re.IGNORECASE)
 _PIPE_LAYER_RE = re.compile(
     r"GAS|PIPE|PIPING|배관|급수|급탕|배수|위생|소화|SPRINK|CWS|HWS|FIRE|"
     r"^P[-_]|^M[-_]",
@@ -116,6 +118,10 @@ def _dot(a: tuple[float, float], b: tuple[float, float]) -> float:
     return a[0] * b[0] + a[1] * b[1]
 
 
+def _cross(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return a[0] * b[1] - a[1] * b[0]
+
+
 def _unit(v: tuple[float, float]) -> tuple[float, float] | None:
     # 입력은 mm 단위 좌표 차 벡터로 가정. float64 정밀도(~15자리)와 도면 mm 좌표
     # 범위(보통 0~수십만 mm) 하에서 절대 epsilon 1e-9 mm 는 충분히 보수적이며,
@@ -173,6 +179,64 @@ def _point_segment_projection(
     t = max(0.0, min(1.0, _dot(_sub(p, a), ab) / ab2))
     proj = (a[0] + ab[0] * t, a[1] + ab[1] * t)
     return _dist(p, proj), proj, t
+
+
+def _line_intersection_params(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+) -> tuple[float, float, tuple[float, float]] | None:
+    av = _sub(a2, a1)
+    bv = _sub(b2, b1)
+    denom = _cross(av, bv)
+    if abs(denom) <= 1e-12:
+        return None
+    delta = _sub(b1, a1)
+    ta = _cross(delta, bv) / denom
+    tb = _cross(delta, av) / denom
+    point = (a1[0] + av[0] * ta, a1[1] + av[1] * ta)
+    return ta, tb, point
+
+
+def _segments_cross(
+    a1: tuple[float, float],
+    a2: tuple[float, float],
+    b1: tuple[float, float],
+    b2: tuple[float, float],
+    tol: float,
+) -> bool:
+    hit = _line_intersection_params(a1, a2, b1, b2)
+    if not hit:
+        return False
+    ta, tb, _point = hit
+    a_len = max(_dist(a1, a2), 1e-9)
+    b_len = max(_dist(b1, b2), 1e-9)
+    a_slop = tol / a_len
+    b_slop = tol / b_len
+    return -a_slop <= ta <= 1.0 + a_slop and -b_slop <= tb <= 1.0 + b_slop
+
+
+def _endpoint_axis_extension_to_segment(
+    endpoint: tuple[float, float],
+    other_endpoint: tuple[float, float],
+    seg_a: tuple[float, float],
+    seg_b: tuple[float, float],
+    *,
+    physical_tol: float,
+    mismatch_max: float,
+) -> tuple[float, tuple[float, float]] | None:
+    hit = _line_intersection_params(other_endpoint, endpoint, seg_a, seg_b)
+    if not hit:
+        return None
+    t_endpoint_axis, t_segment, point = hit
+    axis_length = _dist(other_endpoint, endpoint)
+    extension = (t_endpoint_axis - 1.0) * axis_length
+    if not (physical_tol < extension <= mismatch_max):
+        return None
+    if not (0.02 < t_segment < 0.98):
+        return None
+    return extension, point
 
 
 def _bbox_from_eps(
@@ -266,13 +330,25 @@ def _normal_text(text: str) -> str:
 def _is_pipe_annotation(text: str) -> bool:
     if not text:
         return False
-    return bool(_PIPE_ANNOTATION_RE.match(_normal_text(text)))
+    if _PIPE_ANNOTATION_RE.match(_normal_text(text)):
+        return True
+    if _SANITARY_SYSTEM_TEXT_RE.match(text):
+        return True
+    if not _PIPE_SIZE_TEXT_RE.match(text):
+        return False
+    values = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", text)]
+    return bool(values) and all(10.0 <= v <= 300.0 for v in values)
 
 
 def _annotation_material(texts: list[str]) -> str | None:
     for text in texts:
-        if _normal_text(text).startswith(("G", "LPG", "LNG")):
+        normal = _normal_text(text)
+        if normal.startswith(("G", "LPG", "LNG")):
             return "GAS"
+        if normal in {"D", "S", "SD", "FD"}:
+            return "DRAIN"
+        if normal in {"CW", "CWS", "HW", "HWS"}:
+            return "WATER"
     return None
 
 
@@ -334,11 +410,11 @@ def _polyline_symbol_shape(
     eps: tuple[tuple[float, float] | None, tuple[float, float] | None],
     unit_factor: float,
 ) -> bool:
-    """Detect symbol/frame-like open polylines on generic layers.
+    """Detect symbol/frame-like open polylines on ambiguous project layers.
 
-    Project drawings often use layers like L2/L6 differently per user. For
-    those layers, a nearby "G"/"20A" note alone should not promote a rectangular
-    or zig-zag symbol outline to a pipe centerline.
+    Project drawings use layer names differently per user. A nearby pipe note
+    alone should not promote a rectangular or zig-zag symbol outline to a pipe
+    centerline.
     """
     rt = str(e.get("raw_type") or e.get("type") or "").upper()
     if rt not in {"POLYLINE", "LWPOLYLINE"}:
@@ -449,7 +525,7 @@ def _is_pipe_run_line(
         eps,
         annotations,
         _ANNOTATION_LINE_NEAR_MM / max(unit_factor, 1e-9),
-    )
+    ) or str(e.get("topology_pipe_evidence") or "") == "near_pipe_annotation"
     color_mismatch = bool(hinted_colors and color and color not in hinted_colors)
     hinted_generic_pipe_style = bool(
         generic_layer
@@ -577,10 +653,16 @@ def _has_physical_pipe_touch(
         return True
 
     # T-junction: one pipe endpoint lands on the middle of another pipe segment.
-    return (
+    if (
         any(_point_segment_distance(pa, b_pts[0], b_pts[1]) <= tol for pa in a_pts)
         or any(_point_segment_distance(pb, a_pts[0], a_pts[1]) <= tol for pb in b_pts)
-    )
+    ):
+        return True
+
+    # Diagonal branches can meet in the middle of both CAD segments. Treat an
+    # actual same-style segment crossing as a physical pipe touch so X/T/Y
+    # branch geometry is not left as two disconnected runs.
+    return _segments_cross(a_pts[0], a_pts[1], b_pts[0], b_pts[1], tol)
 
 
 def _nearest_endpoint_pair(
@@ -721,7 +803,7 @@ def _find_connection_mismatch(
     if abs(_dot(axis_a, axis_b)) >= _ANGLE_COS_TOL:
         return None
 
-    candidates: list[tuple[float, str, str, tuple[float, float], tuple[float, float], str]] = []
+    candidates: list[tuple[int, float, str, str, tuple[float, float], tuple[float, float], str]] = []
 
     # L-corner near miss: two perpendicular pipe endpoints should meet at the
     # elbow, but one endpoint stops a small distance before the other endpoint.
@@ -740,6 +822,7 @@ def _find_connection_mismatch(
         )
         if physical_tol < gap <= mismatch_max and aligns_with_leg:
             candidates.append((
+                0,
                 gap,
                 str(a.get("handle") or ""),
                 str(b.get("handle") or ""),
@@ -749,18 +832,78 @@ def _find_connection_mismatch(
             ))
 
     for endpoint in a_pts:
+        other = a_pts[1] if endpoint == a_pts[0] else a_pts[0]
+        extension = _endpoint_axis_extension_to_segment(
+            endpoint,
+            other,
+            b_pts[0],
+            b_pts[1],
+            physical_tol=physical_tol,
+            mismatch_max=mismatch_max,
+        )
         d, proj, t = _point_segment_projection(endpoint, b_pts[0], b_pts[1])
+        extension_added = False
+        if extension and (d <= physical_tol or extension[0] <= d * 4.0):
+            extension_d, point = extension
+            candidates.append((
+                0,
+                extension_d,
+                str(a.get("handle") or ""),
+                str(b.get("handle") or ""),
+                endpoint,
+                point,
+                "endpoint_axis_extension_to_segment",
+            ))
+            extension_added = True
         if physical_tol < d <= mismatch_max and 0.05 < t < 0.95:
-            candidates.append((d, str(a.get("handle") or ""), str(b.get("handle") or ""), endpoint, proj, "endpoint_to_segment"))
+            candidates.append((
+                1 if extension_added else 0,
+                d,
+                str(a.get("handle") or ""),
+                str(b.get("handle") or ""),
+                endpoint,
+                proj,
+                "endpoint_to_segment",
+            ))
     for endpoint in b_pts:
+        other = b_pts[1] if endpoint == b_pts[0] else b_pts[0]
+        extension = _endpoint_axis_extension_to_segment(
+            endpoint,
+            other,
+            a_pts[0],
+            a_pts[1],
+            physical_tol=physical_tol,
+            mismatch_max=mismatch_max,
+        )
         d, proj, t = _point_segment_projection(endpoint, a_pts[0], a_pts[1])
+        extension_added = False
+        if extension and (d <= physical_tol or extension[0] <= d * 4.0):
+            extension_d, point = extension
+            candidates.append((
+                0,
+                extension_d,
+                str(b.get("handle") or ""),
+                str(a.get("handle") or ""),
+                endpoint,
+                point,
+                "endpoint_axis_extension_to_segment",
+            ))
+            extension_added = True
         if physical_tol < d <= mismatch_max and 0.05 < t < 0.95:
-            candidates.append((d, str(b.get("handle") or ""), str(a.get("handle") or ""), endpoint, proj, "endpoint_to_segment"))
+            candidates.append((
+                1 if extension_added else 0,
+                d,
+                str(b.get("handle") or ""),
+                str(a.get("handle") or ""),
+                endpoint,
+                proj,
+                "endpoint_to_segment",
+            ))
 
     if not candidates:
         return None
 
-    d, endpoint_handle, segment_handle, endpoint, proj, kind = min(candidates, key=lambda x: x[0])
+    _rank, d, endpoint_handle, segment_handle, endpoint, proj, kind = min(candidates, key=lambda x: (x[0], x[1]))
     return {
         "endpoint_handle": endpoint_handle,
         "segment_handle": segment_handle,

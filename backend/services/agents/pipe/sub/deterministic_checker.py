@@ -459,13 +459,13 @@ def run_deterministic_checks(
         if _is_arch_element(el):
             continue
         temp = el.get("temp_c")
-        if temp is None or float(temp) < _INSULATION_TEMP_C:
+        if temp is None or float(temp) <= _INSULATION_TEMP_C:
             continue
         handle = str(el.get("handle") or el.get("id") or "")
         violations.append(_violation(
             equipment_id=handle,
             violation_type="insulation_thickness_error",
-            reason=f"유체 온도 {float(temp):.0f}℃ ≥ {_INSULATION_TEMP_C:.0f}℃ — 고온 배관 보온재 의무 적용 대상.",
+            reason=f"유체 온도 {float(temp):.0f}℃ > {_INSULATION_TEMP_C:.0f}℃ — 고온 배관 보온재 의무 적용 대상.",
             current_value=f"유체 온도 {float(temp):.0f}℃",
             required_value=f"{_INSULATION_TEMP_C:.0f}℃ 미만 또는 보온재 시공 확인",
             reference_rule="KDS 31 60 05 — 60℃ 초과 고온 배관 보온재 의무 설치",
