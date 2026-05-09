@@ -493,6 +493,20 @@ def _build_pending_fixes(
             continue
         equipment_id = fix.get("equipment_id", "")
         proposed = fix.get("proposed_fix") or {}
+        proposed = dict(proposed)
+        if not proposed.get("_entity_bbox") and str(proposed.get("action") or "").upper() == "CREATE_BLOCK":
+            try:
+                bx = float(proposed.get("base_x"))
+                by = float(proposed.get("base_y"))
+                pad = 1_000.0
+                proposed["_entity_bbox"] = {
+                    "x1": bx - pad,
+                    "y1": by - pad,
+                    "x2": bx + pad,
+                    "y2": by + pad,
+                }
+            except (TypeError, ValueError):
+                pass
         violation = violation_map.get(equipment_id, {})
         row: PendingFix = {
             "fix_id": str(uuid.uuid4()),

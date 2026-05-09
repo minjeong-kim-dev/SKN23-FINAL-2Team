@@ -25,7 +25,7 @@
 - rule_id: NFSC-extinguisher-walking
   rule_topic: 소화기 보행거리
   equipment_category: extinguisher
-  candidate_type: spacing
+  candidate_type: coverage
   measure_type: distance
   unit: mm
   comparator: lte

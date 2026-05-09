@@ -241,6 +241,7 @@ namespace CadSllmAgent.Services
                 int success = 0;
                 var bulkSuccessHandles = new List<string>();
                 var autoFixSuccessHandles = new List<string>();
+                var createdHandles = new List<string>();
                 bool bulkFixExecuted = false;
                 int bulkTotalHandles = 0;
 
@@ -270,7 +271,22 @@ namespace CadSllmAgent.Services
                         }
                         else
                         {
-                            if (DrawingPatcher.ApplyFix(entity))
+                            bool isCreateFix = fix != null
+                                && (fix.Type ?? "").StartsWith("CREATE", StringComparison.OrdinalIgnoreCase);
+
+                            if (isCreateFix)
+                            {
+                                bool created = DrawingPatcher.CreateEntity(fix!, out string createdHandle);
+                                if (created)
+                                {
+                                    success++;
+                                    if (!string.IsNullOrWhiteSpace(createdHandle))
+                                        createdHandles.Add(createdHandle);
+                                    else
+                                        CadDebugLog.Warn($"APPROVE_FIX create succeeded but handle missing violationId={entity.Violation?.Id}");
+                                }
+                            }
+                            else if (DrawingPatcher.ApplyFix(entity))
                             {
                                 success++;
                                 if (!string.IsNullOrWhiteSpace(entity.Handle))
@@ -287,7 +303,9 @@ namespace CadSllmAgent.Services
                     CommitAutoFixDeltaAsync(bulkSuccessHandles);
                 if (autoFixSuccessHandles.Count > 0)
                     CommitAutoFixDeltaAsync(autoFixSuccessHandles);
-                CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count}");
+                if (createdHandles.Count > 0)
+                    CommitAutoFixDeltaAsync(createdHandles, appended: true);
+                CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count} created={createdHandles.Count}");
                 RemovePendingTargets(violationId, targets);
                 if (success == 0)
                 {

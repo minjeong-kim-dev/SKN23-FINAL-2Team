@@ -20,6 +20,8 @@ export interface AgentReviewRequest {
   sessionId: string;
   cadCacheId?: string;
   drawingId?: string;
+  /** C# 플러그인이 CAD_DATA_READY 이후 전달하는 파일 변경 감지용 fingerprint (선택) */
+  fileFingerprint?: string;
   domain: string;
   activeObjectIds: string[];
   specDocumentIds?: string[];
@@ -74,6 +76,7 @@ export const agentApi = {
         session_id: sessionId,
         cad_cache_id: cadCacheId,
         drawing_id: payload.drawingId || undefined,
+        file_fingerprint: payload.fileFingerprint || undefined,
         domain: payload.domain,
         active_object_ids: payload.activeObjectIds,
         spec_document_ids: specDocumentIds.length > 0 ? specDocumentIds : undefined,
