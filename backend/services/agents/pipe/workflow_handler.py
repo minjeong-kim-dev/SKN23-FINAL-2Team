@@ -39,7 +39,14 @@ from backend.services.agents.pipe.sub.action import ActionAgent
 from backend.services.agents.pipe.sub.topology import PipeTopologyBuilder
 from backend.services.agents.pipe.sub.geometry import GeometryPreprocessor
 from backend.services.agents.pipe.sub.deterministic_checker import run_deterministic_checks
-from backend.services.agents.pipe.sub.drawing_qa_checker import run_drawing_qa_checks
+from backend.services.agents.pipe.sub.drawing_qa_checker import (
+    make_pipe_annotation_text_issue,
+    run_drawing_qa_checks,
+)
+from backend.services.agents.pipe.sub.drawing_type import (
+    classify_pipe_drawing_type as _classify_pipe_drawing_type,
+    pipe_drawing_type_from_text as _pipe_drawing_type_from_text,
+)
 from backend.services.cad_progress import emit_pipeline_step
 from backend.services import llm_service
 
@@ -49,6 +56,19 @@ _PIPE_SYMBOL_LAYER_RE = _re.compile(
     r"GAS|PIPE|PIPING|배관|급수|급탕|배수|위생|소화|SPRINK|CWS|HWS|FIRE|^P[-_]|^M[-_]",
     _re.IGNORECASE,
 )
+
+
+_PIPE_CONTINUITY_VIOLATION_TYPES = frozenset({
+    "pipe_continuity_isolated_segment",
+    "pipe_gap",
+    "connection_mismatch",
+    "connection_overshoot",
+    "drawing_quality_pipe_gap",
+    "drawing_quality_connection_mismatch",
+    "drawing_quality_connection_overshoot",
+    "drawing_quality_dangling_pipe",
+})
+_WEAK_TOPOLOGY_EVIDENCE = frozenset({"layer_annotation_style", "near_pipe_annotation"})
 
 
 def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -> None:
@@ -80,13 +100,85 @@ def _enrich_with_object_mapping(elements: list[dict], obj_mapping: list[dict]) -
             el["material"] = "GAS"
 
 
+def _has_local_pipe_attrs(el: dict) -> bool:
+    attrs = el.get("attributes") or el.get("properties") or {}
+    material = str(el.get("material") or "").upper()
+    return bool(
+        el.get("flag_for_piping_agent")
+        or el.get("diameter_mm")
+        or material not in {"", "UNKNOWN", "NONE"}
+        or attrs.get("SIZE")
+        or attrs.get("DIAMETER")
+        or attrs.get("MATERIAL")
+        or attrs.get("TAG_NAME")
+        or attrs.get("PRESSURE")
+        or attrs.get("SLOPE")
+    )
+
+
+def _is_weak_generic_continuity_handle(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+    return (
+        str(el.get("topology_pipe_evidence") or "") in _WEAK_TOPOLOGY_EVIDENCE
+        and not _has_local_pipe_attrs(el)
+    )
+
+
+def _filter_weak_generic_continuity_violations(
+    violations: list[dict],
+    elements: list[dict],
+    *,
+    source_name: str,
+) -> list[dict]:
+    """Drop continuity claims based only on weak inferred pipe-style hints."""
+    if not violations:
+        return violations
+    by_handle = {
+        str(el.get("handle") or el.get("id") or ""): el
+        for el in elements or []
+        if isinstance(el, dict) and (el.get("handle") or el.get("id"))
+    }
+    kept: list[dict] = []
+    dropped = 0
+    for violation in violations:
+        if not isinstance(violation, dict):
+            kept.append(violation)
+            continue
+        vtype = str(violation.get("violation_type") or violation.get("issue_type") or "")
+        if vtype not in _PIPE_CONTINUITY_VIOLATION_TYPES:
+            kept.append(violation)
+            continue
+        handles = [
+            str(violation.get("equipment_id") or violation.get("object_id") or "")
+        ]
+        handles.extend(str(h) for h in (violation.get("related_handles") or []) if h)
+        if any(_is_weak_generic_continuity_handle(by_handle.get(h)) for h in handles if h):
+            dropped += 1
+            continue
+        kept.append(violation)
+    if dropped:
+        logging.info(
+            "[WorkflowHandler] dropped weak generic continuity %s violations=%d",
+            source_name,
+            dropped,
+        )
+    return kept
+
+
 _PIPE_TEXT_RAW = frozenset({"TEXT", "MTEXT", "MLEADER"})
 _PIPE_LINE_RAW = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
 _PIPE_SYMBOL_RAW = _PIPE_LINE_RAW | frozenset({"CIRCLE", "ELLIPSE"})
 _GENERIC_LAYER_RE = _re.compile(r"^(?:L\d+|LAYER\d*|\d+)$", _re.IGNORECASE)
+_NUMERIC_ONLY_TEXT_RE = _re.compile(r"^\s*\d+(?:\.\d+)?\s*$")
+_PIPE_TEXT_LLM_MAX_CANDIDATES = 40
+_PIPE_TEXT_LLM_MIN_CONFIDENCE = 0.78
+_HANGUL_CHAR_CLASS = r"\uac00-\ud7a3"
+_TEXT_PREFIX_TOKEN_RE = _re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._/-]*)\s+")
 _PIPE_LABEL_RE = _re.compile(
     r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*A?)$|"
-    r"레듀샤|휴즈콕|밸브|VALVE|COCK|REDUCER",
+    r"레듀샤|레듀셔|리듀서|휴즈콕|퓨즈콕|후크콕|밸브|"
+    r"VALVE|COCK|REDUCER",
     _re.IGNORECASE,
 )
 _TITLE_TEXT_RE = _re.compile(
@@ -105,6 +197,50 @@ _USER_SYMBOL_CLUSTER_PAD_MM = 35.0
 _USER_SYMBOL_CLUSTER_MAX_MM = 1400.0
 _USER_SYMBOL_MEMBER_MAX_MM = 1200.0
 _USER_SYMBOL_LINE_MEMBER_MAX_MM = 300.0
+_UNIT_TO_MM: dict[str, float] = {
+    "mm": 1.0,
+    "millimeter": 1.0,
+    "cm": 10.0,
+    "centimeter": 10.0,
+    "m": 1000.0,
+    "meter": 1000.0,
+    "inch": 25.4,
+    "in": 25.4,
+    '"': 25.4,
+    "feet": 304.8,
+    "foot": 304.8,
+    "ft": 304.8,
+    "'": 304.8,
+}
+
+
+def _resolve_unit_to_mm_factor(drawing_data: dict[str, Any]) -> float:
+    raw_factor = drawing_data.get("unit_to_mm_factor")
+    if raw_factor is not None:
+        try:
+            return float(raw_factor or 1.0)
+        except (TypeError, ValueError):
+            logging.warning(
+                "[WorkflowHandler] invalid unit_to_mm_factor=%r; fallback to drawing_unit",
+                raw_factor,
+            )
+
+    drawing_unit = str(drawing_data.get("drawing_unit") or "").strip().lower()
+    unit_factor = _UNIT_TO_MM.get(drawing_unit)
+    if unit_factor is not None:
+        logging.info(
+            "[WorkflowHandler] unit_to_mm_factor inferred from drawing_unit=%s: %.4f",
+            drawing_unit,
+            unit_factor,
+        )
+        return unit_factor
+
+    logging.warning(
+        "[WorkflowHandler] unit_to_mm_factor missing and drawing_unit=%r is unknown; "
+        "fallback to 1.0 (assume mm). Dimension checks may be inaccurate for inch/feet drawings.",
+        drawing_unit or None,
+    )
+    return 1.0
 
 
 def _xy(point: dict | None) -> tuple[float, float] | None:
@@ -348,9 +484,9 @@ def _mark_user_drawn_pipe_symbols(elements: list[dict], unit_factor: float) -> i
     """Mark compact user-drawn pipe symbols before topology building.
 
     Some projects draw valve/meter symbols as loose LINE/POLYLINE/CIRCLE pieces
-    on layers such as L2/L6 instead of using INSERT blocks. Keep line-only
-    symbol fragments available for endpoint QA, while excluding closed/non-line
-    glyphs from pipe-run continuity topology.
+    instead of using INSERT blocks. Keep line-only symbol fragments available
+    for endpoint QA, while excluding closed/non-line glyphs from pipe-run
+    continuity topology.
     """
     candidates: list[tuple[dict, tuple[float, float, float, float]]] = []
     for el in elements or []:
@@ -470,8 +606,9 @@ def _enrich_nearby_pipe_lines_from_text(elements: list[dict], unit_factor: float
 
 
 _DOMAIN_RAG: dict[str, str] = {
-    "GAS":   "가스 배관 안전규정 KGS 가스누설차단기 밸브 이격거리 설치위치 기준",
-    "WATER": "급수 급탕 배관 이격거리 직경 재질 기준 규정",
+    "GAS":   "도시가스설비공사 도시가스설비 가스 배관 KCS 31 50 10 KDS 31 50 10 KGS 가스누설차단기 밸브 이격거리 설치위치 기준",
+    "WATER": "급수설비공사 급탕설비공사 급수 급탕 배관 KCS 31 30 15 KCS 31 30 20 이격거리 관경 재질 기준 규정",
+    "DRAIN": "배수통기설비공사 배수 통기 오수 위생 배관 구배 트랩 청소구 KCS 31 30 25 KDS 31 30 25 설치기준",
     "FIRE":  "소화 스프링클러 배관 이격거리 헤드 간격 기준 규정",
     "HVAC":  "냉난방 공조 덕트 배관 이격거리 설치 기준 규정",
 }
@@ -483,43 +620,351 @@ _PIPE_CORE_RAG_QUERIES: tuple[str, ...] = (
 _PIPE_MAX_RAG_QUERIES = 8
 _PIPE_RAG_LIMIT_PER_QUERY = 6
 _PIPE_MAX_RAG_RESULTS = 18
-_PIPE_RAG_MAX_CONCURRENT = 4
 
 
-def _pipe_rag_max_concurrent() -> int:
-    setting_name = (
-        "PIPE_RAG_SSH_MAX_CONCURRENT"
-        if getattr(settings, "USE_SSH_TUNNEL", False)
-        else "PIPE_RAG_MAX_CONCURRENT"
-    )
+def _pipe_rag_concurrency(query_count: int) -> int:
+    """Limit DB fan-out only when the connection goes through an SSH tunnel."""
+    query_count = max(1, int(query_count or 1))
+    if getattr(settings, "USE_SSH_TUNNEL", False):
+        try:
+            configured = int(getattr(settings, "PIPE_RAG_SSH_MAX_CONCURRENT", 4) or 4)
+        except (TypeError, ValueError):
+            configured = 4
+        return min(query_count, max(1, configured))
+
     try:
-        return max(1, int(getattr(settings, setting_name, _PIPE_RAG_MAX_CONCURRENT)))
+        configured = int(getattr(settings, "PIPE_RAG_MAX_CONCURRENT", 4) or 4)
     except (TypeError, ValueError):
-        return _PIPE_RAG_MAX_CONCURRENT
+        configured = 4
+    return min(query_count, max(1, configured))
 
 
 _DOMAIN_LAYER_RE = _re.compile(
-    r"GAS|가스|FIRE|소화|SPRINK|CWS|HWS|급수|급탕|HVAC|냉난방", _re.IGNORECASE
+    r"GAS|가스|FIRE|소화|SPRINK|CWS|HWS|급수|급탕|DRAIN|SANIT|배수|오수|통기|위생|HVAC|냉난방",
+    _re.IGNORECASE,
 )
 
 _FIRE_LAYER_WH_RE = _re.compile(r"FIRE|SP[-_]|소화|SPRINK", _re.IGNORECASE)
 _WATER_LAYER_WH_RE = _re.compile(r"CWS|HWS|급수|급탕|WATER", _re.IGNORECASE)
+_DRAIN_LAYER_WH_RE = _re.compile(
+    r"DRAIN|SANIT|SEWER|VENT|배수|오수|통기|위생|(?:^|[-_\s])(?:SD|FD|VP)(?:[-_\s]|$)",
+    _re.IGNORECASE,
+)
+_DRAIN_TEXT_RE = _re.compile(
+    r"배수|오수|통기|위생|오배수|잡배수|트랩|청소구|DRAIN|SANIT|SEWER|VENT",
+    _re.IGNORECASE,
+)
 _HVAC_LAYER_WH_RE  = _re.compile(r"HVAC|냉난방|공조|DUCT", _re.IGNORECASE)
 
-def _extract_tex_keywords(elements: list[dict]) -> list[str]:
-    """TEX 레이어 TEXT 엔티티에서 장비명·규격 키워드 추출 (상위 8개)."""
+
+def _infer_pipe_rag_domains(
+    elements: list[dict],
+    *,
+    drawing_title: str | None = None,
+    text_keywords: list[str] | None = None,
+) -> list[str]:
+    """Infer pipe RAG subdomains without relying on the LLM classifier."""
+    domains: list[str] = []
     seen: set[str] = set()
-    keywords: list[str] = []
-    for e in elements:
-        if str(e.get("layer") or "").upper() != "TEX":
+
+    def _add(domain: str) -> None:
+        if domain in _PIPE_DOMAIN_CODES and domain not in seen:
+            seen.add(domain)
+            domains.append(domain)
+
+    materials = {str(e.get("material") or "").upper() for e in elements or []}
+    layers = [str(e.get("layer") or "") for e in elements or []]
+    layer_str = " ".join(layers)
+    text_str = " ".join(
+        [str(drawing_title or ""), *(str(x or "") for x in (text_keywords or []))]
+    )
+
+    if "GAS" in materials or _GAS_LAYER_RE.search(layer_str) or _re.search(r"가스|GAS|LPG|LNG", text_str, _re.IGNORECASE):
+        _add("GAS")
+    if _DRAIN_LAYER_WH_RE.search(layer_str) or _DRAIN_TEXT_RE.search(text_str) or materials & {
+        "DRAIN",
+        "SANITARY",
+        "SEWER",
+        "WASTE",
+        "VENT",
+    }:
+        _add("DRAIN")
+    if _FIRE_LAYER_WH_RE.search(layer_str) or _re.search(r"소화|SPRINK|FIRE", text_str, _re.IGNORECASE):
+        _add("FIRE")
+    if _WATER_LAYER_WH_RE.search(layer_str) or materials & {
+        "WATER",
+        "WATER_SUPPLY",
+        "HOT_WATER",
+        "CWS",
+        "HWS",
+    } or _re.search(r"급수|급탕|냉수|온수|WATER|CWS|HWS", text_str, _re.IGNORECASE):
+        _add("WATER")
+    if _HVAC_LAYER_WH_RE.search(layer_str) or _re.search(r"냉난방|공조|HVAC|DUCT", text_str, _re.IGNORECASE):
+        _add("HVAC")
+
+    return domains
+
+def _extract_text_keywords(elements: list[dict]) -> list[str]:
+    """Extract pipe equipment/spec keywords from text-like CAD entities."""
+    seen: set[str] = set()
+    scored: list[tuple[int, int, str]] = []
+    for idx, e in enumerate(elements or []):
+        if str(e.get("raw_type") or e.get("type") or "").upper() not in _PIPE_TEXT_RAW:
             continue
         text = str(e.get("text") or e.get("content") or "").strip()
-        if text and text not in seen:
-            seen.add(text)
-            keywords.append(text)
-            if len(keywords) >= 8:
-                break
+        if not text or _NUMERIC_ONLY_TEXT_RE.match(text):
+            continue
+        if _TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text):
+            continue
+        role = str(e.get("layer_role") or "").lower()
+        if _PIPE_LABEL_RE.search(text):
+            score = 0
+        elif _pipe_drawing_type_from_text(text) != "unknown":
+            score = 1
+        elif role == "mep" or e.get("flag_for_piping_agent"):
+            score = 2
+        else:
+            continue
+        scored.append((score, idx, text))
+    keywords: list[str] = []
+    for _score, _idx, text in sorted(scored):
+        if text in seen:
+            continue
+        seen.add(text)
+        keywords.append(text)
+        if len(keywords) >= 8:
+            break
     return keywords
+
+
+def _extract_drawing_title_from_raw(drawing_data: dict | None) -> str:
+    """Best-effort title extraction from raw CAD text entities."""
+    if not isinstance(drawing_data, dict):
+        return ""
+    candidates: list[str] = []
+    for ent in drawing_data.get("entities") or drawing_data.get("elements") or []:
+        if not isinstance(ent, dict):
+            continue
+        raw = str(ent.get("raw_type") or ent.get("type") or "").upper()
+        if raw not in _PIPE_TEXT_RAW:
+            continue
+        text = str(ent.get("text") or ent.get("content") or "").strip()
+        if not text:
+            continue
+        if _pipe_drawing_type_from_text(text) != "unknown":
+            candidates.append(text)
+    return max(candidates, key=len) if candidates else ""
+
+
+def _pipe_text_review_rank(item: dict, original_index: int) -> tuple[int, int, int]:
+    role = str(item.get("layer_role") or "").lower()
+    return (
+        0 if role == "mep" or item.get("flag_for_piping_agent") else 1,
+        len(str(item.get("text") or "")),
+        original_index,
+    )
+
+
+def _pipe_text_review_candidates(elements: list[dict]) -> list[dict]:
+    candidates: list[tuple[int, dict]] = []
+    seen_handles: set[str] = set()
+    for el in elements or []:
+        raw = str(el.get("raw_type") or el.get("type") or "").upper()
+        if raw not in _PIPE_TEXT_RAW:
+            continue
+        handle = str(el.get("handle") or el.get("id") or "")
+        if not handle or handle in seen_handles:
+            continue
+        text = str(el.get("text") or el.get("content") or "").strip()
+        if not text or len(text) > 80:
+            continue
+        if _NUMERIC_ONLY_TEXT_RE.match(text):
+            continue
+        if _TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text):
+            continue
+        layer = str(el.get("layer") or "").strip().upper()
+        role = str(el.get("layer_role") or "").lower()
+        if role != "mep" and not el.get("flag_for_piping_agent") and not _PIPE_LABEL_RE.search(text):
+            continue
+        seen_handles.add(handle)
+        candidates.append((len(candidates), {
+            "handle": handle,
+            "text": text,
+            "layer": el.get("layer"),
+            "layer_role": role,
+            "flag_for_piping_agent": bool(el.get("flag_for_piping_agent")),
+            "raw_type": raw,
+        }))
+    candidates.sort(key=lambda pair: _pipe_text_review_rank(pair[1], pair[0]))
+    return [item for _idx, item in candidates[:_PIPE_TEXT_LLM_MAX_CANDIDATES]]
+
+
+def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
+    """Keep LLM text fixes scoped to the current CAD TEXT entity.
+
+    CAD drawings often split prefixes such as "3M", "25A", or model codes
+    into separate TEXT objects from the following equipment label. We may fix
+    an internal Korean compound space, but should not attach that prefix to the
+    Hangul equipment name.
+    """
+    original = str(original or "").strip()
+    corrected = str(corrected or "").strip()
+    if not original or not corrected or corrected == original:
+        return None
+
+    original_compact = _re.sub(r"\s+", "", original)
+    corrected_compact = _re.sub(r"\s+", "", corrected)
+    if (
+        _re.search(rf"[{_HANGUL_CHAR_CLASS}]", original)
+        and corrected_compact.endswith(original_compact)
+        and corrected_compact != original_compact
+    ):
+        added_prefix = corrected_compact[: -len(original_compact)]
+        if _re.fullmatch(r"[A-Za-z0-9._/-]+", added_prefix):
+            return None
+
+    prefix_match = _TEXT_PREFIX_TOKEN_RE.match(original)
+    if prefix_match:
+        prefix = prefix_match.group(1)
+        remainder = original[prefix_match.end():].lstrip()
+        starts_with_hangul = bool(
+            remainder and _re.match(rf"[{_HANGUL_CHAR_CLASS}]", remainder)
+        )
+        if starts_with_hangul:
+            corrected = _re.sub(
+                rf"^(\s*{_re.escape(prefix)})(?=[{_HANGUL_CHAR_CLASS}])",
+                r"\1 ",
+                corrected,
+                count=1,
+            ).strip()
+
+    if corrected == original:
+        return None
+    return corrected
+
+
+async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
+    candidates = _pipe_text_review_candidates(elements)
+    logging.info(
+        "[WorkflowHandler] pipe annotation text LLM candidates=%d samples=%s",
+        len(candidates),
+        [
+            {
+                "handle": item.get("handle"),
+                "layer": item.get("layer"),
+                "text": item.get("text"),
+            }
+            for item in candidates[:5]
+        ],
+    )
+    if not candidates:
+        return []
+
+    try:
+        result = await asyncio.wait_for(
+            llm_service.generate_answer(
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You review Korean/English CAD piping annotation text. "
+                            "Return JSON only with corrections array. "
+                            "Use your language judgment and the piping drawing context. Only fix when the original "
+                            "is clearly broken and a single correct standard term is highly likely. "
+                            "Scope of acceptable fixes: separated Korean jamo (e.g. 'ㄱ ㅏ ㅅ' → '가스'), "
+                            "characters split mid-word by stray whitespace (e.g. '가 스' → '가스'), token typos "
+                            "with very high recovery (e.g. 'GSA' → 'GAS'), or obvious unit/standard wording. "
+                            "Do not rewrite numbers, pipe sizes, proper nouns, or ambiguous notes. "
+                            "Do not change the engineering meaning. "
+                            "Whitespace policy: Korean MEP/piping compound terms (gas valves, pipe fittings, "
+                            "valve types, etc.) are conventionally written without internal spaces in KGS/KCS/KS "
+                            "standards. Inserting a space inside such a compound is almost always wrong — set "
+                            "needs_fix=false unless you can cite a concrete standard that explicitly requires "
+                            "the spaced form. Removing a stray space inside a clearly broken compound is fine. "
+                            "When the original begins with a number, size, or model prefix followed by a Korean "
+                            "equipment term, preserve that prefix boundary: '3M 가스 계량기' may become "
+                            "'3M 가스계량기', not '3M가스계량기'. Do not absorb nearby separate CAD TEXT "
+                            "fragments into this handle's corrected_text. "
+                            "If the intended term is uncertain or the change is purely cosmetic spacing, leave "
+                            "needs_fix=false. For each correction give a short reason."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": json.dumps(
+                            {
+                                "schema": {
+                                    "corrections": [
+                                        {
+                                            "handle": "CAD handle",
+                                            "needs_fix": True,
+                                            "corrected_text": "corrected text",
+                                            "confidence": 0.0,
+                                            "reason": "short reason",
+                                        }
+                                    ]
+                                },
+                                "candidates": candidates,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    },
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.0,
+            ),
+            timeout=20.0,
+        )
+    except Exception as exc:
+        logging.warning("[WorkflowHandler] pipe text LLM QA skipped: %s", exc)
+        return []
+
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(result, dict):
+        return []
+
+    handle_map = {str(el.get("handle") or el.get("id") or ""): el for el in elements or []}
+    candidate_text = {str(item.get("handle") or ""): str(item.get("text") or "") for item in candidates}
+    issues: list[dict] = []
+    for item in result.get("corrections") or []:
+        if not isinstance(item, dict) or not item.get("needs_fix"):
+            continue
+        handle = str(item.get("handle") or "")
+        original = candidate_text.get(handle, "").strip()
+        corrected = _sanitize_pipe_text_correction(
+            original,
+            str(item.get("corrected_text") or ""),
+        )
+        if not handle or not original or not corrected:
+            continue
+        try:
+            confidence = float(item.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if confidence < _PIPE_TEXT_LLM_MIN_CONFIDENCE:
+            continue
+        el = handle_map.get(handle)
+        if not el:
+            continue
+        el["_qa_original_text"] = original
+        el["_qa_text_review_reason"] = str(item.get("reason") or "LLM text normalization").strip()
+        if "text" in el:
+            el["text"] = corrected
+        if "content" in el:
+            el["content"] = corrected
+        issue = make_pipe_annotation_text_issue(
+            el,
+            corrected,
+            reason=el["_qa_text_review_reason"],
+            confidence_score=min(max(confidence, 0.0), 0.95),
+        )
+        if issue:
+            issues.append(issue)
+    return issues
 
 
 def _pipe_domain_evidence(elements: list[dict]) -> dict:
@@ -579,7 +1024,7 @@ async def _classify_pipe_domain_hint_llm(
     *,
     domain_hint: str | None,
     drawing_title: str | None,
-    tex_keywords: list[str] | None,
+    text_keywords: list[str] | None,
     evidence: dict | None = None,
 ) -> list[str]:
     """Classify natural-language drawing metadata into pipe subdomain codes."""
@@ -589,9 +1034,9 @@ async def _classify_pipe_domain_hint_llm(
 
     hint = str(domain_hint or "").strip()
     title = str(drawing_title or "").strip()
-    tex = [str(x).strip() for x in (tex_keywords or []) if str(x or "").strip()][:8]
+    text_items = [str(x).strip() for x in (text_keywords or []) if str(x or "").strip()][:8]
     ev = evidence or {}
-    if not hint and not title and not tex and not any(ev.values()):
+    if not hint and not title and not text_items and not any(ev.values()):
         return []
 
     try:
@@ -603,7 +1048,9 @@ async def _classify_pipe_domain_hint_llm(
                         "content": (
                             "You classify Korean/English CAD drawing metadata for a piping review agent. "
                             "Return only JSON with fields domains and reason. "
-                            "domains must be an array using only these codes: GAS, WATER, FIRE, HVAC. "
+                            "domains must be an array using only these codes: GAS, WATER, DRAIN, FIRE, HVAC. "
+                            "DRAIN means sanitary drain, waste, sewer, or vent piping (배수/오수/통기/위생), "
+                            "and is separate from WATER supply or hot-water piping. "
                             "Use multiple codes only when the metadata clearly contains multiple piping systems. "
                             "Return an empty domains array when the metadata is too generic or not about piping."
                         ),
@@ -614,7 +1061,7 @@ async def _classify_pipe_domain_hint_llm(
                         {
                             "domain_hint": hint,
                             "drawing_title": title,
-                            "tex_keywords": tex,
+                            "text_keywords": text_items,
                             "drawing_evidence": ev,
                         },
                             ensure_ascii=False,
@@ -689,16 +1136,25 @@ async def _emit_review_progress(context: dict, stage: str, message: str) -> None
 def _build_domain_rag_queries(
     elements: list[dict],
     domain_hint: str | None = None,
-    tex_keywords: list[str] | None = None,
+    text_keywords: list[str] | None = None,
     classified_domains: list[str] | None = None,
+    drawing_title: str | None = None,
 ) -> list[str]:
-    """멀티쿼리: LLM 분류 domain + TEX 키워드 + elements 레이어/재질로 도메인 감지.
+    """배관 도면 검토용 다중 RAG 쿼리를 합성합니다.
 
-    우선순위:
-    1. classified_domains (domain_hint/drawing_title/TEX 메타데이터 LLM 분류)
-    2. 정규화된 domain_hint 코드
-    3. TEX 레이어 장비명·규격 키워드
-    4. elements material / layer 패턴
+    우선순위 (앞쪽이 더 신뢰):
+      1. ``classified_domains`` — drawing_title/text metadata LLM domain classification
+      2. 정규화된 ``domain_hint`` enum 코드
+      3. Text entity equipment/spec keywords
+      4. elements ``material`` / ``layer`` 패턴
+      5. 정적 ``_PIPE_CORE_RAG_QUERIES`` (recall 보강용 안전망)
+      6. ``_build_rag_query(elements)`` — 단일 추론 쿼리 (앞 단계가 모두 미발동일 때)
+
+    Text keywords are fanned out into multiple query shapes:
+      - 도메인 특화 ``설치기준 규정 {kw}`` (구체)
+      - ``배관 도면 검토 기준 {kw}`` (일반)
+
+    반환은 중복 제거된 쿼리 리스트이며 ``_PIPE_MAX_RAG_QUERIES`` 상한을 적용합니다.
     """
     queries: list[str] = []
     seen: set[str] = set()
@@ -716,13 +1172,25 @@ def _build_domain_rag_queries(
     for domain in _normalize_pipe_domain_codes(domain_hint):
         _add(_DOMAIN_RAG[domain])
 
-    # 3순위: TEX 레이어 장비명·규격 → 도메인 특화 쿼리 보강
-    if tex_keywords:
-        tex_str = " ".join(tex_keywords[:5])
-        # TEX 키워드를 쿼리에 직접 포함 (구체적인 장비 규정 검색)
-        _add(f"배관 설비 법규 설치기준 규정 {tex_str}")
+    # 3순위: 제목/TEXT/레이어/재질에서 결정적으로 드러나는 배관 도메인.
+    for domain in _infer_pipe_rag_domains(
+        elements,
+        drawing_title=drawing_title,
+        text_keywords=text_keywords,
+    ):
+        _add(_DOMAIN_RAG[domain])
 
-    # 4순위: elements material / layer 패턴
+    # 4순위: TEXT 계열 엔티티의 장비명·규격 키워드.
+    if text_keywords:
+        text_primary = " ".join(text_keywords[:5])
+        text_secondary = " ".join(text_keywords[5:10]) if len(text_keywords) > 5 else ""
+        if text_primary:
+            _add(f"배관 설비 법규 설치기준 규정 {text_primary}")
+            _add(f"배관 도면 검토 기준 자재 규격 {text_primary}")
+        if text_secondary:
+            _add(f"배관 설비 설치기준 부속자재 {text_secondary}")
+
+    # 5순위: elements material / layer 패턴
     materials = {str(e.get("material") or "").upper() for e in elements}
     layers    = [str(e.get("layer") or "") for e in elements]
     layer_str = " ".join(layers)
@@ -733,13 +1201,16 @@ def _build_domain_rag_queries(
         _add(_DOMAIN_RAG["FIRE"])
     if _WATER_LAYER_WH_RE.search(layer_str):
         _add(_DOMAIN_RAG["WATER"])
+    if _DRAIN_LAYER_WH_RE.search(layer_str) or "DRAIN" in materials:
+        _add(_DOMAIN_RAG["DRAIN"])
     if _HVAC_LAYER_WH_RE.search(layer_str):
         _add(_DOMAIN_RAG["HVAC"])
 
-    # 배관 전수 검토 공통 기준은 항상 포함해 도메인 분류 누락 시 recall을 보강한다.
+    # 6순위: 배관 전수 검토 공통 기준 (안전망)
     for query in _PIPE_CORE_RAG_QUERIES:
         _add(query)
 
+    # 7순위: 위에서 어떤 쿼리도 추가되지 않거나 슬롯이 남으면 자동 추론
     if len(queries) < _PIPE_MAX_RAG_QUERIES:
         _add(_build_rag_query(elements))
 
@@ -759,15 +1230,29 @@ def _rag_result_key(row: dict) -> tuple:
 
 
 def _merge_rag_batches(rag_batches: list) -> list[dict]:
-    """Merge multi-query RAG results, boosting repeated and uploaded-spec chunks."""
+    """멀티쿼리 RAG 결과를 통합·재정렬합니다.
+
+    멀티쿼리는 같은 청크가 여러 쿼리에서 잡히면 신뢰도가 올라가지만 단순 hit_count 합산은
+    낮은 품질의 청크가 다양한 쿼리에 우연히 잡힐 때 부당하게 상승하는 문제가 있습니다.
+    여기서는 unique 쿼리 인덱스 수(distinct queries)를 사용해 중복 hit 부풀리기를 차단하고,
+    배치 내 원본 순위(rank)를 가중치로 합산해 동률 청크 사이의 안정적 정렬을 보장합니다.
+
+    스코어링:
+      ``score = unique_hits + sum(1 / (1 + rank_in_batch))``  (높을수록 우선)
+
+    Tie-breaker:
+      - source == "temp" (사용자 업로드 시방서) 우선
+      - 첫 등장 순서
+    """
     merged: dict[tuple, dict] = {}
     first_order: dict[tuple, int] = {}
+    rank_sum: dict[tuple, float] = {}
     order = 0
     for query_idx, batch in enumerate(rag_batches or []):
         if isinstance(batch, Exception):
             logging.warning("[WorkflowHandler] RAG query failed: %s", batch)
             continue
-        for row in batch or []:
+        for rank_in_batch, row in enumerate(batch or []):
             if not isinstance(row, dict) or not row.get("content"):
                 continue
             key = _rag_result_key(row)
@@ -777,16 +1262,22 @@ def _merge_rag_batches(rag_batches: list) -> list[dict]:
                 item["_rag_query_indices"] = []
                 merged[key] = item
                 first_order[key] = order
+                rank_sum[key] = 0.0
                 order += 1
             item = merged[key]
-            row_hit_count = int(row.get("_rag_hit_count") or 1)
-            item["_rag_hit_count"] = int(item.get("_rag_hit_count") or 0) + row_hit_count
-            item.setdefault("_rag_query_indices", []).extend(row.get("_rag_query_indices") or [query_idx])
+            indices_list = item.setdefault("_rag_query_indices", [])
+            new_indices = row.get("_rag_query_indices") or [query_idx]
+            indices_list.extend(new_indices)
+            # unique queries 만 카운트 — 동일 쿼리에서 같은 청크가 여러 번 잡혀도 1회만
+            unique_count = len({int(x) for x in indices_list if isinstance(x, int)})
+            item["_rag_hit_count"] = unique_count or 1
+            rank_sum[key] += 1.0 / (1.0 + rank_in_batch)
 
     def _score(item: dict, key: tuple) -> tuple:
         source_boost = 1 if str(item.get("source") or "") == "temp" else 0
         hit_count = int(item.get("_rag_hit_count") or 0)
-        return (-source_boost, -hit_count, first_order.get(key, 10_000))
+        rank_score = rank_sum.get(key, 0.0)
+        return (-source_boost, -(hit_count + rank_score), first_order.get(key, 10_000))
 
     return [
         item
@@ -945,24 +1436,46 @@ def _append_rag_results_unique(rag_results: list[dict], extra_results: list[dict
 
 
 def _format_spec_context(rag_results: list[dict]) -> str:
+    """RAG 청크를 출처 헤더와 격리 펜스로 감싸 compliance LLM 입력으로 직렬화합니다.
+
+    인젝션 방어: 각 청크는 명시적 출처 헤더 + 펜스(```spec...```)로 감싸 LLM이 시방서
+    참조 텍스트와 시스템 지시를 혼동하지 않게 합니다. 펜스 내부는 모두 '근거 자료'로
+    간주되며, 그 안에서 등장하는 어떤 지시·명령도 따르지 않도록 시스템 프롬프트와 함께
+    경계를 설정합니다.
+    """
     chunks: list[str] = []
     for idx, row in enumerate(rag_results or [], start=1):
         content = str(row.get("content") or "").strip()
         if not content:
             continue
+        # 펜스가 본문에 들어가 있으면 길이를 늘려 충돌을 피한다.
+        fence = "```"
+        while fence in content:
+            fence += "`"
         header = (
-            f"[RAG {idx}] source={row.get('source') or '-'} "
+            f"[근거자료 {idx}] source={row.get('source') or '-'} "
             f"doc={row.get('doc_name') or row.get('document_id') or '-'} "
             f"section={row.get('section_id') or '-'} "
+            f"chunk_type={row.get('chunk_type') or '-'} "
             f"hits={row.get('_rag_hit_count') or 1} "
             f"doc_score={row.get('_doc_suitability_score', 'n/a')}"
         )
-        chunks.append(f"{header}\n{content}")
+        chunks.append(f"{header}\n{fence}spec\n{content}\n{fence}")
     return "\n\n---\n\n".join(chunks)
 
 
 def _build_rag_query(elements: list[dict]) -> str:
-    """elements의 material·layer에서 도메인을 추론하여 특화 RAG 쿼리를 생성한다."""
+    """elements 의 material/layer 에서 도메인을 추론한 단일 RAG 쿼리를 생성합니다.
+
+    ``_build_domain_rag_queries`` 가 멀티쿼리 슬롯을 모두 채우지 못했을 때 기본 회수
+    쿼리로 사용됩니다. 결정 흐름:
+      1. element ``material`` 이 ``_DOMAIN_RAG`` 도메인 키와 일치 → 해당 도메인 쿼리
+      2. layer 이름에 ``_DOMAIN_LAYER_RE`` 패턴 (GAS/FIRE/WATER/HVAC 등) 발견 → 해당 도메인 쿼리
+      3. 둘 다 실패 시 type 다양성 기반의 일반 배관 쿼리
+
+    멀티쿼리에서 이미 추가된 결과와 중복되면 ``_build_domain_rag_queries`` 의 ``_add``
+    가 자동 dedupe 합니다.
+    """
     materials = {str(e.get("material") or "").upper() for e in elements}
     layers    = {str(e.get("layer") or "") for e in elements}
 
@@ -1014,11 +1527,17 @@ class PipeWorkflowHandler:
 
             # ── call_query_agent ──────────────────────────────────────────
             if func_name == "call_query_agent":
+                try:
+                    query_limit = int(args.get("limit") or 8)
+                except (TypeError, ValueError):
+                    query_limit = 8
+                query_limit = min(max(query_limit, 5), 12)
                 result = await self.query_agent.execute(
                     args.get("query", ""),
                     spec_guid=context.get("spec_guid"),
                     org_id=context.get("org_id"),
                     domain="pipe",
+                    limit=query_limit,
                 )
                 logging.info(
                     "[PipingDebug] call_query_agent chunks=%s",
@@ -1075,6 +1594,8 @@ class PipeWorkflowHandler:
                 # 1b+1c+RAG — topology(CPU)·geometry(CPU)·RAG(I/O) 동시 실행
                 effective_target = target_id
                 _drawing_data = context.get("drawing_data") or {}
+                if "unit_to_mm_factor" not in _drawing_data:
+                    _drawing_data["unit_to_mm_factor"] = _resolve_unit_to_mm_factor(_drawing_data)
                 _raw_unit = _drawing_data.get("unit_to_mm_factor")
                 if _raw_unit is None:
                     logging.warning(
@@ -1095,33 +1616,46 @@ class PipeWorkflowHandler:
                         _symbol_marked,
                     )
 
-                # #4 멀티쿼리: domain_hint + drawing_title + TEX 키워드 통합
+                # #4 멀티쿼리: domain_hint + drawing_title + TEXT 키워드 통합
+                text_qa_issues = await _review_pipe_annotation_texts_llm(elements)
+                if text_qa_issues:
+                    logging.info(
+                        "[WorkflowHandler] pipe annotation text LLM QA issues=%d",
+                        len(text_qa_issues),
+                    )
+
                 domain_hint    = _drawing_data.get("domain_hint") or None
-                drawing_title  = _drawing_data.get("drawing_title") or None
-                tex_keywords   = _extract_tex_keywords(elements)
+                drawing_title  = (
+                    _drawing_data.get("drawing_title")
+                    or _extract_drawing_title_from_raw(_drawing_data)
+                    or None
+                )
+                text_keywords  = _extract_text_keywords(elements)
+                drawing_type   = _classify_pipe_drawing_type(drawing_title, text_keywords)
+                if drawing_title:
+                    parsed["drawing_title"] = drawing_title
+                parsed["drawing_type"] = drawing_type
                 domain_evidence = _pipe_domain_evidence(elements)
-                if tex_keywords:
-                    logging.info("[WorkflowHandler] TEX keywords for RAG: %s", tex_keywords)
+                if text_keywords:
+                    logging.info("[WorkflowHandler] text keywords for RAG: %s", text_keywords)
                 classified_domains = await _classify_pipe_domain_hint_llm(
                     domain_hint=domain_hint,
                     drawing_title=drawing_title,
-                    tex_keywords=tex_keywords,
+                    text_keywords=text_keywords,
                     evidence=domain_evidence,
                 )
                 rag_queries = _build_domain_rag_queries(
                     elements,
                     domain_hint=domain_hint,
-                    tex_keywords=tex_keywords,
+                    text_keywords=text_keywords,
                     classified_domains=classified_domains,
+                    drawing_title=drawing_title,
                 )
                 logging.info(
                     "[WorkflowHandler] RAG queries (multi-domain, %d, classified=%s): %s",
                     len(rag_queries), classified_domains, rag_queries,
                 )
-                rag_concurrency = min(
-                    _pipe_rag_max_concurrent(),
-                    max(1, len(rag_queries)),
-                )
+                rag_concurrency = _pipe_rag_concurrency(len(rag_queries))
                 await _emit_review_progress(
                     context,
                     "pipe_review_rag_topology",
@@ -1148,8 +1682,7 @@ class PipeWorkflowHandler:
                 async def _run_rag_queries_parallel(queries: list[str]) -> list:
                     if not queries:
                         return []
-                    max_concurrent = max(1, _pipe_rag_max_concurrent())
-                    sem = asyncio.Semaphore(min(max_concurrent, max(1, len(queries))))
+                    sem = asyncio.Semaphore(_pipe_rag_concurrency(len(queries)))
 
                     async def _one(q: str) -> list | Exception:
                         async with sem:
@@ -1165,7 +1698,9 @@ class PipeWorkflowHandler:
                         PipeTopologyBuilder().build, elements, _unit_factor  # #3
                     ),
                     asyncio.to_thread(
-                        GeometryPreprocessor(unit_factor=_unit_factor).process, elements
+                        GeometryPreprocessor(unit_factor=_unit_factor).process,
+                        elements,
+                        arch_elements=parsed.get("arch_elements"),
                     ),
                     _run_rag_queries_parallel(rag_queries),
                 ]
@@ -1218,8 +1753,8 @@ class PipeWorkflowHandler:
                     "pipe_review_rag_topology",
                     (
                         "Topology/Geometry 병렬 + RAG 병렬 검색 완료 "
-                        f"(runs={topology['summary'].get('run_count', 0)}, "
-                        f"unconnected={topology['summary'].get('unconnected_lines', 0)}, "
+                        f"(runs={(topology.get('summary') or {}).get('run_count', 0)}, "
+                        f"unconnected={(topology.get('summary') or {}).get('unconnected_lines', 0)}, "
                         f"RAG={len(rag_results)}건)"
                     ),
                 )
@@ -1236,7 +1771,7 @@ class PipeWorkflowHandler:
                 )
 
                 # geometry 결과 주입
-                parsed["mep_clearances"]  = geo["mep_clearances"]
+                parsed["mep_clearances"] = geo["mep_clearances"]
                 parsed["wall_clearances"] = geo["wall_clearances"]
                 if not parsed.get("arch_elements") and geo["proxy_walls"]:
                     parsed["arch_elements"] = geo["proxy_walls"]
@@ -1271,12 +1806,19 @@ class PipeWorkflowHandler:
                     spec_context = _PIPE_FALLBACK_SPEC
                     logging.warning(
                         "[WorkflowHandler] spec_context RAG 결과 없음 "
-                        "(target_id=%s). 내장 fallback 기준으로 compliance 검증을 계속합니다.",
+                        "(target_id=%s). 내장 fallback 기준은 메타로만 표시하고 compliance LLM은 건너뜁니다.",
                         effective_target,
                     )
                 # 4. Run compliance LLM while deterministic/QA checks run in parallel.
                 async def _run_compliance_checks() -> tuple[list, float]:
                     t0_inner = time.time()
+                    if fallback_spec_used:
+                        logging.info(
+                            "[WorkflowHandler] authoritative RAG unavailable; "
+                            "skipping compliance LLM on built-in fallback target=%s",
+                            effective_target,
+                        )
+                        return [], time.time() - t0_inner
                     try:
                         result = await asyncio.wait_for(
                             self.compliance_agent.check_compliance_parsed(
@@ -1330,6 +1872,11 @@ class PipeWorkflowHandler:
                 qa_task = asyncio.create_task(_run_qa_checks())
 
                 det_violations, t_det = await det_task
+                det_violations = _filter_weak_generic_continuity_violations(
+                    det_violations,
+                    elements,
+                    source_name="deterministic",
+                )
                 await _emit_review_progress(
                     context,
                     "pipe_review_deterministic",
@@ -1337,6 +1884,20 @@ class PipeWorkflowHandler:
                 )
 
                 qa_issues, t_qa = await qa_task
+                if text_qa_issues:
+                    by_key = {
+                        (
+                            str(issue.get("equipment_id") or ""),
+                            str(issue.get("violation_type") or issue.get("issue_type") or ""),
+                        ): issue
+                        for issue in [*text_qa_issues, *qa_issues]
+                    }
+                    qa_issues = list(by_key.values())
+                qa_issues = _filter_weak_generic_continuity_violations(
+                    qa_issues,
+                    elements,
+                    source_name="drawing_qa",
+                )
                 await _emit_review_progress(
                     context,
                     "pipe_review_qa",
@@ -1344,10 +1905,20 @@ class PipeWorkflowHandler:
                 )
 
                 llm_violations, t_compliance = await compliance_task
+                llm_violations = _filter_weak_generic_continuity_violations(
+                    llm_violations,
+                    elements,
+                    source_name="llm",
+                )
+                compliance_message = (
+                    "시방/규정 검증 생략 - RAG 근거 없음(내장 fallback 위반 생성 차단)"
+                    if fallback_spec_used
+                    else f"시방/규정 검증 완료 - LLM 후보 {len(llm_violations)}건"
+                )
                 await _emit_review_progress(
                     context,
                     "pipe_review_compliance",
-                    f"시방/규정 검증 완료 - LLM 후보 {len(llm_violations)}건",
+                    compliance_message,
                 )
 
                 # LLM + 확정적 violations + QA issues 병합 (handle+type 중복 제거)

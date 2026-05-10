@@ -25,7 +25,7 @@ _MAX_COMPLIANCE_LLM_CONCURRENT = 4
 _FIRE_VIOLATION_TYPES_STR = (
     "spacing_error | radius_error | height_error | quantity_error | "
     "pressure_error | pipe_size_error | installation_missing | "
-    "access_blocked | material_error | other_violation"
+    "access_blocked | material_error | coverage_error | other_violation"
 )
 
 _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 규정 검증 서브 에이전트'입니다.
@@ -48,8 +48,8 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 �
     - fire_topology.detector.violation_candidates    : 기준(4500mm) 초과 후보
     - fire_topology.hydrant.nearest_distances        : 각 소화전의 최근접 소화전 거리
     - fire_topology.hydrant.violation_candidates     : 기준(25000mm) 초과 후보
-    - fire_topology.extinguisher.nearest_distances   : 각 소화기의 최근접 소화기 거리
-    - fire_topology.extinguisher.violation_candidates: 기준(20000mm) 초과 후보 (NFSC 보행거리 20m)
+    - fire_topology.extinguisher.coverage_gaps       : 바닥 커버리지 공백 후보 (직선거리 20m 초과 지점)
+    - 소화기 20m 검토는 소화기끼리 거리(spacing)가 아니라 coverage_gaps만 근거로 사용
     - violation_candidates가 비어 있으면 해당 설비의 간격 위반을 보고하지 마십시오.
 
 [검증 지침]
@@ -59,6 +59,11 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '소방설비 �
 3. 간격 검토: 각 설비의 간격 위반은 반드시 fire_topology.<설비유형>.violation_candidates 또는
    nearest_distances의 distance_mm 값만 사용하십시오.
    violation_candidates가 비어 있으면 해당 설비의 간격 위반을 보고하지 마십시오.
+3-1. coverage_error 처리: [코드 사전 계산 결과 — 재판단 금지] 힌트에 coverage_error 항목이 있으면,
+     해당 위반의 distance_mm, x, y, nearest_extinguisher_id, fire_category 필드를 그대로 출력에 유지하십시오.
+     violation_type은 반드시 "coverage_error"로 고정합니다.
+3-2. 소화기 pairwise spacing 금지: "소화기 A와 B 간 거리" 형식의 spacing_error는 보고하지 마십시오.
+     소화기 위반은 coverage_error 후보가 있을 때만 보고하십시오.
 4. 무결성 확인: 위반 사항이 없다면 반드시 빈 violations 배열만 반환합니다.
 
 [규정 적용 일관성 필수 준수 (오검출 방지 9계명)]
@@ -137,6 +142,8 @@ def _split_elements_by_json_size(elements: list) -> list[list]:
         chunks.append(best)
         i += len(best)
     return chunks
+
+
 class ComplianceAgent:
     async def check_compliance_parsed(
         self,

@@ -18,7 +18,6 @@ import ChatStatusStrip from "./chat/ChatStatusStrip";
 import ChatMessageRow from "./chat/ChatMessageRow";
 import { Header, TabBar, InputBar } from "./chat/ChatLayout";
 import { ViolationPane } from "./cad/ViolationReview";
-import UnmappedLayersModal from "./cad/UnmappedLayersModal";
 import { getDocumentApiHeaders, isAgentApiRegistered } from "../utils/documentApiAuth";
 
 type View = "idle" | "sessions" | "chat";
@@ -76,7 +75,6 @@ export default function ChatApp() {
     addMessage,
     setMessages,
     clearResults,
-    clearCadUnmapped,
     clearCadSessionId,
     activeObjectIds,
     selectedSpecIds,
@@ -88,6 +86,7 @@ export default function ChatApp() {
     progressLine,
     setActiveObjectIds,
     drawingState,
+    fileFingerprint,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -101,7 +100,6 @@ export default function ChatApp() {
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [showApiAlert, setShowApiAlert] = useState(false);
   const [showDomainDropdown, setShowDomainDropdown] = useState(false);
-  const [unmappedModalDismissed, setUnmappedModalDismissed] = useState(false);
   const [buttonReviewing, setButtonReviewing] = useState(false);
   const [chatGenerating, setChatGenerating] = useState(false);
   const [loadingDots, setLoadingDots] = useState("");
@@ -170,10 +168,6 @@ export default function ChatApp() {
     return () => cancelAnimationFrame(t);
   }, [view, activeTab, chat, reviewing, progressLine]);
 
-  useEffect(() => {
-    setUnmappedModalDismissed(false);
-  }, [cadEvent?.sessionId, cadEvent?.ts, (cadEvent?.unmappedLayers ?? []).join("\u0000")]);
-
   // 분석 중 마침표 애니메이션 로직
   useEffect(() => {
     if (!buttonReviewing) {
@@ -191,8 +185,6 @@ export default function ChatApp() {
       setActiveObjectIds([], "full");
     }
   }, [view, setActiveObjectIds]);
-
-  const showUnmappedModal = (cadEvent?.unmappedLayers?.length ?? 0) > 0 && !unmappedModalDismissed;
 
   useEffect(() => {
     if (!reviewing) {
@@ -506,6 +498,7 @@ export default function ChatApp() {
           sessionId: sid,
           cadCacheId,
           drawingId: drawingState?.drawingId || undefined,
+          fileFingerprint: fileFingerprint || undefined,
           domain,
           activeObjectIds: activeObjectIds,
           reviewMode: mode,
@@ -615,6 +608,7 @@ export default function ChatApp() {
         sessionId: sid,
         cadCacheId: cadEvent?.sessionId || undefined,
         drawingId: drawingState!.drawingId,
+        fileFingerprint: fileFingerprint || undefined,
         domain: domainCode,
         activeObjectIds,
         reviewMode: mode,
@@ -682,6 +676,7 @@ export default function ChatApp() {
         sessionId: sid,
         cadCacheId,
         drawingId: drawingState?.drawingId || undefined,
+        fileFingerprint: fileFingerprint || undefined,
         domain: domainMismatch.original_domain,
         activeObjectIds,
         reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",
@@ -874,22 +869,6 @@ export default function ChatApp() {
           </div>
         </div>
       )}
-
-      <UnmappedLayersModal
-        open={showUnmappedModal}
-        onClose={() => setUnmappedModalDismissed(true)}
-        layerNames={cadEvent?.unmappedLayers || []}
-        onSaved={() => {
-          clearCadUnmapped();
-          addMessage({
-            id: Date.now().toString(),
-            sender: "agent",
-            text: "선택하신 레이어·블록명 매핑을 저장했습니다. 분석을 이어서 진행합니다.",
-          });
-          // 매핑 저장 후 자동으로 분석 재시작
-          void runDrawReviewExtract();
-        }}
-      />
 
       {view === "idle" && (
         <div className="flex min-h-0 flex-1 flex-col">

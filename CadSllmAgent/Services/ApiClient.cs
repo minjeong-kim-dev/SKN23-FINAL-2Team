@@ -426,6 +426,19 @@ namespace CadSllmAgent.Services
             }
         }
 
+        internal static string ComputeActiveDrawingId()
+        {
+            var identityPath = GetActiveDrawingIdentityPath();
+            if (string.IsNullOrWhiteSpace(identityPath))
+                return "";
+            return ComputeDrawingIdForPath(identityPath);
+        }
+
+        internal static string ComputeDrawingIdForPath(string fullDwgPath)
+        {
+            return ComputeDrawingId(PluginEntry.OrgId, PluginEntry.DeviceId, fullDwgPath);
+        }
+
         private static string ComputeDrawingId(string orgId, string deviceId, string fullDwgPath)
         {
             var normalized = (fullDwgPath ?? "").Replace('\\', '/').ToUpperInvariant().Trim();
@@ -435,7 +448,7 @@ namespace CadSllmAgent.Services
             return Convert.ToHexString(hashBytes)[..32].ToLowerInvariant();
         }
 
-        private static string GetActiveDrawingIdentityPath()
+        internal static string GetActiveDrawingIdentityPath()
         {
             var doc = AcApp.DocumentManager.MdiActiveDocument;
             if (doc == null) return "";

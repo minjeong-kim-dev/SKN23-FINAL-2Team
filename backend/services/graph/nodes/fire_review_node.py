@@ -341,6 +341,7 @@ async def _format_state(state: AgentState, workflow_results: list[dict[str, Any]
             fixes = result.get("fixes") or []
             items = report.get("items") or report.get("results") or []
             rag_refs = result.get("rag_references") or []
+            det_items = result.get("deterministic_violations") or []
             laws = _to_law_references(rag_refs)
             if laws:
                 retrieved_laws = laws
@@ -351,7 +352,23 @@ async def _format_state(state: AgentState, workflow_results: list[dict[str, Any]
             total = report.get("total_violations", len(violations))
             final_message = f"소방 검토 완료: 위반 {total}건을 확인했습니다. 수정 후보를 검토해 주세요."
             current_step = "pending_fix_review"
-            response_meta = {"answer_type": "review", "used_rag": bool(rag_refs)}
+            response_meta = {
+                "answer_type": "review",
+                "used_rag": bool(rag_refs),
+                "review_categories": {
+                    "rag_reference_count": len(rag_refs),
+                    "deterministic_count": len(det_items),
+                },
+                # KPI(recall_lower_bound) 산출용 — 결정론적 검사가 추가되면 자동으로 활성화.
+                # 현재 fire 도메인은 deterministic_checker 미구현이라 빈 리스트.
+                "deterministic_equipment_ids": sorted({
+                    str(v.get("object_id") or v.get("equipment_id") or v.get("handle") or "")
+                    for v in det_items
+                    if isinstance(v, dict)
+                    and (v.get("object_id") or v.get("equipment_id") or v.get("handle"))
+                }),
+                "sllm_durations_ms": list(result.get("sllm_durations_ms") or []),
+            }
 
         elif agent == "action" and isinstance(result, dict):
             action_fixes = result.get("fixes") or []
@@ -493,6 +510,20 @@ def _build_pending_fixes(
             continue
         equipment_id = fix.get("equipment_id", "")
         proposed = fix.get("proposed_fix") or {}
+        proposed = dict(proposed)
+        if not proposed.get("_entity_bbox") and str(proposed.get("action") or "").upper() == "CREATE_BLOCK":
+            try:
+                bx = float(proposed.get("base_x"))
+                by = float(proposed.get("base_y"))
+                pad = 1_000.0
+                proposed["_entity_bbox"] = {
+                    "x1": bx - pad,
+                    "y1": by - pad,
+                    "x2": bx + pad,
+                    "y2": by + pad,
+                }
+            except (TypeError, ValueError):
+                pass
         violation = violation_map.get(equipment_id, {})
         row: PendingFix = {
             "fix_id": str(uuid.uuid4()),

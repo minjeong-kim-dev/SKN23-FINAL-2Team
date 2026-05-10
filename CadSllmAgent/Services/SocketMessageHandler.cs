@@ -241,6 +241,7 @@ namespace CadSllmAgent.Services
                 int success = 0;
                 var bulkSuccessHandles = new List<string>();
                 var autoFixSuccessHandles = new List<string>();
+                var createdHandles = new List<string>();
                 bool bulkFixExecuted = false;
                 int bulkTotalHandles = 0;
 
@@ -270,7 +271,22 @@ namespace CadSllmAgent.Services
                         }
                         else
                         {
-                            if (DrawingPatcher.ApplyFix(entity))
+                            bool isCreateFix = fix != null
+                                && (fix.Type ?? "").StartsWith("CREATE", StringComparison.OrdinalIgnoreCase);
+
+                            if (isCreateFix)
+                            {
+                                bool created = DrawingPatcher.CreateEntity(fix!, out string createdHandle);
+                                if (created)
+                                {
+                                    success++;
+                                    if (!string.IsNullOrWhiteSpace(createdHandle))
+                                        createdHandles.Add(createdHandle);
+                                    else
+                                        CadDebugLog.Warn($"APPROVE_FIX create succeeded but handle missing violationId={entity.Violation?.Id}");
+                                }
+                            }
+                            else if (DrawingPatcher.ApplyFix(entity))
                             {
                                 success++;
                                 if (!string.IsNullOrWhiteSpace(entity.Handle))
@@ -287,7 +303,9 @@ namespace CadSllmAgent.Services
                     CommitAutoFixDeltaAsync(bulkSuccessHandles);
                 if (autoFixSuccessHandles.Count > 0)
                     CommitAutoFixDeltaAsync(autoFixSuccessHandles);
-                CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count}");
+                if (createdHandles.Count > 0)
+                    CommitAutoFixDeltaAsync(createdHandles, appended: true);
+                CadDebugLog.Info($"APPROVE_FIX id={violationId} ok={success}/{targets.Count} created={createdHandles.Count}");
                 RemovePendingTargets(violationId, targets);
                 if (success == 0)
                 {
@@ -726,6 +744,12 @@ namespace CadSllmAgent.Services
                     tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite).Erase();
 
                 // 레이어 생성 및 구름 마크 그리기
+                if (HasReviewCloudOverlap(tr, btr, x1, y1, x2, y2))
+                {
+                    tr.Commit();
+                    return;
+                }
+
                 CadSllmAgent.Review.RevCloudDrawer.EnsureLayer(db, tr, ZoomHighlightLayer);
                 double margin = System.Math.Max((x2 - x1 + y2 - y1) * 0.05, 50.0);
                 var cloud = CadSllmAgent.Review.RevCloudDrawer.BuildCloudPolyline(
@@ -742,6 +766,47 @@ namespace CadSllmAgent.Services
             {
                 CadDebugLog.Exception("DrawZoomHighlight", ex);
             }
+        }
+
+        private static bool HasReviewCloudOverlap(
+            Autodesk.AutoCAD.DatabaseServices.Transaction tr,
+            Autodesk.AutoCAD.DatabaseServices.BlockTableRecord btr,
+            double x1,
+            double y1,
+            double x2,
+            double y2)
+        {
+            const double tol = 1.0;
+            double minX = System.Math.Min(x1, x2) - tol;
+            double maxX = System.Math.Max(x1, x2) + tol;
+            double minY = System.Math.Min(y1, y2) - tol;
+            double maxY = System.Math.Max(y1, y2) + tol;
+
+            foreach (Autodesk.AutoCAD.DatabaseServices.ObjectId oid in btr)
+            {
+                var obj = tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                if (obj is not Autodesk.AutoCAD.DatabaseServices.Entity ent)
+                    continue;
+                if (ent.Layer != RevCloudDrawer.ReviewLayer &&
+                    ent.Layer != RevCloudDrawer.ReviewLayerLow)
+                    continue;
+
+                try
+                {
+                    var ext = ent.GeometricExtents;
+                    bool overlaps =
+                        minX <= ext.MaxPoint.X && maxX >= ext.MinPoint.X &&
+                        minY <= ext.MaxPoint.Y && maxY >= ext.MinPoint.Y;
+                    if (overlaps)
+                        return true;
+                }
+                catch
+                {
+                    // Some annotation entities may not expose geometric extents.
+                }
+            }
+
+            return false;
         }
 
         private static async void CommitAutoFixDeltaAsync(List<string> handles, bool appended = false)

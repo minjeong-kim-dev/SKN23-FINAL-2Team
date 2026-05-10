@@ -45,6 +45,61 @@ namespace CadSllmAgent.Services
 
         public static string CurrentCadSessionId => _currentCadSessionId;
 
+        public static void RefreshSnapshotBaselineForActiveDocument(string reason = "document_activated")
+        {
+            SafeTaskDispatcher.EnqueueSafeTask(() =>
+            {
+                try
+                {
+                    var doc = AcApp.DocumentManager.MdiActiveDocument;
+                    if (doc == null) return;
+
+                    if (string.Equals(reason, "session_info", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(_drawingId))
+                    {
+                        CadDebugLog.Info(
+                            "[DrawingRevisionTracker] snapshot baseline skipped (session_info): context already active");
+                        return;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(PluginEntry.OrgId) ||
+                        string.IsNullOrWhiteSpace(PluginEntry.DeviceId))
+                    {
+                        CadDebugLog.Info(
+                            $"[DrawingRevisionTracker] snapshot baseline skipped ({reason}): missing org/device");
+                        return;
+                    }
+
+                    var identityPath = ApiClient.GetActiveDrawingIdentityPath();
+                    if (string.IsNullOrWhiteSpace(identityPath))
+                    {
+                        CadDebugLog.Info(
+                            $"[DrawingRevisionTracker] snapshot baseline skipped ({reason}): missing drawing path");
+                        return;
+                    }
+
+                    var drawingId = ApiClient.ComputeDrawingIdForPath(identityPath);
+                    if (string.IsNullOrWhiteSpace(drawingId))
+                    {
+                        CadDebugLog.Info(
+                            $"[DrawingRevisionTracker] snapshot baseline skipped ({reason}): missing drawing id");
+                        return;
+                    }
+
+                    var sessionId = Guid.NewGuid().ToString();
+
+                    SetDrawingContext(sessionId, drawingId);
+                    HookDocumentEvents(forceRehook: true);
+                    _ = Task.Run(() => RunFullSnapshotBaselineAsync(
+                        drawingId, sessionId, reason, identityPath));
+                }
+                catch (Exception ex)
+                {
+                    CadDebugLog.Exception("DrawingRevisionTracker.RefreshSnapshotBaselineForActiveDocument", ex);
+                }
+            });
+        }
+
         public static void SetDrawingContext(string sessionId, string drawingId)
         {
             _currentCadSessionId = sessionId ?? "";
@@ -218,6 +273,43 @@ namespace CadSllmAgent.Services
         }
 
         // ── OnCommandEnded: UI 스레드는 FlushBatch 후 즉시 반환 ────────────────────
+        private static string NormalizeIdentityPath(string identityPath)
+        {
+            return (identityPath ?? "").Replace('\\', '/').Trim();
+        }
+
+        private static bool IsSameIdentityPath(string expected, string actual)
+        {
+            return string.Equals(
+                NormalizeIdentityPath(expected),
+                NormalizeIdentityPath(actual),
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void DropQueuedBatchesForPreviousSessions(string drawingId, string currentSessionId)
+        {
+            if (string.IsNullOrWhiteSpace(drawingId)) return;
+
+            var keep = new List<DirtyBatch>();
+            while (_retryQueue.TryDequeue(out var batch))
+            {
+                var sameDrawing = string.Equals(
+                    batch.DrawingId,
+                    drawingId,
+                    StringComparison.OrdinalIgnoreCase);
+                var sameSession = string.Equals(
+                    batch.SessionId,
+                    currentSessionId,
+                    StringComparison.OrdinalIgnoreCase);
+
+                if (!sameDrawing || sameSession)
+                    keep.Add(batch);
+            }
+
+            foreach (var batch in keep)
+                _retryQueue.Enqueue(batch);
+        }
+
         private static async void OnCommandEnded(object sender, CommandEventArgs e)
         {
             // OnCommandEnded 시점에 drawingId/sessionId 스냅샷 — background 처리 중 변경돼도 안전
@@ -516,6 +608,48 @@ namespace CadSllmAgent.Services
         private static async Task HandleFullResyncAsync(
             string drawingId, string sessionId, DirtyBatchResponse response)
         {
+            await CommitFullSnapshotWithResyncAsync(drawingId, sessionId, "full_resync");
+        }
+
+        private static async Task RunFullSnapshotBaselineAsync(
+            string drawingId, string sessionId, string reason, string identityPath)
+        {
+            await _workerSem.WaitAsync();
+            try
+            {
+                DropQueuedBatchesForPreviousSessions(drawingId, sessionId);
+
+                var activeCheck = await MarshalToAcContextAsync(() =>
+                {
+                    var activeIdentityPath = ApiClient.GetActiveDrawingIdentityPath();
+                    return IsSameIdentityPath(identityPath, activeIdentityPath) ? "active" : null;
+                });
+                if (activeCheck == null)
+                {
+                    CadDebugLog.Info(
+                        $"[DrawingRevisionTracker] full snapshot baseline skipped before resync: active document changed reason={reason}");
+                    return;
+                }
+
+                await CommitFullSnapshotWithResyncAsync(
+                    drawingId, sessionId, reason, identityPath);
+                lock (_gate) { ClearAllSets(); }
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("DrawingRevisionTracker.RunFullSnapshotBaselineAsync", ex);
+            }
+            finally
+            {
+                _workerSem.Release();
+                if (!_retryQueue.IsEmpty)
+                    _ = Task.Run(DrainRetryQueueAsync);
+            }
+        }
+
+        private static async Task CommitFullSnapshotWithResyncAsync(
+            string drawingId, string sessionId, string reason, string? expectedIdentityPath = null)
+        {
             using var startContent = new StringContent("{}", Encoding.UTF8, "application/json");
             using var startResp = await ApiClient._httpClient.PostAsync(
                 $"/api/v1/cad/drawings/{drawingId}/resync/start", startContent);
@@ -528,10 +662,22 @@ namespace CadSllmAgent.Services
             try
             {
                 // AutoCAD DB 접근: main context로 marshal (60s 타임아웃 — modal dialog 등 AutoCAD가 응답 불가 상태 대비)
+                CadDebugLog.Info(
+                    $"[DrawingRevisionTracker] full snapshot baseline start reason={reason} drawingId={drawingId}");
                 var marshalTask = MarshalToAcContextAsync(() =>
                 {
                     var doc = AcApp.DocumentManager.MdiActiveDocument;
                     if (doc == null) return null;
+                    if (!string.IsNullOrWhiteSpace(expectedIdentityPath))
+                    {
+                        var activeIdentityPath = ApiClient.GetActiveDrawingIdentityPath();
+                        if (!IsSameIdentityPath(expectedIdentityPath, activeIdentityPath))
+                        {
+                            CadDebugLog.Info(
+                                $"[DrawingRevisionTracker] full snapshot baseline skipped: active document changed reason={reason}");
+                            return null;
+                        }
+                    }
                     using (doc.LockDocument())
                         return CadDataExtractor.ExtractFull(doc);
                 });
@@ -575,10 +721,12 @@ namespace CadSllmAgent.Services
                 });
                 if (!committed)
                     throw new Exception("CommitSnapshotAsync returned false");
+                CadDebugLog.Info(
+                    $"[DrawingRevisionTracker] full snapshot baseline committed reason={reason} drawingId={drawingId}");
             }
             catch (Exception ex)
             {
-                CadDebugLog.Exception("DrawingRevisionTracker.HandleFullResyncAsync", ex);
+                CadDebugLog.Exception("DrawingRevisionTracker.CommitFullSnapshotWithResyncAsync", ex);
                 await CallResyncFailAsync(drawingId, startResult!.ResyncToken, ex.Message);
             }
         }

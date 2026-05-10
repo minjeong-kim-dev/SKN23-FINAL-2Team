@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 log = logging.getLogger(__name__)
 
 _SPACING_CATEGORIES: tuple[str, ...] = (
-    "sprinkler", "detector", "hydrant", "extinguisher"
+    "sprinkler", "detector", "hydrant"
 )
 
 
@@ -59,6 +59,13 @@ class SignalExtractor:
                     signal = self._from_spacing_candidate(candidate, cat)
                     if signal is not None:
                         signals.append(signal)
+
+        # extinguisher coverage_gap signals
+        ext_topo = fire_topology.get("extinguisher") or {}
+        for gap in ext_topo.get("coverage_gaps") or []:
+            signal = self._from_coverage_gap(gap)
+            if signal is not None:
+                signals.append(signal)
 
         log.debug("[SignalExtractor] 추출된 신호 %d건", len(signals))
         return signals
@@ -110,5 +117,30 @@ class SignalExtractor:
             context={
                 "nearest_head": str(candidate.get("nearest_head") or ""),
                 "candidate":    candidate.copy(),
+            },
+        )
+
+    @staticmethod
+    def _from_coverage_gap(gap: dict) -> "SignalItem | None":
+        """coverage_gaps 항목 → coverage_gap 신호."""
+        sample_id = str(gap.get("sample_id") or "").strip()
+        if not sample_id:
+            return None
+        try:
+            dist_mm = float(gap.get("nearest_distance_mm") or 0)
+        except (TypeError, ValueError):
+            return None
+        if dist_mm <= 0:
+            return None
+        return SignalItem(
+            equipment_id=sample_id,
+            fire_category="extinguisher",
+            signal_type="coverage_gap",
+            observed_value=dist_mm,
+            threshold=20_000.0,
+            context={
+                "x":                       gap.get("x"),
+                "y":                       gap.get("y"),
+                "nearest_extinguisher_id": gap.get("nearest_extinguisher_id", ""),
             },
         )

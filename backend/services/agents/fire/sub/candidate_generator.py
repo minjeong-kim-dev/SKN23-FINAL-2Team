@@ -74,6 +74,8 @@ class CandidateGenerator:
             return self._spacing_observed_candidate(signal)
         if signal.signal_type == "spacing_exceeded":
             return self._spacing_exceeded_candidate(signal)
+        if signal.signal_type == "coverage_gap":
+            return self._coverage_gap_candidate(signal)
         log.debug("[CandidateGenerator] 미처리 signal_type=%s (Phase 2+)", signal.signal_type)
         return None
 
@@ -142,3 +144,29 @@ class CandidateGenerator:
                 candidate_strength="soft",
                 severity_hint="WARNING",
             )
+
+    def _coverage_gap_candidate(self, signal: SignalItem) -> CandidateItem | None:
+        """coverage_gap 신호 → coverage type CandidateItem (hard, numeric_violation=True)."""
+        try:
+            observed = float(signal.observed_value) if signal.observed_value is not None else 0.0
+        except (ValueError, TypeError):
+            return None
+        if observed <= 0:
+            return None
+        threshold = float(signal.threshold) if signal.threshold is not None else 20_000.0
+        return CandidateItem(
+            candidate_id=f"coverage-extinguisher-{signal.equipment_id}",
+            candidate_type="coverage",
+            equipment_category="extinguisher",
+            evidence=signal,
+            numeric_violation=True,
+            candidate_strength="hard",
+            severity_hint="CRITICAL",
+            rule_id="NFSC-extinguisher-walking",
+            rule_topic="소화기 커버리지",
+            applied_threshold=threshold,
+            applied_unit="mm",
+            applied_comparator="lte",
+            applied_source_type="nfsc_default",
+            applied_priority=3,
+        )

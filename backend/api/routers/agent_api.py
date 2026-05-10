@@ -106,8 +106,19 @@ async def _load_drawing_for_review(
             return None, True
 
         if state.dirty_count > 0:
-            print(f"[S3_LOAD] drawing_id={drawing_id} BLOCKED dirty_count={state.dirty_count}")
-            return None, True
+            can_use_committed_deltas = (
+                state.change_mode == "INCREMENTAL_READY"
+                and state.delta_count > 0
+                and bool(state.current_snapshot_path)
+            )
+            if can_use_committed_deltas:
+                print(
+                    f"[S3_LOAD] drawing_id={drawing_id} ⚠ stale dirty_count={state.dirty_count} "
+                    "but INCREMENTAL_READY; using committed snapshot+deltas"
+                )
+            else:
+                print(f"[S3_LOAD] drawing_id={drawing_id} BLOCKED dirty_count={state.dirty_count}")
+                return None, True
 
         if state.delta_count > 0:
             try:
@@ -175,6 +186,7 @@ class AgentReviewRequest(BaseModel):
     session_id: str
     cad_cache_id: Optional[str] = None
     drawing_id: Optional[str] = None    # 신규 추가
+    file_fingerprint: Optional[str] = None  # 파일 변경 감지용 (선택)
     domain: str
     active_object_ids: List[str]
     spec_document_ids: Optional[List[str]] = None
@@ -258,6 +270,19 @@ async def start_agent_review(
             raise HTTPException(status_code=400, detail="session_id must be a valid UUID")
 
         _clear_review_cancel(body.session_id)
+
+        # file_fingerprint guard: drawing_id + fingerprint 모두 있으면 Redis 저장값과 비교
+        if body.drawing_id and body.file_fingerprint:
+            _stored_fp = await get_redis_client().get(
+                f"drawing:{body.drawing_id}:fileFingerprint"
+            )
+            if _stored_fp and _stored_fp != body.file_fingerprint:
+                logging.warning(
+                    "[agent/start] file_fingerprint mismatch drawing_id=%s — "
+                    "도면 파일이 변경됐을 수 있습니다. 최신 /cad/analyze 결과를 로드하세요.",
+                    body.drawing_id,
+                )
+
         try:
             state = await load_agent_state(db, body.session_id)
         except ValueError:

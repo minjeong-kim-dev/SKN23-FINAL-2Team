@@ -888,7 +888,24 @@ namespace CadSllmAgent.Extraction
                     Y2 = Math.Round(ext.MaxPoint.Y, 4),
                 };
             }
-            catch { return null; }
+            catch
+            {
+                if (ent is BlockReference bref)
+                {
+                    // Newly appended blocks can have no cached extents until AutoCAD regenerates.
+                    // Keep them in incremental deltas by falling back to the insertion point.
+                    const double pad = 1.0;
+                    var p = bref.Position;
+                    return new CadBBox
+                    {
+                        X1 = Math.Round(p.X - pad, 4),
+                        Y1 = Math.Round(p.Y - pad, 4),
+                        X2 = Math.Round(p.X + pad, 4),
+                        Y2 = Math.Round(p.Y + pad, 4),
+                    };
+                }
+                return null;
+            }
         }
 
         private static Dictionary<string, string>? ExtractAttributes(Transaction tr, BlockReference bref)

@@ -126,6 +126,8 @@ interface AgentState {
   /** CAD_DATA_READY / CAD_ANALYZE_COMPLETE — unmappedLayers는 배관 매핑 미해결 레이어 목록 */
   cadEvent: { sessionId: string; ts: number; unmappedLayers?: string[] } | null;
   domainMismatch: DomainMismatchInfo | null;
+  /** CAD_DATA_READY에서 수신한 파일 변경 감지용 fingerprint (없으면 null) */
+  fileFingerprint: string | null;
 
   addMessage: (msg: Message) => void;
   setMessages: (msgs: Message[]) => void;
@@ -150,6 +152,7 @@ interface AgentState {
   drawingState: DrawingState | null;
   setDrawingState: (state: DrawingState) => void;
   clearDrawingState: () => void;
+  setFileFingerprint: (fp: string | null) => void;
 }
 
 export const useAgentStore = create<AgentState>((set) => ({
@@ -164,6 +167,7 @@ export const useAgentStore = create<AgentState>((set) => ({
   extractionMode: "full",
   cadEvent: null,
   domainMismatch: null,
+  fileFingerprint: null,
   drawingState: null,
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
@@ -238,6 +242,7 @@ export const useAgentStore = create<AgentState>((set) => ({
     }),
   setDrawingState: (state) => set({ drawingState: state }),
   clearDrawingState: () => set({ drawingState: null }),
+  setFileFingerprint: (fp) => set({ fileFingerprint: fp }),
 }));
 
 export default useAgentStore;
