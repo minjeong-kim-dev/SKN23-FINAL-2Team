@@ -173,11 +173,10 @@ try:
     from backend.services.agents.common.domain_classifier.classifier import DomainClassifier as _DC
     _domain_classifier: "_DC | None" = _DC()
     if not _domain_classifier.is_loaded:
-        _domain_classifier = None
-        logging.warning("[agent_api] DomainClassifier 로드 실패 — 조기 분류 비활성화")
+        logging.info("[agent_api] DomainClassifier ML 미로드 — RuleClassifier 전용 조기 분류 사용")
 except Exception as _dc_err:
     _domain_classifier = None
-    logging.warning("[agent_api] DomainClassifier import 실패: %s", _dc_err)
+    logging.info("[agent_api] DomainClassifier 비활성화: %s", _dc_err)
 
 # 도메인 코드 → 한글 (DOMAIN_MISMATCH 메시지·로그용)
 _DOMAIN_KR = {"arch": "건축", "elec": "전기", "fire": "소방", "pipe": "배관"}
@@ -1133,11 +1132,18 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         _handle = ent.get("handle") or fix.get("handle") or obj_id
 
         # bbox: C# RevCloud/ZoomToEntity 양쪽 모두 null이면 완전히 무기능 → 반드시 채움
-        _bbox = _bbox_from_entity(ent)
-        if _bbox is None and fix:
-            stored = (fix.get("proposed_fix") or {}).get("_entity_bbox")
+        _bbox = None
+        for stored in (
+            v.get("bbox"),
+            v.get("target_bbox"),
+            (fix.get("proposed_fix") or {}).get("_entity_bbox") if fix else None,
+            fix.get("bbox") if fix else None,
+        ):
             if isinstance(stored, dict) and all(k in stored for k in ("x1", "y1", "x2", "y2")):
                 _bbox = stored
+                break
+        if _bbox is None:
+            _bbox = _bbox_from_entity(ent)
 
         annotated_entities.append({
             "handle": _handle,
@@ -1187,6 +1193,21 @@ def _resolve_autofix_for_cad(action: str, proposed: dict) -> dict | None:
                 except (TypeError, ValueError):
                     return _to_autofix(action, proposed)
             return out
+
+        # proposed_fix 안에 nested auto_fix 서브딕트가 있으면 우선 사용한다.
+        # (revision.py의 _dispatch 핸들러들이 {"action":..., "auto_fix":{...}} 형태로 반환)
+        nested = proposed.get("auto_fix")
+        if isinstance(nested, dict):
+            nt = str(nested.get("type", "") or "").upper()
+            if nt in _CAD_AUTOFIX_TYPES:
+                out = {**nested, "type": nt}
+                if nt == "COLOR" and out.get("new_color") is not None:
+                    try:
+                        out["new_color"] = int(out["new_color"])
+                    except (TypeError, ValueError):
+                        pass
+                return out
+
     return _to_autofix(action, proposed or {})
 
 

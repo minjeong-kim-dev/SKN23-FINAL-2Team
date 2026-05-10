@@ -6,6 +6,8 @@ Description : 전기 서브 에이전트 호출용 스키마 및 도메인 열�
 """
 
 from enum import Enum
+import operator
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 class ElectricViolationType(str, Enum):
     VOLTAGE_DROP_ERROR       = "voltage_drop_error"          # 전압 강하 초과
@@ -31,6 +33,26 @@ class RevisionAction(str, Enum):
     CONNECT_DEVICE           = "connect_device"         # 기기 회로 연결
     FIX_LAYER                = "fix_layer"              # 레이어 표준화
     CLEANUP_DUPLICATE        = "cleanup_duplicate"      # 중복 심볼 제거
+
+
+class ElectricAgentState(TypedDict):
+    """LangGraph 전기 에이전트 전용 상태.
+
+    공용 AgentState를 오염시키지 않고 전기 도메인에서 필요한 최소 상태만 보존한다.
+    messages는 LangGraph 루프에서 누적된다.
+    """
+
+    messages: Annotated[list[Any], operator.add]
+    intent: NotRequired[Literal["query", "review", "modify", "validate", "answer"]]
+    current_drawing_id: NotRequired[str]
+    raw_layout_data: NotRequired[Any]
+    drawing_data: NotRequired[dict[str, Any]]
+    active_object_ids: NotRequired[list[str]]
+    target_doc: NotRequired[str]
+    pending_fixes: NotRequired[list[dict[str, Any]]]
+    review_result: NotRequired[dict[str, Any]]
+    elec_candidates: NotRequired[list[dict[str, Any]]]
+    drawing_quality_issues: NotRequired[list[dict[str, Any]]]
 
 ELEC_SUB_AGENT_TOOLS = [
     {

@@ -7,18 +7,51 @@ Langfuse 인프라 모듈
 import os
 import time
 from functools import wraps
-from dotenv import load_dotenv
-from langfuse import Langfuse
+
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*args, **kwargs):
+        return False
+
+try:
+    from langfuse import Langfuse
+except ImportError:
+    Langfuse = None  # type: ignore[assignment]
 
 # .env 명시적 로드 (os.getenv가 pydantic-settings보다 먼저 실행될 수 있음)
 load_dotenv()
 
+class _NoopLangfuseTrace:
+    def generation(self, *args, **kwargs):
+        return None
+
+    def score(self, *args, **kwargs):
+        return None
+
+    def update(self, *args, **kwargs):
+        return None
+
+
+class _NoopLangfuseClient:
+    def trace(self, *args, **kwargs):
+        return _NoopLangfuseTrace()
+
+    def flush(self, *args, **kwargs):
+        return None
+
+
+def _build_langfuse_client():
+    public_key = os.getenv("LANGFUSE_PUBLIC_KEY", "").strip()
+    secret_key = os.getenv("LANGFUSE_SECRET_KEY", "").strip()
+    host = os.getenv("LANGFUSE_HOST", "http://localhost:3000").strip()
+    if not public_key or not secret_key or Langfuse is None:
+        return _NoopLangfuseClient()
+    return Langfuse(host=host, public_key=public_key, secret_key=secret_key)
+
+
 # ── 싱글턴 클라이언트 ──
-langfuse_client = Langfuse(
-    host=os.getenv("LANGFUSE_HOST", "http://localhost:3000"),
-    public_key=os.getenv("LANGFUSE_PUBLIC_KEY", ""),
-    secret_key=os.getenv("LANGFUSE_SECRET_KEY", ""),
-)
+langfuse_client = _build_langfuse_client()
 
 
 # ── sub-agent 트래킹 데코레이터 ──

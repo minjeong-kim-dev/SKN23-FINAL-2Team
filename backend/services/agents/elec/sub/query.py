@@ -9,6 +9,22 @@ Description : 전기 시방서 하이브리드 RAG 검색 (Dense + Sparse RRF)
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.services import vector_service
 
+
+def _norm_text(value: str | None) -> str:
+    return " ".join((value or "").replace("_", " ").replace("-", " ").strip().lower().split())
+
+
+def _matches_target_doc(row: dict, target_doc: str | None) -> bool:
+    target = _norm_text(target_doc)
+    if not target:
+        return True
+    haystack = " ".join(
+        _norm_text(str(row.get(key) or ""))
+        for key in ("doc_name", "document_id", "section_id", "category")
+    )
+    return target in haystack
+
+
 class QueryAgent:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -24,6 +40,8 @@ class QueryAgent:
         domain: str = "electric",
         limit: int = 5,
         permanent_category: str | None = None,
+        target_doc: str | None = None,
+        strict_target_doc: bool = False,
     ) -> list[dict]:
         """
         전기 시방서를 하이브리드 RAG(Dense + Sparse RRF)로 검색합니다.
@@ -41,6 +59,7 @@ class QueryAgent:
                 document_id=None,
                 domain=d,
                 category=permanent_category,
+                doc_name=target_doc,
                 final_limit=limit,
             )
             perm_chunks_all.extend(chunks)
@@ -56,7 +75,7 @@ class QueryAgent:
         perm_chunks = perm_chunks[:limit]
         
         for chunk in perm_chunks:
-            results.append({
+            row = {
                 "source": "permanent",
                 "id": chunk.id,
                 "document_id": chunk.document_id,
@@ -66,7 +85,9 @@ class QueryAgent:
                 "category": chunk.category,
                 "doc_name": chunk.doc_name,
                 "section_id": chunk.section_id,
-            })
+            }
+            if _matches_target_doc(row, target_doc):
+                results.append(row)
 
         # 임시 시방서 검색
         if spec_guid and org_id:
@@ -78,7 +99,7 @@ class QueryAgent:
                 final_limit=limit,
             )
             for chunk in temp_chunks:
-                results.append({
+                row = {
                     "source": "temp",
                     "document_id": chunk.temp_document_id,
                     "chunk_index": chunk.chunk_index,
@@ -87,6 +108,11 @@ class QueryAgent:
                     "category": chunk.category,
                     "doc_name": chunk.doc_name,
                     "section_id": chunk.section_id,
-                })
+                }
+                if _matches_target_doc(row, target_doc):
+                    results.append(row)
+
+        if target_doc and strict_target_doc:
+            results = [r for r in results if _matches_target_doc(r, target_doc)]
 
         return results
