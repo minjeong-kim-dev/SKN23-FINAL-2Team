@@ -150,9 +150,22 @@ class ParserAgent:
                 "cable_sqmm": cable_sqmm,
                 "attributes": enriched_attrs,
             }
+            for meta_key in (
+                "electric_review_scope",
+                "analysis_role",
+                "drawing_role",
+                "analysis_scope",
+                "topology_candidate",
+                "compliance_candidate",
+                "cad_delete_candidate",
+                "domain",
+            ):
+                if meta_key in item:
+                    el_dict[meta_key] = item.get(meta_key)
 
-            # LINE/ARC/POLYLINE 타입은 topology builder가 사용할 수 있게 보존
-            if raw_type.upper() in ("LINE", "ARC", "POLYLINE", "LWPOLYLINE"):
+            # LINE/ARC/POLYLINE 좌표는 topology builder가 사용할 수 있도록 보존
+            raw_upper = raw_type.upper()
+            if raw_upper == "LINE":
                 if item.get("start"):
                     el_dict["start"] = item["start"]
                 if item.get("end"):
@@ -161,6 +174,79 @@ class ParserAgent:
                     el_dict["length"] = item["length"]
                 if item.get("vertices"):
                     el_dict["vertices"] = item["vertices"]
+                if item.get("angle") is not None:
+                    el_dict["angle"] = self._to_float(item.get("angle"))
+
+            elif raw_upper in ("POLYLINE", "LWPOLYLINE"):
+                if item.get("vertices"):
+                    el_dict["vertices"] = item["vertices"]
+                if item.get("points"):
+                    el_dict["points"] = item["points"]
+                if item.get("start"):
+                    el_dict["start"] = item["start"]
+                if item.get("end"):
+                    el_dict["end"] = item["end"]
+                if item.get("length") is not None:
+                    el_dict["length"] = item["length"]
+                if item.get("is_closed") is not None:
+                    el_dict["is_closed"] = bool(item.get("is_closed"))
+                if item.get("area") is not None:
+                    el_dict["area"] = self._to_float(item.get("area"))
+
+            elif raw_upper == "ARC":
+                if item.get("center"):
+                    el_dict["center"] = item["center"]
+                if item.get("start"):
+                    el_dict["start"] = item["start"]
+                if item.get("end"):
+                    el_dict["end"] = item["end"]
+                radius = self._to_float(item.get("radius", 0))
+                if radius:
+                    el_dict["radius"] = radius
+                if item.get("start_angle") is not None:
+                    el_dict["start_angle"] = self._to_float(item.get("start_angle"))
+                if item.get("end_angle") is not None:
+                    el_dict["end_angle"] = self._to_float(item.get("end_angle"))
+                if item.get("length") is not None:
+                    el_dict["length"] = item["length"]
+
+            elif raw_upper == "CIRCLE":
+                if item.get("center"):
+                    el_dict["center"] = item["center"]
+                radius = self._to_float(item.get("radius", 0))
+                if radius:
+                    el_dict["radius"] = radius
+
+            elif raw_upper == "DIMENSION":
+                text = item.get("text") or item.get("content")
+                raw_measurement = item.get("measurement")
+                measurement = self._to_float(raw_measurement)
+                if not measurement and raw_measurement is not None:
+                    measurement = self._dimension_value_from_text(str(raw_measurement))
+                if not measurement and text is not None:
+                    measurement = self._dimension_value_from_text(str(text))
+                if measurement:
+                    el_dict["measurement"] = measurement
+                start = item.get("start") or item.get("xline1_point")
+                end = item.get("end") or item.get("xline2_point")
+                if start:
+                    el_dict["start"] = start
+                if end:
+                    el_dict["end"] = end
+                if text is not None:
+                    el_dict["text"] = str(text)
+
+            elif raw_upper in ("TEXT", "MTEXT"):
+                text = item.get("text") or item.get("content")
+                if text is not None:
+                    el_dict["text"] = str(text)
+                insert_point = item.get("insert_point") or item.get("insert")
+                if insert_point:
+                    el_dict["insert_point"] = insert_point
+                if item.get("text_height") is not None:
+                    el_dict["text_height"] = self._to_float(item.get("text_height"))
+                if item.get("rotation") is not None:
+                    el_dict["rotation"] = self._to_float(item.get("rotation"))
 
             parsed.append(el_dict)
 
@@ -187,7 +273,7 @@ class ParserAgent:
         ambiguity_threshold: float = 10.0,
     ) -> list[dict]:
         """
-        텍스트 → 전기 블록 매핑 + 모호 케이스 LLM fallback.
+        텍스트와 전기 블록 매핑 + 모호 케이스 LLM fallback.
         """
         return await _map_texts_to_blocks_util(
             text_entities,
@@ -216,3 +302,8 @@ class ParserAgent:
             )
         except (ValueError, TypeError):
             return 0.0
+
+    @staticmethod
+    def _dimension_value_from_text(text: str) -> float:
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", text or "")
+        return float(match.group(0)) if match else 0.0

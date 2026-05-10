@@ -20,19 +20,50 @@ _VIOLATION_ACTION_MAP: dict[str, str] = {
     ElectricViolationType.DUPLICATE_SYMBOL:          RevisionAction.CLEANUP_DUPLICATE,
 }
 
+_MIN_CONFIDENCE_FOR_AUTO_FIX = 0.7
+
 class RevisionAgent:
     def calculate_fix(self, violations: list, current_layout: dict) -> list:
         fixes = []
         for violation in violations:
-            target_id = violation.get("equipment_id")
+            target_id = violation.get("equipment_id") or violation.get("object_id") or violation.get("handle")
             v_type = violation.get("violation_type")
             current = current_layout.get(target_id, {})
-            fix_action = self._dispatch(v_type, violation, current)
-            fixes.append({"equipment_id": target_id, "proposed_fix": fix_action})
+            confidence = violation.get("confidence_score", 1.0)
+            if isinstance(confidence, (int, float)) and confidence < _MIN_CONFIDENCE_FOR_AUTO_FIX:
+                fix_action = {
+                    "action": RevisionAction.MANUAL_REVIEW,
+                    "reason": (
+                        f"신뢰도 낮음 (confidence={confidence:.2f} < {_MIN_CONFIDENCE_FOR_AUTO_FIX}) — "
+                        f"자동 수정 보류. 원인: {violation.get('confidence_reason', '-')}"
+                    ),
+                }
+            else:
+                fix_action = self._dispatch(v_type, violation, current)
+            row = {
+                "equipment_id": target_id,
+                "violation_type": v_type,
+                "confidence_score": violation.get("confidence_score"),
+                "confidence_reason": violation.get("confidence_reason"),
+                "proposed_fix": fix_action,
+            }
+            for key in ("affected_handles", "bbox", "target_bbox", "terminal_candidate_id"):
+                if key in violation:
+                    row[key] = violation[key]
+            fixes.append(row)
         return fixes
 
     def _dispatch(self, v_type: str, violation: dict, current: dict) -> dict:
         # 직접 조회 → str,Enum이므로 소문자 값이면 일치. LLM이 대/소문자를 섞을 경우를 위해 lower 폴백
+        if str(v_type or "").startswith("terminal_") or violation.get("category") == "geometry_qa":
+            return self._geometry_qa_review(violation)
+        if str(v_type or "") in {"open_circuit_error", "wire_disconnected"}:
+            return self._topology_reconnect_review(violation)
+        if str(v_type or "") == "wire_overlap":
+            return self._wire_overlap_review(violation)
+        if str(v_type or "") == "grounding_rod_count_mismatch":
+            return self._fix_grounding_e_tag(violation)
+
         action = _VIOLATION_ACTION_MAP.get(v_type)
         if action is None:
             normalized = str(v_type or "").lower().strip()
@@ -56,6 +87,146 @@ class RevisionAgent:
         if handler:
             return handler(violation, current)
         return {"action": RevisionAction.MANUAL_REVIEW, "reason": "자동 수정 범위를 벗어남"}
+
+    @staticmethod
+    def _topology_reconnect_review(violation: dict) -> dict:
+        midpoint = violation.get("midpoint") or violation.get("reconnect_point")
+        bridge = violation.get("bridge_segment")
+        snap = violation.get("snap_vector")
+        handles = [
+            str(h) for h in (
+                violation.get("target_handles")
+                or [violation.get("object_id"), violation.get("handle_b")]
+            )
+            if h
+        ]
+        if bridge or midpoint or snap:
+            return {
+                "action": RevisionAction.MOVE_ENTITY,
+                "reason": "끊어진 전선 후보를 다시 연결할 수 있습니다.",
+                "target_handles": handles,
+                "reconnect_point": midpoint,
+                "snap_vector": snap,
+                "bridge_segment": bridge,
+                "auto_fix": {
+                    "type": "BRIDGE_WIRE" if bridge or midpoint else "SNAP_ENDPOINT",
+                    "target_handles": handles,
+                    "reconnect_point": midpoint,
+                    "snap_vector": snap,
+                    "bridge_segment": bridge,
+                },
+            }
+        return {
+            "action": RevisionAction.MANUAL_REVIEW,
+            "reason": "연결 대상이 불명확하여 수동 검토가 필요합니다.",
+        }
+
+    @staticmethod
+    def _wire_overlap_review(violation: dict) -> dict:
+        handles = [str(h) for h in (violation.get("target_handles") or violation.get("affected_handles") or []) if h]
+        if violation.get("duplicate") and handles:
+            return {
+                "action": RevisionAction.CLEANUP_DUPLICATE,
+                "reason": "완전히 겹친 중복 전선 선분을 정리할 수 있습니다.",
+                "target_handles": handles,
+                "auto_fix": {
+                    "type": "DELETE_DUPLICATE_WIRE",
+                    "target_handles": handles[1:],
+                    "keep_handle": handles[0],
+                },
+            }
+        return {
+            "action": RevisionAction.MANUAL_REVIEW,
+            "reason": "겹친 전선 경로가 병렬 배선인지 중복 작성인지 수동 확인이 필요합니다.",
+            "target_handles": handles,
+            "overlap_segment": violation.get("overlap_segment"),
+            "modification_tier": "manual_review",
+        }
+
+    @staticmethod
+    def _geometry_qa_review(violation: dict) -> dict:
+        bbox = violation.get("bbox") or violation.get("target_bbox")
+        handles = list(violation.get("target_handles") or violation.get("affected_handles") or [])
+
+        # --- batch MOVE: multiple circles each have their own actual/expected center ---
+        move_instructions = violation.get("move_instructions") or []
+        if move_instructions:
+            auto_fix_list = []
+            for instr in move_instructions:
+                try:
+                    dx = round(float(instr["expected_center"]["x"]) - float(instr["actual_center"]["x"]), 4)
+                    dy = round(float(instr["expected_center"]["y"]) - float(instr["actual_center"]["y"]), 4)
+                    h = instr.get("handle")
+                    auto_fix_list.append({
+                        "type": "MOVE",
+                        "target_handles": [h] if h else handles,
+                        "delta_x": dx,
+                        "delta_y": dy,
+                    })
+                except (TypeError, ValueError, KeyError):
+                    continue
+            if auto_fix_list:
+                primary = auto_fix_list[0] if len(auto_fix_list) == 1 else {
+                    "type": "MOVE_BATCH",
+                    "moves": auto_fix_list,
+                }
+                return {
+                    "action": RevisionAction.MOVE_ENTITY,
+                    "target_handles": handles,
+                    "reason": "원형 단자를 기준 단자 배열 위치로 복원합니다.",
+                    "auto_fix": primary,
+                    "auto_fix_list": auto_fix_list,
+                    "_entity_bbox": bbox,
+                    "target_bbox": violation.get("target_bbox") or bbox,
+                }
+
+        # --- single MOVE: outlier circle with pre-computed actual/expected ---
+        actual = violation.get("actual_center")
+        expected = violation.get("expected_center")
+        if actual and expected and handles:
+            try:
+                dx = round(float(expected["x"]) - float(actual["x"]), 4)
+                dy = round(float(expected["y"]) - float(actual["y"]), 4)
+                return {
+                    "action": RevisionAction.MOVE_ENTITY,
+                    "target_handles": handles,
+                    "delta_x": dx,
+                    "delta_y": dy,
+                    "reason": f"원형 단자를 기준 단자 배열 위치로 복원합니다. (dx={dx}, dy={dy})",
+                    "auto_fix": {
+                        "type": "MOVE",
+                        "target_handles": handles,
+                        "delta_x": dx,
+                        "delta_y": dy,
+                    },
+                    "_entity_bbox": bbox,
+                    "target_bbox": violation.get("target_bbox") or bbox,
+                }
+            except (TypeError, ValueError, KeyError):
+                pass
+
+        # --- orphan circle: no expected position exists → delete the stray circle ---
+        if str(violation.get("violation_type") or "") == "terminal_orphan_circle" and handles:
+            return {
+                "action": RevisionAction.CLEANUP_DUPLICATE,
+                "type": "DELETE",
+                "target_handles": handles,
+                "reason": "클러스터에 속하지 않는 단자 원형을 제거합니다.",
+                "_entity_bbox": bbox,
+                "target_bbox": violation.get("target_bbox") or bbox,
+            }
+
+        # --- fallback: no coordinate info available ---
+        return {
+            "action": RevisionAction.MANUAL_REVIEW,
+            "reason": violation.get("suggestion") or violation.get("reason") or "상세도 geometry를 수동 검토하십시오.",
+            "_entity_bbox": bbox,
+            "target_bbox": violation.get("target_bbox") or bbox,
+            "related_handles": handles,
+            "target_handles": handles,
+            "symbol_cluster_handles": handles,
+            "modification_tier": "manual_review",
+        }
 
     @staticmethod
     def _change_cable_size(violation: dict, current: dict) -> dict:
@@ -199,4 +370,26 @@ class RevisionAgent:
                 "keep_handle":   keep,
                 "remove_handle": remove,
             },
+        }
+
+    @staticmethod
+    def _fix_grounding_e_tag(violation: dict) -> dict:
+        e_tag_handle = violation.get("e_tag_handle")
+        e_tag_new    = violation.get("e_tag_new")
+        e_tag_old    = violation.get("e_tag_old")
+        if e_tag_handle and e_tag_new:
+            return {
+                "action": RevisionAction.UPDATE_ATTRIBUTE,
+                "reason": f"E 태그를 실제 접지봉 개수에 맞게 수정합니다 ({e_tag_old} → {e_tag_new})",
+                "target_handles": [e_tag_handle],
+                "new_value": e_tag_new,
+                "auto_fix": {
+                    "type":           "TEXT_CONTENT",
+                    "target_handles": [e_tag_handle],
+                    "new_text":       e_tag_new,
+                },
+            }
+        return {
+            "action": RevisionAction.MANUAL_REVIEW,
+            "reason": "E 태그 핸들 정보 없음 — E 태그 번호를 수동으로 수정하십시오.",
         }

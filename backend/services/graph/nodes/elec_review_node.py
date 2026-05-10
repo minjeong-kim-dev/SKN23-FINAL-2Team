@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math as _math
 import os
 import re
 import uuid
@@ -43,6 +42,15 @@ from backend.services.agents.elec.schemas import ELEC_SUB_AGENT_TOOLS
 from backend.services.agents.elec.sub.mapping import MappingAgent
 from backend.services.payload_service import should_preserve_full_entities
 
+from backend.services.agents.elec.entity_role_classifier import (
+    classify_all_entities,
+    build_scope_log,
+    ELECTRIC_CORE,
+    ELECTRIC_CONTEXT,
+    ARCH_REFERENCE,
+    DRAWING_FORM,
+    NOISE,
+)
 from backend.services.agents.elec.workflow_handler import ElecWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
@@ -56,34 +64,6 @@ from backend.services.graph.state import (
 )
 
 logger = logging.getLogger(__name__)
-
-# ── 인접성 보호 임계값 (mm) ───────────────────────────────────────────────────
-# 비전기 레이어에 있는 BLOCK/INSERT가 이 거리 이내에 전기 엔티티가 있으면
-# 도메인 필터링에서 제외(보호)하여 AI에게 전달합니다.
-_ELEC_ADJACENCY_THRESHOLD_MM: float = 500.0
-
-
-def _entity_center(el: dict) -> tuple[float, float] | None:
-    """엔티티의 대표 좌표(중심)를 반환합니다."""
-    # BLOCK/INSERT: insert_point 우선
-    ip = el.get("insert_point") or el.get("position") or el.get("center")
-    if isinstance(ip, dict):
-        try:
-            return float(ip.get("x", 0)), float(ip.get("y", 0))
-        except (TypeError, ValueError):
-            pass
-    # bbox 중심값 폴백
-    bbox = el.get("bbox")
-    if isinstance(bbox, dict):
-        try:
-            return (
-                (float(bbox.get("x1", 0)) + float(bbox.get("x2", 0))) / 2.0,
-                (float(bbox.get("y1", 0)) + float(bbox.get("y2", 0))) / 2.0,
-            )
-        except (TypeError, ValueError):
-            pass
-    return None
-
 
 # ── LangGraph 노드 진입점 ─────────────────────────────────────────────────────
 
@@ -319,117 +299,68 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
             print(f"[ElectricNode DEBUG] 매핑 데이터 저장 실패: {e}")
         # ────────────────────────────────────────────────────────────────────────
         
-        # ── [환각 방지] 도메인 필터링 및 유령 텍스트 물리적 제거 ──
-        domain_tags = mapping_result.get("domain_tags", {})
+        # ── 도메인별 역할 5분류 (score 기반, CAD 원본 유지) ─────────────────────
+        # drawing_data["entities"] 수정 없음
+        # LLM raw_layout_data = CORE + ELECTRIC_CONTEXT (ARCH/FORM/NOISE 제외)
+        domain_tags  = mapping_result.get("domain_tags", {})
         all_elements = drawing_data.get("entities", [])
-        current_domain = "elec"
-        filtered = []
 
-        # ── [인접성 보호 전처리] 전기/공통/미태그 엔티티의 위치 사전 수집 ──
-        # 비전기 레이어에 있는 BLOCK이 이 좌표 집합 근처면 전기 장비로 보호한다.
-        safe_positions: list[tuple[float, float]] = []
-        for _el in all_elements:
-            _ly  = str(_el.get("layer", "")).upper()
-            _bn  = str(_el.get("block_name") or _el.get("name", "")).upper()
-            _tag = domain_tags.get(_ly) or domain_tags.get(_bn)
-            if _tag is None or _tag == current_domain or _tag == "common":
-                _pos = _entity_center(_el)
-                if _pos:
-                    safe_positions.append(_pos)
+        scope_buckets, signal_counts = classify_all_entities(all_elements, domain_tags)
 
-        for el in all_elements:
-            etype = str(el.get("type", "")).upper()
+        n_core    = len(scope_buckets[ELECTRIC_CORE])
+        n_ectx    = len(scope_buckets[ELECTRIC_CONTEXT])
+        n_arch    = len(scope_buckets[ARCH_REFERENCE])
+        n_form    = len(scope_buckets[DRAWING_FORM])
+        n_noise   = len(scope_buckets[NOISE])
 
-            # [핵심] 유령 텍스트 제거 및 표/주석 필터링
-            if etype in ("TEXT", "MTEXT"):
-                txt = str(el.get("text") or el.get("attributes", {}).get("TEXT") or "").strip()
-                if not txt:
-                    continue  # 내용 없는 텍스트는 필터링(제외)
+        # LLM에 전달: CORE + ELECTRIC_CONTEXT (ARCH는 공간 참조용으로 별도 보존)
+        llm_drawing = dict(drawing_data)
+        llm_drawing["entities"] = scope_buckets[ELECTRIC_CORE] + scope_buckets[ELECTRIC_CONTEXT]
+        context["raw_layout_data"]       = json.dumps(llm_drawing, ensure_ascii=False)
+        context["arch_reference_entities"] = scope_buckets[ARCH_REFERENCE]  # 거리/공간 판단용
+        context["electric_scope_counts"] = {
+            ELECTRIC_CORE:    n_core,
+            ELECTRIC_CONTEXT: n_ectx,
+            ARCH_REFERENCE:   n_arch,
+            DRAWING_FORM:     n_form,
+            NOISE:            n_noise,
+        }
 
-                # [환각 방지] 명확한 표 헤더만 제외 (데이터까지 지우지 않도록 주의)
-                _txt_up = txt.upper()
-                if any(k in _txt_up for k in ("DATA TABLE", "ANGLE SET DATA TABLE", "ENGINEER MODE")):
-                    logging.debug("[ElectricNode PROTECT] 표 헤더 제외: %s", txt)
-                    continue
+        print(build_scope_log(scope_buckets, signal_counts, len(all_elements)))
+        logging.info(
+            "[ElectricNode] scope split total=%d core=%d context=%d arch=%d form=%d noise=%d cad_deleted=0",
+            len(all_elements), n_core, n_ectx, n_arch, n_form, n_noise,
+        )
 
-            # [LINE 필터링 완화] 너무 짧은 노이즈만 제거
-            if etype == "LINE":
-                length = float(el.get("length") or 0)
-                if length < 10: # 10mm 미만만 진짜 노이즈로 간주
-                    continue
-
-            # [POLYLINE 필터링 완화]
-            if etype in ("POLYLINE", "LWPOLYLINE"):
-                length = float(el.get("length") or 0)
-                if length > 100000: # 도곽 테두리 수준(100m)만 제외
-                    continue
-
-            # [BLOCK 보존] 블록은 어떤 경우에도 필터링하지 않음
-            if etype in ("BLOCK", "INSERT"):
-                filtered.append(el)
-                continue
-
-            ly = str(el.get("layer", "")).upper()
-            bn = str(el.get("block_name") or el.get("name", "")).upper()
-            tag = domain_tags.get(ly) or domain_tags.get(bn)
-
-            # 기본적으로 모두 포함하되, 다른 도메인으로 명확히 태그된 경우만 제외
-            if tag is None or tag == current_domain or tag == "common":
-                filtered.append(el)
-            # [인접성 보호] 타 도메인으로 태그된 BLOCK도 인접 전기 엔티티가 있으면 보호
-            elif etype in ("BLOCK", "INSERT") and safe_positions:
-                pos = _entity_center(el)
-                if pos is not None:
-                    px, py = pos
-                    if any(
-                        _math.hypot(px - ex, py - ey) <= _ELEC_ADJACENCY_THRESHOLD_MM
-                        for ex, ey in safe_positions
-                    ):
-                        filtered.append(el)
-                        logging.debug(
-                            "[ElectricNode PROTECT] 인접성 보호 BLOCK 포함: handle=%s layer=%s",
-                            el.get("handle"), el.get("layer"),
-                        )
-
-        if len(filtered) < len(all_elements):
-            drawing_data["entities"] = filtered
-            # LLM에 전달할 레이아웃 데이터도 필터링된 결과로 갱신
-            context["raw_layout_data"] = json.dumps(drawing_data, ensure_ascii=False)
-            print(f"[ElectricNode FILTER] 도메인 필터링 완료: {len(all_elements)}건 -> {len(filtered)}건 (타 도메인/유령텍스트 제외, 인접 BLOCK 보호 포함)")
-
-        # ── [디버그] 필터링이 완료된 깨끗한 엔티티 저장 (눈으로 확인용) ──
+        # ── [디버그] 역할 분류 결과 저장 ──────────────────────────────────────────
         try:
-            import os
             debug_dir = r"C:\Users\Playdata\Desktop\SKN23-FINAL-2TEAM\SKN23-FINAL\SKN23-FINAL-2TEAM\backend\services\agents\elec"
-            os.makedirs(debug_dir, exist_ok=True)  # 폴더가 없으면 안전하게 생성
+            os.makedirs(debug_dir, exist_ok=True)
             debug_file = os.path.join(debug_dir, "debug_entities.json")
-            
-            # handle 기준 중복 제거
-            seen_handles: set[str] = set()
-            deduped: list = []
-            for _e in filtered:
-                _h = str(_e.get("handle", ""))
-                if _h and _h in seen_handles:
-                    continue
-                seen_handles.add(_h)
-                deduped.append(_e)
-
             debug_data = {
                 "summary": {
-                    "total_raw": len(all_elements),
-                    "filtered_clean": len(deduped),
-                    "duplicates_removed": len(filtered) - len(deduped),
-                    "timestamp_unix": t0
+                    "total_raw":        len(all_elements),
+                    "electric_core":    n_core,
+                    "electric_context": n_ectx,
+                    "arch_reference":   n_arch,
+                    "drawing_form":     n_form,
+                    "noise_removed":    n_noise,
+                    "cad_deleted":      0,
+                    "timestamp_unix":   t0,
                 },
-                "clean_entities": deduped
+                "signal_breakdown": signal_counts,
+                "electric_core_entities":    scope_buckets[ELECTRIC_CORE],
+                "electric_context_entities": scope_buckets[ELECTRIC_CONTEXT],
+                "arch_reference_entities":   scope_buckets[ARCH_REFERENCE],
+                "form_entities":             scope_buckets[DRAWING_FORM],
+                "noise_entities":            scope_buckets[NOISE],
             }
-            
             with open(debug_file, "w", encoding="utf-8") as f:
                 json.dump(debug_data, f, ensure_ascii=False, indent=2)
-            print(f"[ElectricNode DEBUG] 환각 방지 필터링 완료된 엔티티 저장: {debug_file}")
+            print(f"[ElectricNode DEBUG] 역할 분류 결과 저장: {debug_file}")
         except Exception as e:
             print(f"[ElectricNode DEBUG] 파일 저장 실패: {e}")
-        # ──────────────────────────────────────────────────────────────────
+        # ────────────────────────────────────────────────────────────────────────
 
         lap_t = _lap("3+4b. 이름/위치 매핑 병렬", lap_t)
 
@@ -582,18 +513,49 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
             f"진단 시 active_object_ids와 focus_extraction을 우선 대조하고, 연결 관계는 전체 entities에서 확인하세요."
         )
 
-    # 라우터 의도에 따른 지시문
+    # 라우터 의도에 따른 지시문 + 도구 선택 기준
     intent = context.get("intent") or "answer"
-    if intent == "answer":
+    active_count = len(context.get("active_object_ids") or [])
+
+    if intent == "review":
+        intent_line = (
+            "사용자 의도: 도면 검토(review). "
+            "call_review_agent 하나만 호출하세요. "
+            "call_action_agent는 이 경로에서 절대 호출하지 마세요."
+        )
+        tool_guide = (
+            f"- call_query_agent : 법규·시방서 수치 조회가 선행 필요한 경우에만.\n"
+            f"- call_review_agent : 도면 위반 전수 분석. ← 이 경로의 기본 도구.\n"
+            f"  ※ target_id: 설비 ID 또는 'ALL'.\n"
+            f"- call_action_agent : 사용 금지 (review 경로). 사용자가 수정을 명시적으로 요청할 때만 별도 호출됩니다.\n"
+        )
+    elif intent == "action":
+        intent_line = (
+            "사용자 의도: 도면 수정(action). "
+            "call_action_agent 하나만 호출하세요. "
+            "call_review_agent는 이 경로에서 호출하지 마세요."
+        )
+        tool_guide = (
+            f"- call_action_agent : 수정/변경/교체/이동/추가 지시 실행. 선택된 객체({active_count}개) 즉시 처리.\n"
+            f"- call_review_agent : 사용 금지 (action 경로).\n"
+        )
+    elif intent == "answer":
         intent_line = (
             "사용자 의도: 일반 질의 및 규정 조회. "
-            "일상 대화는 직접 답하되, 법규·시방서·설계 기준 관련 질문은 반드시 call_query_agent를 사용하세요. "
-            "도면 전체에 대한 위반 분석 요청 시에만 call_review_agent를 호출합니다."
+            "일상 대화는 직접 답하되, 법규·시방서·설계 기준 질문은 call_query_agent를 사용하세요."
+        )
+        tool_guide = (
+            f"- call_query_agent : 진단에 활용 가능한 수치·강제 조항 추출.\n"
+            f"- call_review_agent : 도면 전체 위반 분석 요청 시에만.\n"
+            f"- call_action_agent : 사용자가 수정을 명시적으로 요청할 때만.\n"
         )
     else:
-        intent_line = f"사용자 의도: {intent}. 의도에 따라 검토(review) 또는 수정 실행(action) 도구를 선택하세요."
-
-    active_count = len(context.get('active_object_ids') or [])
+        intent_line = f"사용자 의도: {intent}."
+        tool_guide = (
+            f"- call_query_agent : 시방서 조회.\n"
+            f"- call_review_agent : 도면 위반 분석.\n"
+            f"- call_action_agent : 수정 지시 실행. 선택된 객체({active_count}개) 처리.\n"
+        )
 
     return (
         f"당신은 60년 경력의 전기 전문 엔지니어 AI 에이전트입니다.\n"
@@ -606,11 +568,8 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
         f"\n\n[대화 메모리]\n{memory_text}"
         f"\n\n[도구 선택 기준]\n"
         f"반드시 올바른 JSON 형식을 유지하고 하나의 도구만 선택하세요.\n"
-        f"- call_query_agent: 행정적 안내나 연락처 정보는 무시하고, 진단에 즉시 활용 가능한 수치(치수, 거리, 전압 등)와 강제 조항만 시방서에서 추출하세요.\n"
-        f"- call_review_agent : 확보된 시방서 기준과 도면의 'raw_layout_data'를 비교하여 위반 사항 및 설계 부적합 분석.\n"
-        f"  ※ target_id: 설비 ID 또는 'ALL'. 사용자 선택 범위가 있다면 그 범위를 우선 검토함.\n"
-        f"- call_action_agent : 도면 수정/변경/교체/이동/추가 지시 실행. 현재 선택된 객체({active_count}개)가 있다면 즉시 처리.\n\n"
-        f"[주의사항 - 환각 방지]\n"
+        f"{tool_guide}"
+        f"\n[주의사항 - 환각 방지]\n"
         f"1. 도면 틀(Title Block)이나 범례의 일반 정보는 무시하되, '설계 주석(Note)'이나 '시공 지침'에 명시된 기술적 수치는 반드시 분석에 포함하세요.\n"
         f"2. 전선 속성이 없는 단순 선을 보고 '굵기 0'으로 판단하는 것은 환각입니다. 명확한 속성(Spec)이 부여된 객체만 검토하세요.\n"
         f"3. 모든 진단은 추측이 아닌 call_query_agent를 통해 확인된 실제 시방서/법규의 수치를 근거로 수행하세요.\n"
