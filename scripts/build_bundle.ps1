@@ -26,12 +26,38 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 # ── 경로 설정 ──────────────────────────────────────────────────────────
 $PluginProject   = Join-Path $RepoRoot "CadSllmAgent\CadSllmAgent.csproj"
 $UpdaterProject  = Join-Path $RepoRoot "CadSllmAgent.Updater\CadSllmAgent.Updater.csproj"
+$InstallerProject = Join-Path $RepoRoot "CadSllmAgent.Installer\CadSllmAgent.Installer.csproj"
 $BundleTemplate  = Join-Path $RepoRoot "CadSllmAgent.Bundle"
 $BuildOutput     = Join-Path $RepoRoot "build_output"
 $BundleOutput    = Join-Path $BuildOutput "CadSllmAgent.bundle"
 $ContentsDir     = Join-Path $BundleOutput "Contents"
 $PluginBuildDir  = Join-Path $RepoRoot "CadSllmAgent\bin\Release\net10.0-windows"
 $UpdaterPubDir   = Join-Path $BuildOutput "updater_publish"
+$InstallerPubDir = Join-Path $BuildOutput "installer_publish"
+
+function Get-MSBuildPath {
+    $candidates = @(
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\amd64\MSBuild.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Insiders\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles}\Microsoft Visual Studio\18\Insiders\MSBuild\Current\Bin\amd64\MSBuild.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe",
+        "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe"
+    )
+
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path $candidate)) {
+            return $candidate
+        }
+    }
+
+    $command = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
+    if ($command) {
+        return $command.Source
+    }
+
+    return $null
+}
 
 # ── 버전 결정 ──────────────────────────────────────────────────────────
 if (-not $Version) {
@@ -51,15 +77,22 @@ Write-Host "━━━━━━━━━━━━━━━━━━━━━━�
 Write-Host ""
 
 # ── 1. 이전 빌드 정리 ─────────────────────────────────────────────────
-Write-Host "[1/6] 이전 빌드 정리..." -ForegroundColor Yellow
+Write-Host "[1/7] 이전 빌드 정리..." -ForegroundColor Yellow
 if (Test-Path $BuildOutput) {
     Remove-Item -Recurse -Force $BuildOutput
 }
 New-Item -ItemType Directory -Path $ContentsDir -Force | Out-Null
 
 # ── 2. 플러그인 DLL 빌드 ──────────────────────────────────────────────
-Write-Host "[2/6] CadSllmAgent 빌드 (Release)..." -ForegroundColor Yellow
-dotnet build $PluginProject -c Release --nologo -v q
+Write-Host "[2/7] CadSllmAgent 빌드 (Release)..." -ForegroundColor Yellow
+$MSBuildPath = Get-MSBuildPath
+if ($MSBuildPath) {
+    & $MSBuildPath $PluginProject /p:Configuration=Release /p:Platform="Any CPU" /nologo /verbosity:quiet
+}
+else {
+    Write-Host "  ⚠️ MSBuild.exe를 찾지 못해 dotnet build로 시도합니다." -ForegroundColor Yellow
+    dotnet build $PluginProject -c Release --nologo -v q
+}
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  ❌ 플러그인 빌드 실패!" -ForegroundColor Red
     exit 1
@@ -67,7 +100,7 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "  ✅ 빌드 완료." -ForegroundColor Green
 
 # ── 3. Updater 퍼블리시 ───────────────────────────────────────────────
-Write-Host "[3/6] updater.exe 퍼블리시..." -ForegroundColor Yellow
+Write-Host "[3/7] updater.exe 퍼블리시..." -ForegroundColor Yellow
 dotnet publish $UpdaterProject -c Release -o $UpdaterPubDir --nologo -v q
 if ($LASTEXITCODE -ne 0) {
     Write-Host "  ❌ Updater 퍼블리시 실패!" -ForegroundColor Red
@@ -75,8 +108,21 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "  ✅ 퍼블리시 완료." -ForegroundColor Green
 
+# -- 4. Installer publish -----------------------------------------------------
+Write-Host "[4/7] installer.exe publish..." -ForegroundColor Yellow
+dotnet publish $InstallerProject -c Release -o $InstallerPubDir --nologo -v q
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  Installer publish failed!" -ForegroundColor Red
+    exit 1
+}
+$installerExe = Join-Path $InstallerPubDir "CadSllmAgent.Installer.exe"
+if (-not (Test-Path $installerExe)) {
+    Write-Host "  installer.exe not found: $installerExe" -ForegroundColor Red
+    exit 1
+}
+Write-Host "  installer.exe publish complete." -ForegroundColor Green
 # ── 4. Contents 폴더 조립 ─────────────────────────────────────────────
-Write-Host "[4/6] Contents 폴더 조립..." -ForegroundColor Yellow
+Write-Host "[5/7] Contents 폴더 조립..." -ForegroundColor Yellow
 
 # 4a. 플러그인 DLL + 의존성 복사
 $pluginFiles = Get-ChildItem -Path $PluginBuildDir -File -Recurse | Where-Object {
@@ -116,7 +162,7 @@ $fileCount = (Get-ChildItem $ContentsDir -Recurse -File).Count
 Write-Host "  ✅ $fileCount 개 파일 조립 완료." -ForegroundColor Green
 
 # ── 5. PackageContents.xml 복사 & 버전 갱신 ───────────────────────────
-Write-Host "[5/6] PackageContents.xml 생성..." -ForegroundColor Yellow
+Write-Host "[6/7] PackageContents.xml 생성..." -ForegroundColor Yellow
 $xmlTemplate = Join-Path $BundleTemplate "PackageContents.xml"
 $xmlDest = Join-Path $BundleOutput "PackageContents.xml"
 
@@ -147,7 +193,7 @@ else {
 Write-Host "  ✅ PackageContents.xml 생성 완료." -ForegroundColor Green
 
 # ── 6. ZIP 패키징 ─────────────────────────────────────────────────────
-Write-Host "[6/6] ZIP 패키징..." -ForegroundColor Yellow
+Write-Host "[7/7] ZIP 패키징..." -ForegroundColor Yellow
 $zipName = "CadSllmAgent_v$Version.zip"
 $zipPath = Join-Path $BuildOutput $zipName
 
@@ -165,9 +211,10 @@ Write-Host ""
 Write-Host "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" -ForegroundColor Cyan
 Write-Host "  빌드 완료!"
 Write-Host "  Bundle: $BundleOutput"
-Write-Host "  ZIP:    $zipPath"
+Write-Host "  ZIP:       $zipPath"
+Write-Host "  Installer: $installerExe"
 Write-Host ""
 Write-Host "  S3 배포 명령:"
-Write-Host "    python scripts/deploy_plugin.py --version $Version --zip `"$zipPath`""
+Write-Host "    python scripts/deploy_plugin.py --version $Version --zip `"$zipPath`" --installer `"$installerExe`""
 Write-Host "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" -ForegroundColor Cyan
 Write-Host ""

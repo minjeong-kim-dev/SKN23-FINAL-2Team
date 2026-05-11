@@ -27,6 +27,7 @@ namespace CadSllmAgent.Services
         private static volatile string _currentCadSessionId = "";
         private static volatile string _drawingId = "";
         private static int _suppressDepth = 0;
+        private static int _localDirtyNotified = 0;
         private static readonly object _gate = new object();
 
         // 배치 버퍼 (lock(_gate)로 보호)
@@ -104,6 +105,7 @@ namespace CadSllmAgent.Services
         {
             _currentCadSessionId = sessionId ?? "";
             _drawingId           = drawingId ?? "";
+            Interlocked.Exchange(ref _localDirtyNotified, 0);
             lock (_gate) { ClearAllSets(); }
             CadDebugLog.Info(
                 $"[DrawingRevisionTracker] context set session={_currentCadSessionId} drawingId={_drawingId}");
@@ -200,16 +202,19 @@ namespace CadSllmAgent.Services
             if (Volatile.Read(ref _suppressDepth) > 0) return;
             if (string.IsNullOrWhiteSpace(_drawingId)) return;
 
+            bool marked = false;
             lock (_gate)
             {
                 switch (obj)
                 {
                     case LayerTableRecord ltr when reason == "appended":
                         _addedLayerNames.Add(ltr.Name);
-                        return;
+                        marked = true;
+                        break;
                     case LayerTableRecord ltr when reason == "erased":
                         _deletedLayerNames.Add(ltr.Name);
-                        return;
+                        marked = true;
+                        break;
                     case Entity ent:
                         if (IgnoredLayers.Any(x =>
                                 string.Equals(x, ent.Layer, StringComparison.OrdinalIgnoreCase)))
@@ -221,9 +226,11 @@ namespace CadSllmAgent.Services
                             case "appended": _appendedHandles.Add(handle); break;
                             case "erased":   _erasedHandles.Add(handle);   break;
                         }
+                        marked = true;
                         break;
                 }
             }
+            if (marked) NotifyLocalDirty();
         }
 
         private static DirtyBatch FlushBatch(string drawingId, string sessionId)
@@ -260,6 +267,28 @@ namespace CadSllmAgent.Services
             _erasedHandles.Clear();
             _addedLayerNames.Clear();
             _deletedLayerNames.Clear();
+            Interlocked.Exchange(ref _localDirtyNotified, 0);
+        }
+
+        private static void NotifyLocalDirty()
+        {
+            if (Interlocked.Exchange(ref _localDirtyNotified, 1) == 1) return;
+            var drawingId = _drawingId;
+            var sessionId = _currentCadSessionId;
+            if (string.IsNullOrWhiteSpace(drawingId)) return;
+
+            _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+            {
+                action = "DRAWING_LOCAL_DIRTY",
+                session_id = sessionId,
+                payload = new
+                {
+                    drawing_id = drawingId,
+                    session_id = sessionId,
+                    dirty_count = 1,
+                    message = "AutoCAD local drawing change detected",
+                }
+            }));
         }
 
         private static bool HasPendingChanges()

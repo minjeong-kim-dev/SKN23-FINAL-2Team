@@ -51,11 +51,18 @@ namespace CadSllmAgent.Services
                 string localVersion = GetLocalVersion();
                 CadDebugLog.Info($"[UpdateChecker] 로컬 버전: v{localVersion}");
 
+                string storedApiKey = GetStoredApiKey();
+                if (string.IsNullOrWhiteSpace(storedApiKey))
+                {
+                    CadDebugLog.Info("[UpdateChecker] API Key가 없어 업데이트 확인을 건너뜁니다.");
+                    return;
+                }
+
                 // ── 2. 백엔드에서 최신 버전 확인 ─────────────────────────
                 var request = new HttpRequestMessage(HttpMethod.Get, "/api/v1/plugin/version-check");
                 // 인증 헤더 — 현재 등록된 API Key 사용
                 // (PluginEntry.cs에서 라이선스 인증 후 저장된 키가 있으면 사용)
-                request.Headers.Add("X-Api-Key", GetStoredApiKey());
+                request.Headers.Add("X-Api-Key", storedApiKey);
 
                 using var response = await _httpClient.SendAsync(request);
                 if (!response.IsSuccessStatusCode)
@@ -84,7 +91,7 @@ namespace CadSllmAgent.Services
                 string tempZip = Path.Combine(Path.GetTempPath(), $"CadSllmAgent_v{latestVersion}.zip");
 
                 var downloadRequest = new HttpRequestMessage(HttpMethod.Get, "/api/v1/plugin/download");
-                downloadRequest.Headers.Add("X-Api-Key", GetStoredApiKey());
+                downloadRequest.Headers.Add("X-Api-Key", storedApiKey);
 
                 using var downloadResp = await _httpClient.SendAsync(
                     downloadRequest,
@@ -176,11 +183,9 @@ namespace CadSllmAgent.Services
             return Path.GetDirectoryName(dllPath) ?? AppContext.BaseDirectory;
         }
 
-        /// <summary>저장된 API Key를 반환. 없으면 기본값.</summary>
+        /// <summary>저장된 API Key를 반환. 개발 빌드에서는 테스트 키를 허용.</summary>
         private static string GetStoredApiKey()
         {
-            // AgentPalette 또는 별도 설정에서 저장된 키를 읽을 수 있으나,
-            // 현재는 간단히 기본 키를 사용. 프로덕션에서는 키 관리 시스템 연동.
             try
             {
                 string keyFile = Path.Combine(GetContentsDirectory(), "api_key.txt");
@@ -188,7 +193,11 @@ namespace CadSllmAgent.Services
                     return File.ReadAllText(keyFile).Trim();
             }
             catch { }
+#if DEBUG
             return "1234";
+#else
+            return string.Empty;
+#endif
         }
 
         /// <summary>SemVer 비교: latest > current 이면 true.</summary>

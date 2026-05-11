@@ -119,6 +119,7 @@ export default function ChatApp() {
     mode: "KEC_ONLY" | "HYBRID";
     prompt: string;
   } | null>(null);
+  const pendingReviewNoticeIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     sessionIdRef.current = sessionId;
@@ -127,6 +128,20 @@ export default function ChatApp() {
   const pushAgent = useCallback((txt: string) => {
     addMessage({ id: Date.now().toString(), sender: "agent", text: txt, timestamp: new Date().toISOString() });
   }, [addMessage]);
+
+  const upsertAgentNotice = useCallback((id: string, txt: string) => {
+    const timestamp = new Date().toISOString();
+    const messages = useAgentStore.getState().messages;
+    if (messages.some((m) => m.id === id)) {
+      setMessages(
+        messages.map((m) =>
+          m.id === id ? { ...m, text: txt, timestamp, ts: Date.now() } : m,
+        ),
+      );
+      return;
+    }
+    addMessage({ id, sender: "agent", text: txt, timestamp, ts: Date.now() });
+  }, [addMessage, setMessages]);
 
   const clearReviewTimeout = useCallback(() => {
     if (reviewTimeoutRef.current !== null) {
@@ -203,6 +218,7 @@ export default function ChatApp() {
   const clearReviewUiFully = useCallback(() => {
     pendingReviewRef.current = null;
     pendingReviewOnReadyRef.current = null;
+    pendingReviewNoticeIdRef.current = null;
     clearResults();
     setResolved(new Set());
     setActiveTab("chat");
@@ -435,6 +451,7 @@ export default function ChatApp() {
   const cancelReview = useCallback(() => {
     pendingReviewRef.current = null;
     pendingReviewOnReadyRef.current = null;
+    pendingReviewNoticeIdRef.current = null;
     let cadSid = (cadEvent?.sessionId || "").trim();
     if (!cadSid) {
       try {
@@ -553,9 +570,14 @@ export default function ChatApp() {
 
     if (drawingReviewBlocked) {
       pendingReviewOnReadyRef.current = { domain: domainCode, mode, prompt: defaultReview };
-      setButtonReviewing(false);
-      setAnalyzing(false);
-      pushAgent("도면 변경사항 저장 또는 재동기화가 진행 중입니다. 완료되면 자동으로 검토를 시작합니다.");
+      const noticeId = pendingReviewNoticeIdRef.current ?? `review-wait-${Date.now()}`;
+      pendingReviewNoticeIdRef.current = noticeId;
+      setButtonReviewing(true);
+      setAnalyzing(true);
+      upsertAgentNotice(
+        noticeId,
+        "도면 변경사항 저장 또는 재동기화가 진행 중입니다. 완료되면 자동으로 검토를 시작합니다.",
+      );
       return;
     }
 
@@ -583,6 +605,10 @@ export default function ChatApp() {
     const canSkipExtract =
       drawingState?.drawingId &&
       drawingState?.currentSnapshotId &&
+      drawingState.status !== "DIRTY" &&
+      drawingState.status !== "INCREMENTAL_PENDING" &&
+      drawingState.status !== "FULL_RESYNC_PENDING" &&
+      drawingState.status !== "FULL_RESYNC_RUNNING" &&
       drawingState.changeMode !== "INCREMENTAL_PENDING" &&
       drawingState.changeMode !== "FULL_RESYNC_PENDING" &&
       drawingState.changeMode !== "FULL_RESYNC_RUNNING";
@@ -634,6 +660,7 @@ export default function ChatApp() {
 
   useEffect(() => {
     if (drawingReviewBlocked || !pendingReviewOnReadyRef.current) return;
+    pendingReviewNoticeIdRef.current = null;
     pendingReviewOnReadyRef.current = null;
     void runDrawReviewExtract(sessionId);
   }, [

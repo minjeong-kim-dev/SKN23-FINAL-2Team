@@ -14,6 +14,8 @@ Modification History :
     - 2026-04-17 (김지우) : redis 서버 연결 확인 테스트 코드 추가
 """
 from contextlib import asynccontextmanager
+import os
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -34,6 +36,26 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=UserWarning, module='paramiko')
 
 
+def _app_env() -> str:
+    return (
+        os.getenv("APP_ENV")
+        or os.getenv("ENVIRONMENT")
+        or os.getenv("ENV")
+        or "development"
+    ).lower()
+
+
+def _is_production() -> bool:
+    return _app_env() in {"prod", "production"}
+
+
+def _demo_seed_enabled() -> bool:
+    configured = os.getenv("ENABLE_DEMO_SEED")
+    if configured is not None:
+        return configured.lower() in {"1", "true", "yes"}
+    return not _is_production()
+
+
 async def _run_migrations():
     """앱 시작 시 필요한 DB 스키마 패치를 적용합니다."""
     schema_migrations = [
@@ -47,27 +69,27 @@ async def _run_migrations():
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS display_name TEXT",
         "ALTER TYPE fixstatus ADD VALUE IF NOT EXISTS 'FAILED'",
     ]
-    # skn23 시드: api_key='1234' → org(skn23) + license 보장
-    # device는 API 등록 시 machine_id 기반 자동 생성
-    # devices가 licenses.id를 FK로 참조할 수 있으므로 license 행은 DELETE하지 않고 upsert만 수행
-    demo_seed = [
-        "DELETE FROM devices WHERE machine_id LIKE 'browser-%'",
-        """
-        INSERT INTO organizations (id, company_name, admin_email, password_hash, plan, max_seats, is_active)
-        VALUES ('00000000-0000-0000-0000-000000000001', 'skn23', 'admin@skn23.local', '', 'pro', 10, true)
-        ON CONFLICT (id) DO UPDATE SET company_name = EXCLUDED.company_name, plan = 'pro', max_seats = 10
-        """,
-        """
-        INSERT INTO licenses (id, org_id, api_key, status)
-        VALUES ('00000000-0000-0000-0000-000000000002',
-                '00000000-0000-0000-0000-000000000001',
-                '1234', 'active')
-        ON CONFLICT (id) DO UPDATE SET
-            org_id = EXCLUDED.org_id,
-            api_key = EXCLUDED.api_key,
-            status = EXCLUDED.status
-        """,
-    ]
+    demo_seed = []
+    if _demo_seed_enabled():
+        # 개발 환경에서만 skn23 테스트 라이선스를 생성합니다.
+        demo_seed = [
+            "DELETE FROM devices WHERE machine_id LIKE 'browser-%'",
+            """
+            INSERT INTO organizations (id, company_name, admin_email, password_hash, plan, max_seats, is_active)
+            VALUES ('00000000-0000-0000-0000-000000000001', 'skn23', 'admin@skn23.local', '', 'pro', 10, true)
+            ON CONFLICT (id) DO UPDATE SET company_name = EXCLUDED.company_name, plan = 'pro', max_seats = 10
+            """,
+            """
+            INSERT INTO licenses (id, org_id, api_key, status)
+            VALUES ('00000000-0000-0000-0000-000000000002',
+                    '00000000-0000-0000-0000-000000000001',
+                    '1234', 'active')
+            ON CONFLICT (id) DO UPDATE SET
+                org_id = EXCLUDED.org_id,
+                api_key = EXCLUDED.api_key,
+                status = EXCLUDED.status
+            """,
+        ]
     # 각 SQL을 독립 트랜잭션으로 실행 (하나 실패해도 나머지 진행)
     for sql in schema_migrations + demo_seed:
         try:
@@ -90,10 +112,27 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AutoCAD sLLM Agent API", lifespan=lifespan)
 
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3001",
+    "http://127.0.0.1:3001",
+]
+
+
+def _cors_origins() -> list[str]:
+    configured = os.getenv("CORS_ORIGINS", "")
+    if not configured.strip():
+        if not _is_production():
+            return ["*"]
+        return DEFAULT_CORS_ORIGINS
+    return [origin.strip().rstrip("/") for origin in configured.split(",") if origin.strip()]
+
+
 # CORS 설정
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

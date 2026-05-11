@@ -576,7 +576,8 @@ async def websocket_endpoint(websocket: WebSocket, client_type: str):
                 await manager.send_to_group(data, "cad")
 
             elif client_type == "cad" and action in (
-                "CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT", "CREATE_RESULT"
+                "CAD_DATA_EXTRACTED", "HEARTBEAT", "FIX_RESULT", "CREATE_RESULT",
+                "DRAWING_LOCAL_DIRTY",
             ):
                 if action == "FIX_RESULT":
                     await _persist_cad_fix_result(data)
