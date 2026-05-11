@@ -174,6 +174,7 @@ _NUMERIC_ONLY_TEXT_RE = _re.compile(r"^\s*\d+(?:\.\d+)?\s*$")
 _PIPE_TEXT_LLM_MAX_CANDIDATES = 40
 _PIPE_TEXT_LLM_MIN_CONFIDENCE = 0.78
 _HANGUL_CHAR_CLASS = r"\uac00-\ud7a3"
+_HANGUL_JAMO_CLASS = r"\u3131-\u318e"
 _TEXT_PREFIX_TOKEN_RE = _re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._/-]*)\s+")
 _PIPE_LABEL_RE = _re.compile(
     r"^(?:G|GAS|LPG|LNG|DN\s*\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*A?)$|"
@@ -181,6 +182,18 @@ _PIPE_LABEL_RE = _re.compile(
     r"VALVE|COCK|REDUCER",
     _re.IGNORECASE,
 )
+_PIPE_TEXT_CONTEXT_RE = _re.compile(
+    r"가스|배관|급수|급탕|배수|오수|위생|수전|세탁|세면|양변기|대변기|소변기|"
+    r"싱크|트랩|육가|환기|통기관|펌프|밸브|계량기|보일러|"
+    r"DRAIN|SANIT|WATER|CWS|HWS|CW|HW|FD|SD|VENT",
+    _re.IGNORECASE,
+)
+_PIPE_TEXT_LAYER_RE = _re.compile(
+    r"(?:^|[-_\s])(?:TEX|TEXT|ANNO|NOTE|PIPE|PIPING|PLMB|PLUMB|SAN|WATER|GAS|M|P)(?:$|[-_\s])|"
+    r"배관|급수|급탕|배수|위생|가스",
+    _re.IGNORECASE,
+)
+_PIPE_TEXT_INVALID_CORRECTION_RE = _re.compile(r"육가스|육가\s*스")
 _TITLE_TEXT_RE = _re.compile(
     r"평면도|도면|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
     _re.IGNORECASE,
@@ -704,6 +717,20 @@ def _infer_pipe_rag_domains(
 
     return domains
 
+
+def _is_pipe_text_review_context(el: dict, text: str) -> bool:
+    role = str(el.get("layer_role") or "").lower()
+    if role == "mep" or el.get("flag_for_piping_agent"):
+        return True
+    if _PIPE_LABEL_RE.search(text) or _PIPE_TEXT_CONTEXT_RE.search(text):
+        return True
+    layer = str(el.get("layer") or "")
+    return bool(
+        _PIPE_TEXT_LAYER_RE.search(layer)
+        and _PIPE_TEXT_CONTEXT_RE.search(f"{layer} {text}")
+    )
+
+
 def _extract_text_keywords(elements: list[dict]) -> list[str]:
     """Extract pipe equipment/spec keywords from text-like CAD entities."""
     seen: set[str] = set()
@@ -723,6 +750,8 @@ def _extract_text_keywords(elements: list[dict]) -> list[str]:
             score = 1
         elif role == "mep" or e.get("flag_for_piping_agent"):
             score = 2
+        elif _is_pipe_text_review_context(e, text):
+            score = 3
         else:
             continue
         scored.append((score, idx, text))
@@ -782,9 +811,8 @@ def _pipe_text_review_candidates(elements: list[dict]) -> list[dict]:
             continue
         if _TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text):
             continue
-        layer = str(el.get("layer") or "").strip().upper()
         role = str(el.get("layer_role") or "").lower()
-        if role != "mep" and not el.get("flag_for_piping_agent") and not _PIPE_LABEL_RE.search(text):
+        if not _is_pipe_text_review_context(el, text):
             continue
         seen_handles.add(handle)
         candidates.append((len(candidates), {
@@ -797,6 +825,86 @@ def _pipe_text_review_candidates(elements: list[dict]) -> list[dict]:
         }))
     candidates.sort(key=lambda pair: _pipe_text_review_rank(pair[1], pair[0]))
     return [item for _idx, item in candidates[:_PIPE_TEXT_LLM_MAX_CANDIDATES]]
+
+
+_HANGUL_CHO = tuple("ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ")
+_HANGUL_JUNG = tuple("ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ")
+_HANGUL_JONG = (
+    "",
+    "ㄱ", "ㄲ", "ㄳ", "ㄴ", "ㄵ", "ㄶ", "ㄷ", "ㄹ", "ㄺ", "ㄻ", "ㄼ", "ㄽ",
+    "ㄾ", "ㄿ", "ㅀ", "ㅁ", "ㅂ", "ㅄ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ",
+    "ㅌ", "ㅍ", "ㅎ",
+)
+_HANGUL_CHO_SET = set(_HANGUL_CHO)
+_HANGUL_JUNG_SET = set(_HANGUL_JUNG)
+_HANGUL_JONG_SET = set(_HANGUL_JONG) - {""}
+
+
+def _has_compat_jamo(text: str) -> bool:
+    return bool(_re.search(rf"[{_HANGUL_JAMO_CLASS}]", text or ""))
+
+
+def _compose_compat_jamo(text: str) -> str:
+    compact = _re.sub(r"\s+", "", str(text or ""))
+    out: list[str] = []
+    i = 0
+    while i < len(compact):
+        ch = compact[i]
+        if (
+            ch in _HANGUL_CHO_SET
+            and i + 1 < len(compact)
+            and compact[i + 1] in _HANGUL_JUNG_SET
+        ):
+            cho = _HANGUL_CHO.index(ch)
+            jung = _HANGUL_JUNG.index(compact[i + 1])
+            jong = 0
+            consumed = 2
+            if i + 2 < len(compact) and compact[i + 2] in _HANGUL_JONG_SET:
+                next_is_new_syllable = (
+                    i + 3 < len(compact)
+                    and compact[i + 3] in _HANGUL_JUNG_SET
+                )
+                if not next_is_new_syllable:
+                    jong = _HANGUL_JONG.index(compact[i + 2])
+                    consumed = 3
+            out.append(chr(0xAC00 + (cho * 21 + jung) * 28 + jong))
+            i += consumed
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_pipe_text_source_spacing(text: str) -> str:
+    raw_tokens = str(text or "").split()
+    if not raw_tokens:
+        return ""
+
+    normalized: list[str] = []
+    i = 0
+    while i < len(raw_tokens):
+        token = raw_tokens[i]
+        if not _has_compat_jamo(token):
+            normalized.append(_compose_compat_jamo(token))
+            i += 1
+            continue
+
+        parts = [token]
+        i += 1
+        while i < len(raw_tokens) and _has_compat_jamo(raw_tokens[i]):
+            parts.append(raw_tokens[i])
+            i += 1
+
+        joined = "".join(parts)
+        # A lone compatibility consonant between terms is almost always an OCR/
+        # drafting artifact. Remove it without changing surrounding word spacing.
+        if _re.fullmatch(rf"[{_HANGUL_JAMO_CLASS}]+", joined) and not any(
+            ch in _HANGUL_JUNG_SET for ch in joined
+        ):
+            continue
+        normalized.append(_compose_compat_jamo(joined))
+
+    return " ".join(t for t in normalized if t)
 
 
 def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
@@ -814,6 +922,26 @@ def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
 
     original_compact = _re.sub(r"\s+", "", original)
     corrected_compact = _re.sub(r"\s+", "", corrected)
+    normalized_source = _normalize_pipe_text_source_spacing(original)
+    if normalized_source and normalized_source != original:
+        normalized_source_compact = _re.sub(r"\s+", "", normalized_source)
+        if corrected_compact == normalized_source_compact:
+            corrected = normalized_source
+            corrected_compact = normalized_source_compact
+    if (
+        original_compact == corrected_compact
+        and original != corrected
+        and not _re.search(
+            rf"(?<![{_HANGUL_CHAR_CLASS}])[{_HANGUL_CHAR_CLASS}]\s+[{_HANGUL_CHAR_CLASS}](?![{_HANGUL_CHAR_CLASS}])",
+            original,
+        )
+    ):
+        return None
+    if (
+        _PIPE_TEXT_INVALID_CORRECTION_RE.search(corrected_compact)
+        and not _PIPE_TEXT_INVALID_CORRECTION_RE.search(original_compact)
+    ):
+        return None
     if (
         _re.search(rf"[{_HANGUL_CHAR_CLASS}]", original)
         and corrected_compact.endswith(original_compact)
@@ -821,6 +949,14 @@ def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
     ):
         added_prefix = corrected_compact[: -len(original_compact)]
         if _re.fullmatch(r"[A-Za-z0-9._/-]+", added_prefix):
+            return None
+    if (
+        _re.search(rf"[{_HANGUL_CHAR_CLASS}]", original)
+        and corrected_compact.startswith(original_compact)
+        and corrected_compact != original_compact
+    ):
+        added_suffix = corrected_compact[len(original_compact):]
+        if _re.fullmatch(r"[A-Za-z0-9._/-]+|[가-힣]", added_suffix):
             return None
 
     prefix_match = _TEXT_PREFIX_TOKEN_RE.match(original)
@@ -843,10 +979,80 @@ def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
     return corrected
 
 
+def _apply_pipe_text_typo_rules(text: str) -> tuple[str, str] | None:
+    original = str(text or "").strip()
+    if not original or not _has_compat_jamo(original):
+        return None
+    corrected = _normalize_pipe_text_source_spacing(original)
+    if not corrected or corrected == original:
+        return None
+    return corrected, "분리 자모 복원"
+
+
+def _clean_pipe_text_review_reason(reason: str) -> str:
+    text = str(reason or "").strip()
+    if not text:
+        return "배관 주석 표기 검수"
+    ascii_chars = sum(1 for ch in text if ord(ch) < 128)
+    if ascii_chars / max(len(text), 1) > 0.65:
+        return "배관 주석 표기 검수"
+    return text[:120]
+
+
+def _review_pipe_annotation_texts_deterministic(elements: list[dict]) -> list[dict]:
+    issues: list[dict] = []
+    seen_handles: set[str] = set()
+    for el in elements or []:
+        raw = str(el.get("raw_type") or el.get("type") or "").upper()
+        if raw not in _PIPE_TEXT_RAW:
+            continue
+        handle = str(el.get("handle") or el.get("id") or "")
+        if not handle or handle in seen_handles:
+            continue
+        text = str(el.get("text") or el.get("content") or "").strip()
+        if not text or len(text) > 120:
+            continue
+        if _TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text):
+            continue
+        if not _is_pipe_text_review_context(el, text):
+            continue
+        correction = _apply_pipe_text_typo_rules(text)
+        if not correction:
+            continue
+        corrected, reason = correction
+        corrected = _sanitize_pipe_text_correction(text, corrected) or ""
+        if not corrected:
+            continue
+        seen_handles.add(handle)
+        el["_qa_original_text"] = text
+        el["_qa_text_review_reason"] = reason
+        issue = make_pipe_annotation_text_issue(
+            el,
+            corrected,
+            reason=reason,
+            confidence_score=0.96,
+            confidence_reason="pipe_annotation_text_deterministic_typo",
+        )
+        if issue:
+            issues.append(issue)
+    return issues
+
+
 async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
-    candidates = _pipe_text_review_candidates(elements)
+    deterministic_issues = _review_pipe_annotation_texts_deterministic(elements)
+    deterministic_handles = {
+        str(issue.get("equipment_id") or "")
+        for issue in deterministic_issues
+        if issue.get("equipment_id")
+    }
+    candidates = [
+        item
+        for item in _pipe_text_review_candidates(elements)
+        if str(item.get("handle") or "") not in deterministic_handles
+    ]
     logging.info(
-        "[WorkflowHandler] pipe annotation text LLM candidates=%d samples=%s",
+        "[WorkflowHandler] pipe annotation text QA deterministic=%d llm_candidates=%d samples=%s",
+        len(deterministic_issues),
         len(candidates),
         [
             {
@@ -858,7 +1064,7 @@ async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
         ],
     )
     if not candidates:
-        return []
+        return deterministic_issues
 
     try:
         result = await asyncio.wait_for(
@@ -869,24 +1075,20 @@ async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
                         "content": (
                             "You review Korean/English CAD piping annotation text. "
                             "Return JSON only with corrections array. "
-                            "Use your language judgment and the piping drawing context. Only fix when the original "
-                            "is clearly broken and a single correct standard term is highly likely. "
-                            "Scope of acceptable fixes: separated Korean jamo (e.g. 'ㄱ ㅏ ㅅ' → '가스'), "
-                            "characters split mid-word by stray whitespace (e.g. '가 스' → '가스'), token typos "
-                            "with very high recovery (e.g. 'GSA' → 'GAS'), or obvious unit/standard wording. "
-                            "Do not rewrite numbers, pipe sizes, proper nouns, or ambiguous notes. "
-                            "Do not change the engineering meaning. "
-                            "Whitespace policy: Korean MEP/piping compound terms (gas valves, pipe fittings, "
-                            "valve types, etc.) are conventionally written without internal spaces in KGS/KCS/KS "
-                            "standards. Inserting a space inside such a compound is almost always wrong — set "
-                            "needs_fix=false unless you can cite a concrete standard that explicitly requires "
-                            "the spaced form. Removing a stray space inside a clearly broken compound is fine. "
-                            "When the original begins with a number, size, or model prefix followed by a Korean "
-                            "equipment term, preserve that prefix boundary: '3M 가스 계량기' may become "
-                            "'3M 가스계량기', not '3M가스계량기'. Do not absorb nearby separate CAD TEXT "
-                            "fragments into this handle's corrected_text. "
-                            "If the intended term is uncertain or the change is purely cosmetic spacing, leave "
-                            "needs_fix=false. For each correction give a short reason."
+                            "Use your language judgment and the piping drawing context. Only fix text when the "
+                            "original is clearly broken and one corrected form is highly likely. Acceptable fixes "
+                            "include broken Korean jamo, letters split inside a word, obvious token typos, and "
+                            "clear unit or standard-term mistakes. Do not rewrite numbers, pipe sizes, proper "
+                            "nouns, drawing notes, or engineering meaning. "
+                            "Whitespace is not a reason to create an issue by itself. Preserve the original word "
+                            "boundaries between complete Korean terms unless a boundary is inside a broken word "
+                            "or broken jamo sequence. When restoring broken jamo, repair the syllable but keep "
+                            "the spacing between surrounding semantic terms. Do not concatenate adjacent complete "
+                            "terms merely because a compact form is also seen in drawings. "
+                            "Do not add leading/trailing characters or absorb neighboring CAD text fragments into "
+                            "this handle's corrected_text. If the intended term is uncertain, or the change is "
+                            "only cosmetic spacing, set needs_fix=false. For each correction give a short Korean "
+                            "reason."
                         ),
                     },
                     {
@@ -929,11 +1131,13 @@ async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
 
     handle_map = {str(el.get("handle") or el.get("id") or ""): el for el in elements or []}
     candidate_text = {str(item.get("handle") or ""): str(item.get("text") or "") for item in candidates}
-    issues: list[dict] = []
+    issues: list[dict] = list(deterministic_issues)
     for item in result.get("corrections") or []:
         if not isinstance(item, dict) or not item.get("needs_fix"):
             continue
         handle = str(item.get("handle") or "")
+        if handle in deterministic_handles:
+            continue
         original = candidate_text.get(handle, "").strip()
         corrected = _sanitize_pipe_text_correction(
             original,
@@ -951,7 +1155,9 @@ async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
         if not el:
             continue
         el["_qa_original_text"] = original
-        el["_qa_text_review_reason"] = str(item.get("reason") or "LLM text normalization").strip()
+        el["_qa_text_review_reason"] = _clean_pipe_text_review_reason(
+            str(item.get("reason") or "")
+        )
         if "text" in el:
             el["text"] = corrected
         if "content" in el:

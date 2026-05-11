@@ -134,9 +134,16 @@ export const useSocket = () => {
   const setPipelineProgress = useAgentStore((state) => state.setPipelineProgress);
   const setReviewResults    = useAgentStore((state) => state.setReviewResults);
   const addMessage          = useAgentStore((state) => state.addMessage);
+  const setMessages         = useAgentStore((state) => state.setMessages);
   const setActiveObjectIds  = useAgentStore((s) => s.setActiveObjectIds);
   const setCadSessionId     = useAgentStore((state) => state.setCadSessionId);
   const setDomainMismatch   = useAgentStore((state) => state.setDomainMismatch);
+  const fixSummaryRef = useRef<{
+    id: string;
+    approvedCount: number;
+    appliedCount: number;
+    violationIds: Set<string>;
+  } | null>(null);
 
   const clearTimers = () => {
     if (pingTimer.current) {
@@ -264,6 +271,31 @@ export const useSocket = () => {
           break;
         }
 
+        case "DRAWING_LOCAL_DIRTY": {
+          const p = extractPayload(data);
+          const state = useAgentStore.getState().drawingState;
+          const drawingId = String(p?.drawing_id ?? state?.drawingId ?? "");
+          if (!drawingId) break;
+          if (state?.drawingId && p?.drawing_id && state.drawingId !== p.drawing_id) {
+            break;
+          }
+          useAgentStore.getState().setDrawingState({
+            drawingId,
+            status: "DIRTY",
+            changeMode: "NONE",
+            dirtyCount: Math.max(state?.dirtyCount ?? 0, Number(p?.dirty_count ?? 1) || 1),
+            deltaCount: state?.deltaCount ?? 0,
+            deltaSize: state?.deltaSize ?? 0,
+            currentSnapshotId: state?.currentSnapshotId ?? null,
+            currentSnapshotPath: state?.currentSnapshotPath ?? null,
+            latestDeltaPath: state?.latestDeltaPath ?? null,
+            pendingAfterResync: state?.pendingAfterResync ?? false,
+            canReviewStaleSnapshot: false,
+            lastError: null,
+          });
+          break;
+        }
+
         case "CAD_SELECTION_CHANGED":
         case "CAD_DATA_EXTRACTED": {
           const payload = extractPayload(data);
@@ -374,6 +406,7 @@ export const useSocket = () => {
         }
 
         case "REVIEW_RESULT_UI": {
+          fixSummaryRef.current = null;
           const currentLogs = useAgentStore.getState().progressLogs;
           const startTime = analysisStartedAt.current || Date.now();
           const thinkingTime = Math.floor((Date.now() - startTime) / 1000);
@@ -523,15 +556,71 @@ export const useSocket = () => {
           setAnalyzing(false);
           analysisStartedAt.current = null;
           const t = Date.now();
-          addMessage({
-            id: `fix-${t}`,
-            ts: t,
-            sender: "agent",
-            text: p?.message ?? (p?.success
-              ? "수정이 CAD에 반영되었습니다."
-              : "자동 수정 항목이 없습니다. RevCloud 마크만 제거했습니다."),
-            timestamp: new Date().toISOString(),
-          });
+          const appliedCount = Math.max(0, Number(p?.applied_count ?? 0) || 0);
+          const totalCount = Math.max(0, Number(p?.total_count ?? 0) || 0);
+          if (p?.success) {
+            const violationId = String(p?.violation_id ?? "");
+            const prev = fixSummaryRef.current ?? {
+              id: `fix-summary-${t}`,
+              approvedCount: 0,
+              appliedCount: 0,
+              violationIds: new Set<string>(),
+            };
+            const id = prev?.id ?? `fix-summary-${t}`;
+            const nextViolationIds = new Set(prev.violationIds);
+            let approveIncrement = 0;
+            if (violationId === "ALL") {
+              approveIncrement = totalCount || appliedCount || 1;
+            } else if (violationId && !nextViolationIds.has(violationId)) {
+              nextViolationIds.add(violationId);
+              approveIncrement = 1;
+            } else if (!violationId) {
+              approveIncrement = 1;
+            }
+            const nextApprovedCount = prev.approvedCount + approveIncrement;
+            const nextAppliedCount = prev.appliedCount + appliedCount;
+            const timestamp = new Date().toISOString();
+            const text = appliedCount > 0 || nextAppliedCount > 0
+              ? `수정 승인 완료: 총 ${nextApprovedCount}건 처리 (자동 반영 ${nextAppliedCount}건)`
+              : `수정 승인 완료: 총 ${nextApprovedCount}건 처리`;
+            fixSummaryRef.current = {
+              id,
+              approvedCount: nextApprovedCount,
+              appliedCount: nextAppliedCount,
+              violationIds: nextViolationIds,
+            };
+
+            const { messages } = useAgentStore.getState();
+            const exists = messages.some((m) => m.id === id);
+            setMessages(
+              exists
+                ? messages.map((m) =>
+                  m.id === id
+                    ? { ...m, ts: t, text, timestamp }
+                    : m,
+                )
+                : [
+                  ...messages,
+                  {
+                    id,
+                    ts: t,
+                    sender: "agent",
+                    text,
+                    timestamp,
+                  },
+                ],
+            );
+          } else {
+            addMessage({
+              id: `fix-${t}`,
+              ts: t,
+              sender: "agent",
+              text: p?.message ?? (p?.success
+                ? "수정이 CAD에 반영되었습니다."
+                : "자동 수정 항목이 없습니다. RevCloud 마크만 제거했습니다."),
+              timestamp: new Date().toISOString(),
+            });
+          }
           break;
         }
 
@@ -598,6 +687,7 @@ export const useSocket = () => {
     };
   }, [
     addMessage,
+    setMessages,
     setAnalyzing,
     setPipelineProgress,
     setReviewResults,

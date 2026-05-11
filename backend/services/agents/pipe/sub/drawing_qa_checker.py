@@ -771,7 +771,7 @@ def make_pipe_annotation_text_issue(
         issue_type="drawing_quality_pipe_annotation_text",
         reason=(
             f"배관 주석 {original!r}에 표기 오류 후보가 있습니다. "
-            f"LLM 검수 결과 {corrected!r} 표기가 더 적절합니다. ({reason})"
+            f"자동 검수 결과 {corrected!r} 표기가 더 적절합니다. ({reason})"
         ),
         current_value=original,
         required_value=corrected,

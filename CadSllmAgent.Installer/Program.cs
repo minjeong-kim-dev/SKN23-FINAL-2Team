@@ -8,7 +8,7 @@
  *
  * 기본값:
  *   --server  http://localhost:8000
- *   --api-key 1234
+ *   --api-key 없음
  *
  * 동작 흐름:
  *   1. 백엔드에서 최신 버전 정보 조회 (GET /api/v1/plugin/version-check)
@@ -33,7 +33,7 @@ class Program
 {
     // ※ 여기만 바꾸면 사용자가 더블클릭만으로 설치 가능
     private const string DEFAULT_SERVER = "http://15.164.110.240:8000";
-    private const string DEFAULT_API_KEY = "1234";
+    private const string DEFAULT_API_KEY = "";
     private const string BUNDLE_NAME = "CadSllmAgent.bundle";
     private const string PRODUCT_CODE = "{E3FAF42F-796B-4C81-9D03-C93ECE8EDD19}";
 
@@ -64,7 +64,14 @@ class Program
         }
 
         Console.WriteLine($"  서버: {serverUrl}");
-        Console.WriteLine($"  인증: {apiKey[..Math.Min(4, apiKey.Length)]}****");
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            Console.WriteLine($"  인증: {apiKey[..Math.Min(4, apiKey.Length)]}****");
+        }
+        else
+        {
+            Console.WriteLine("  인증: 설치 단계에서는 API Key를 사용하지 않음");
+        }
         Console.WriteLine();
 
         using var http = new HttpClient
@@ -72,7 +79,10 @@ class Program
             BaseAddress = new Uri(serverUrl),
             Timeout = TimeSpan.FromMinutes(10)
         };
-        http.DefaultRequestHeaders.Add("X-Api-Key", apiKey);
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            http.DefaultRequestHeaders.Add("X-Api-Key", apiKey);
+        }
 
         try
         {
@@ -84,8 +94,8 @@ class Program
                 Console.WriteLine("실패!");
                 string err = await versionResp.Content.ReadAsStringAsync();
                 Console.WriteLine($"  오류: HTTP {(int)versionResp.StatusCode} — {err}");
-                Console.WriteLine("\n  서버 주소와 API Key를 확인해주세요.");
-                Console.WriteLine($"  사용법: CadSllmAgent.Installer.exe --server {serverUrl} --api-key <YOUR_KEY>");
+                Console.WriteLine("\n  서버 주소를 확인해주세요.");
+                Console.WriteLine($"  사용법: CadSllmAgent.Installer.exe --server {serverUrl}");
                 WaitAndExit(1);
                 return 1;
             }
@@ -310,11 +320,11 @@ class Program
         Console.WriteLine();
         Console.WriteLine("옵션:");
         Console.WriteLine("  --server <url>      백엔드 서버 주소 (기본: http://localhost:8000)");
-        Console.WriteLine("  --api-key <key>     인증용 API Key (기본: 1234)");
+        Console.WriteLine("  --api-key <key>     옵션: 호환용으로만 사용합니다. 기본값 없음");
         Console.WriteLine("  --help              도움말 표시");
         Console.WriteLine();
         Console.WriteLine("예시:");
-        Console.WriteLine("  CadSllmAgent.Installer.exe --server http://15.164.110.240:8000 --api-key mykey");
+        Console.WriteLine("  CadSllmAgent.Installer.exe --server http://15.164.110.240:8000");
     }
 
     private static void WaitAndExit(int code)

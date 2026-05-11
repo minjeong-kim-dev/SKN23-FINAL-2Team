@@ -15,7 +15,7 @@ Endpoints:
 
 import asyncio
 import logging
-from fastapi import APIRouter, HTTPException, Header
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 
 from backend.utils.s3_manager import S3Manager
@@ -33,24 +33,14 @@ def _get_s3() -> S3Manager:
     return S3Manager()
 
 
-async def _verify_api_key(api_key: str) -> bool:
-    """API 키가 유효한지 간단 검증.
-    현재는 빈 키만 거부. 프로덕션에서는 DB 조회로 강화."""
-    if not api_key or not api_key.strip():
-        return False
-    return True
-
-
 # ── 1. 버전 체크 ─────────────────────────────────────────────────────────
 @router.get("/version-check")
-async def version_check(x_api_key: str = Header(default="")):
+async def version_check():
     """S3의 plugin/latest.json을 읽어 최신 버전 정보를 반환한다."""
-    if not await _verify_api_key(x_api_key):
-        raise HTTPException(status_code=401, detail="유효하지 않은 API Key입니다.")
-
     try:
         s3 = _get_s3()
         meta = await s3.download_json_async(PLUGIN_META_KEY)
+        logger.info("[Plugin] version-check")
         return {
             "latest_version": meta.get("latest_version", "0.0.0"),
             "release_notes": meta.get("release_notes", ""),
@@ -66,11 +56,8 @@ async def version_check(x_api_key: str = Header(default="")):
 
 # ── 2. 바이너리 스트리밍 다운로드 ──────────────────────────────────────
 @router.get("/download")
-async def download_plugin(x_api_key: str = Header(default="")):
+async def download_plugin():
     """S3에서 최신 플러그인 zip을 읽어 HTTP 응답 본문에 바이트 스트림으로 전송."""
-    if not await _verify_api_key(x_api_key):
-        raise HTTPException(status_code=401, detail="유효하지 않은 API Key입니다.")
-
     try:
         s3 = _get_s3()
 
@@ -113,7 +100,7 @@ async def download_plugin(x_api_key: str = Header(default="")):
         if content_length:
             headers["Content-Length"] = str(content_length)
 
-        logger.info(f"[Plugin] download 시작: {zip_key} ({content_length} bytes)")
+        logger.info(f"[Plugin] download: {zip_key} ({content_length} bytes)")
 
         return StreamingResponse(
             _stream_generator(),
