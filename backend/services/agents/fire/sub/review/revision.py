@@ -11,6 +11,7 @@ Modification History:
     - 2026-05-06 (양창일) : spacing_error → CREATE_BLOCK 자동 수정 (인접 설비 중간 지점 추가)
 """
 
+<<<<<<< Updated upstream
 
 # 소방 위반 타입 → 수정 액션 매핑
 _FIRE_VIOLATION_ACTION_MAP: dict[str, str] = {
@@ -37,12 +38,21 @@ class RevisionAgent:
         neighbor_map: dict | None = None,
         element_meta: dict | None = None,
     ) -> list:
+=======
+import json
+import logging
+from backend.services import llm_service
+
+class RevisionAgent:
+    def __init__(self):
+>>>>>>> Stashed changes
         """
         위반 항목마다 수정 액션을 결정하고 반환합니다.
         current_layout : {equipment_id: {x, y, z, ...}} 형태
         neighbor_map   : {equipment_id: nearest_equipment_id} — spacing_error 중간 지점 계산용
         element_meta   : {equipment_id: {block_name, layer, fire_category}} — CREATE_BLOCK 필드용
         """
+<<<<<<< Updated upstream
         _neighbor = neighbor_map or {}
         _meta = element_meta or {}
         fixes = []
@@ -63,6 +73,9 @@ class RevisionAgent:
             )
             fixes.append({"equipment_id": target_id, "proposed_fix": fix_action})
         return fixes
+=======
+        self.model = "qwen3.5-27b-qlora"
+>>>>>>> Stashed changes
 
     def _dispatch(
         self,
@@ -74,9 +87,43 @@ class RevisionAgent:
     ) -> dict:
         action = _FIRE_VIOLATION_ACTION_MAP.get(v_type, "manual_review")
 
+<<<<<<< Updated upstream
         if action == "add_detector_midpoint":
             return self._add_detector_midpoint(
                 violation, current, nearest_pos or {}, meta or {}
+=======
+        system_prompt = """
+        당신은 소방 설계 수정 전문가입니다.
+        제공된 [위반 사항]을 분석하여 이를 NFSC 기준에 맞게 해결하기 위한 구체적인 수정 액션(MOVE, ADD, DELETE, CHANGE)을 제안하십시오.
+
+        [출력 스키마]
+        {
+          "fixes": 
+          [
+            {
+              "equipment_id": "설비 ID",
+              "proposed_fix": {
+                "action": "MOVE / ADD / DELETE / CHANGE",
+                "new_x": 0.0,
+                "new_y": 0.0,
+                "reason": "수정 제안 근거 및 법규 준수 설명"
+              }
+            }
+          ]
+        }"""
+
+        user_prompt = f"[위반 사항 리스트]:\n{json.dumps(violations, ensure_ascii=False)}"
+
+        try:
+            # LLM을 통한 수정 제안 생성
+            response = await llm_service.generate_answer(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                response_format={"type": "json_object"}
+>>>>>>> Stashed changes
             )
 
         if action == "add_extinguisher_coverage":
