@@ -65,6 +65,21 @@ from backend.services.graph.state import (
 
 logger = logging.getLogger(__name__)
 
+# ── 표 참조 문구 감지 (인접 table chunk 자동 보완 트리거) ────────────────────────
+_HAS_TABLE_REF_RE = re.compile(
+    r"(?:표|별표|부표|다음\s*표|이\s*표|[Tt]able)\s*[\d\-\.가-힣]*"
+    r"\s*(?:에\s*따른다|참조|참고|에\s*의함|에\s*의거|와\s*같다|을\s*적용|기준|에\s*준한다|에\s*나타낸|에\s*나타낸\s*바)",
+    re.IGNORECASE,
+)
+
+# ── 질문에 표 내용을 요구하는 키워드 ─────────────────────────────────────────────
+_TABLE_CONTENT_KEYWORDS = frozenset(
+    "표 색상표 허용전류표 규격표 기준표 선정표 이격거리표 KS IEC L1 L2 L3 "
+    "N선 PE 보호도체 중성선 갈색 흑색 회색 청색 녹황 허용전류 도체단면적 전선굵기 "
+    "허용전압강하 전압강하 차단용량 정격전류 접지저항 이격거리".split()
+)
+
+
 # ── LangGraph 노드 진입점 ─────────────────────────────────────────────────────
 
 async def elec_review_node(state: AgentState) -> AgentState:
@@ -462,7 +477,15 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         )
     lap_t = _lap(f"6. Tool 실행 ({','.join(tool_names)})", lap_t)
 
-    # 7. 결과 → AgentState 변환 후 반환
+    # 7a. [TABLE EXPAND] query 결과에 표 참조가 있으면 인접 table chunk 자동 보완
+    if "call_query_agent" in tool_names:
+        try:
+            workflow_results = await _expand_elec_table_neighbors(workflow_results, db)
+            lap_t = _lap("7a. Table neighbor expand", lap_t)
+        except Exception as _exp_exc:
+            logger.warning("[ElecNode] table neighbor expand 실패: %s", _exp_exc)
+
+    # 7b. 결과 → AgentState 변환 후 반환
     result = await _format_state(state, workflow_results)
     print(f"[ElectricNode TRACK] ■ elec_review_node 총 {_time.time() - t0:.1f}s")
     return result
@@ -583,16 +606,47 @@ def _build_system_prompt(context: dict[str, Any], memory_text: str) -> str:
 
 # ── RAG/직접응답 출처 (사용자 답변·API 메타) ────────────────────────────────
 
+_DOMAIN_PREFIX_RE = re.compile(
+    r"^(?:elec|pipe|arch|electric|piping|architecture|mech|mechanical)_",
+    re.IGNORECASE,
+)
+_DATE_SUFFIX_RE = re.compile(r"_\d{8}$")
+
+
+def _pretty_doc_name(doc_name: str, category: str = "") -> str:
+    """doc_name을 사용자 표시용으로 정제합니다.
+
+    elec_KCS_322510 간선 및 배선설비공사_20240822
+    → 시방서 KCS 322510 간선 및 배선설비공사
+    """
+    name = (doc_name or "").strip()
+    if not name or name == "—":
+        return name
+
+    name = _DOMAIN_PREFIX_RE.sub("", name)
+    name = _DATE_SUFFIX_RE.sub("", name)
+    name = name.replace("_", " ")
+
+    cat = (category or "").strip()
+    if cat and not name.startswith(cat):
+        name = f"{cat} {name}"
+
+    return name.strip()
+
+
 def _chunk_to_meta_row(r: dict) -> dict[str, Any]:
     src = (r.get("source") or "permanent") or "permanent"
+    raw_doc_name = str(r.get("doc_name") or "").strip() or "—"
+    category = str(r.get("category") or "")
     return {
         "source": str(src),
         "source_label": "영구_시방_DB" if src == "permanent" else "임시_시방_DB",
-        "doc_name": str(r.get("doc_name") or "").strip() or "—",
+        "doc_name": raw_doc_name,
+        "display_name": _pretty_doc_name(raw_doc_name, category),
         "document_id": str(r.get("document_id") or ""),
         "chunk_index": r.get("chunk_index"),
         "domain": str(r.get("domain") or ""),
-        "category": str(r.get("category") or ""),
+        "category": category,
     }
 
 
@@ -601,7 +655,7 @@ def _citation_line_from_rows(rows: list[dict], *, max_show: int = 3) -> str:
     show = rows[:max_show]
     parts: list[str] = []
     for m in show:
-        name = (m.get("doc_name") or "—")[:48]
+        name = (m.get("display_name") or m.get("doc_name") or "—")[:60]
         idx = m.get("chunk_index", "-")
         parts.append(f"«{name}»#{idx}")
     more = f" +{len(rows) - len(show)}" if len(rows) > len(show) else ""
@@ -616,7 +670,7 @@ def _retrieval_block_compact(meta_rows: list[dict]) -> dict[str, Any]:
         "summary": _citation_line_from_rows(meta_rows, max_show=3) + (f" (총{n}건)" if n else ""),
         "refs": [
             {
-                "doc": m.get("doc_name", "")[:80],
+                "doc": (m.get("display_name") or m.get("doc_name", ""))[:80],
                 "i": m.get("chunk_index"),
                 "db": m.get("source_label", ""),
             }
@@ -808,14 +862,20 @@ def _style_instruction(answer_style: str) -> str:
         )
     return (
         "[답변 형식 - simple_explain]\n"
-        "표를 만들지 마세요. 설명형으로 답하되, 반드시 아래의 3개 섹션을 정확한 이름으로 빠짐없이 포함하세요:\n\n"
-        "### 개요\n"
-        "- 사용자가 물은 기준의 목적과 적용범위를 간단히 설명\n\n"
-        "### 핵심 내용\n"
-        "- 검색 결과에 있는 기준만 bullet로 정리\n"
-        "- 실제 색상/수치/기준값이 검색 결과에 있으면 답변에 직접 명시하세요.\n\n"
-        "### 주의사항\n"
-        "- 예외 또는 추가 확인 사항 작성\n"
+        "표를 만들지 마세요. 설명형으로 답하되, 반드시 아래의 4개 섹션을 정확한 이름으로 빠짐없이 포함하세요:\n\n"
+        "### 개념 및 목적\n"
+        "- 사용자가 물은 기준/개념이 무엇인지 먼저 정의하고, 왜 필요한지 설명하세요.\n"
+        "- 전기설비 안전성, 유지보수, 시공 일관성과 연결해 설명하세요.\n\n"
+        "### 주요 기준 및 적용\n"
+        "- 검색 결과에 있는 기준만 bullet로 정리하세요.\n"
+        "- 실제 색상/수치/기준값이 검색 결과에 있으면 답변에 직접 명시하세요.\n"
+        "- 정상 markdown table이 검색 결과에 있으면 표를 유지해도 됩니다. 단, 핵심 row 값은 본문에서도 간단히 설명하세요.\n\n"
+        "### CAD 검토 포인트\n"
+        "- CAD에서 검토 가능한 속성(레이어, 색상, 텍스트, 블록 속성, 선종류 등)을 정리하세요.\n"
+        "- 자동 판정 가능/부분 가능/도면만으로 불가한 항목을 구분하세요.\n\n"
+        "### 적용 시 주의사항\n"
+        "- 예외 또는 추가 확인 사항을 작성하세요.\n"
+        "- 검색 결과에 없는 값은 추정하지 마세요.\n"
     )
 
 
@@ -830,7 +890,16 @@ def _build_rag_answer_prompt(*, user_request: str, context_text: str, answer_sty
         "4. 표/별표/조항 번호를 제시할 때는 검색 결과에 포함된 실제 기준값을 함께 제시하세요.\n"
         "5. 문서 표지, 목차, 작성기관, 연락처, 위원 명단은 질문과 무관하므로 제외하세요.\n"
         "6. '충분히', '적절히', '고려한다' 같은 추상 표현은 판정 기준처럼 쓰지 마세요.\n"
-        "7. HTML 태그(<br>, <p>, <div>, <span> 등) 금지. 마크다운만 사용하세요.\n\n"
+        "7. HTML 태그(<br>, <p>, <div>, <span> 등) 금지. 마크다운만 사용하세요.\n"
+        "8. [표 추출 필수] 검색 결과에 정상 markdown table(|---|---|)이 있으면, '표를 참조하세요' 또는 '표에 따른다'만 쓰지 말고 "
+        "표의 각 행에서 실제 값(항목명, 수치, 색상명 등)을 답변 본문에 직접 포함하세요. "
+        "특히 L1/L2/L3/N/PE, 색상, 수치, 거리, 전류, 접지값 같은 행은 반드시 누락하지 마세요.\n"
+        "9. [정상 표 유지] 정상 markdown table은 그대로 유지해도 됩니다. 단, 중요한 row 값은 표 아래 또는 위의 bullet에도 함께 설명하세요.\n"
+        "10. [깨진 표 처리] 표 헤더가 '열1', '열2', '열3'이거나 셀 내용이 대부분 빈칸·기호·깨진 문자이면 "
+        "해당 표를 렌더링하지 말고, 의미 있는 셀 값만 bullet로 나열하세요. 의미 있는 값이 없으면 표를 언급하지 마세요.\n"
+        "11. '다음 표에 따른다', '표 N.N-M에 따른다' 표현만 있고 실제 표 내용이 검색 결과에 없으면 "
+        "표 번호만 반복하지 마세요. 실제 표 내용이 없다고 간단히 밝히고 임의로 값을 생성하지 마세요.\n"
+        "12. 검색 결과에 실제 표가 존재하는데 답변에 표 row 값이 하나도 포함되지 않으면 실패입니다.\n\n"
         f"{_style_instruction(answer_style)}\n"
         f"[검색 결과]\n{context_text}\n\n"
         f"사용자 질문: {user_request}"
@@ -993,21 +1062,275 @@ def _format_suggested_queries_block(suggested_queries: list[dict[str, str]]) -> 
             lines.append(f"- [{label}](chat-action://send?query={query})")
     return "\n".join(lines)
 
-def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 5) -> str:
+# ── Table Markdown 정제 유틸 ────────────────────────────────────────────────
+# PDF table parser가 헤더를 읽지 못하면 | 열1 | 열2 | 열3 | ... 형태가 생깁니다.
+# 이 값은 RAG 답변 품질을 떨어뜨리므로, LLM context 생성 직전에만 정제합니다.
+_BAD_TABLE_HEADER_RE = re.compile(r"^열\d+$")
+_EMPTY_TABLE_VALUES = {"", "-", "–", "—", "1", "0", "None", "none", "NULL", "null", "?", "□", "■", "�"}
+_BROKEN_GLYPH_RE = re.compile(r"[�■-□▣-▩▯▱▲▼-]")
+_NOISE_TOKEN_RE = re.compile(r"^(?:[○●◎◯]\s*)+$|(?:[○●◎◯]\s*\d+\)?)|(?:dun\s*){2,}", re.IGNORECASE)
+
+
+def _split_markdown_table_row(line: str) -> list[str]:
+    """markdown table 1개 row를 cell list로 분해합니다."""
+    if not line:
+        return []
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+def _is_markdown_separator(line: str) -> bool:
+    """|---|---| 형태의 markdown table 구분선 여부."""
+    if not line or "|" not in line:
+        return False
+    cells = _split_markdown_table_row(line)
+    if not cells:
+        return False
+    return all(re.fullmatch(r":?-{2,}:?", c.strip()) for c in cells if c.strip())
+
+def _clean_table_cell(value: str) -> str:
+    """표 셀의 깨진 글리프/HTML/반복 기호 노이즈를 정리합니다."""
+    v = _strip_html(str(value or "")).strip()
+    v = _BROKEN_GLYPH_RE.sub("", v)
+    v = re.sub(r"[ 	]{2,}", " ", v)
+    return v.strip()
+
+
+def _is_empty_or_noise_cell(value: str) -> bool:
+    v = _clean_table_cell(value)
+    if v in _EMPTY_TABLE_VALUES:
+        return True
+    if _BAD_TABLE_HEADER_RE.match(v):
+        return True
+    if _NOISE_TOKEN_RE.search(v):
+        return True
+    # 원형 숫자/기호만 반복되면 값으로 보지 않음
+    if re.fullmatch(r"[○●◎◯①-⑳\s\)\(]+", v):
+        return True
+    return False
+
+
+def _table_quality_stats(md: str) -> dict[str, float]:
+    """markdown table 품질을 판단하기 위한 placeholder/broken/empty 비율 계산."""
+    lines = [line.strip() for line in (md or "").splitlines() if line.strip()]
+    headers = _split_markdown_table_row(lines[0]) if lines else []
+    bad_header_count = sum(1 for h in headers if _BAD_TABLE_HEADER_RE.match(_clean_table_cell(h)) or _is_empty_or_noise_cell(h))
+    meaningful_header_count = sum(1 for h in headers if not _is_empty_or_noise_cell(h))
+    data_lines = [line for line in lines[1:] if not _is_markdown_separator(line)]
+    cells: list[str] = []
+    for line in data_lines:
+        cells.extend(_split_markdown_table_row(line))
+    empty_count = sum(1 for c in cells if _is_empty_or_noise_cell(c))
+    broken_count = len(_BROKEN_GLYPH_RE.findall(md or ""))
+    return {
+        "header_bad_ratio": bad_header_count / max(len(headers), 1),
+        "meaningful_header_count": float(meaningful_header_count),
+        "empty_ratio": empty_count / max(len(cells), 1),
+        "broken_ratio": broken_count / max(len(md or ""), 1),
+    }
+
+
+def _is_bad_markdown_table(md: str) -> bool:
+    """
+    markdown table이 LLM/사용자 응답에 그대로 노출되기 어려운지 판단합니다.
+
+    깨진 표 기준:
+    - 열1/열2/열3 placeholder header가 많음
+    - 빈값/기호/깨진 문자 셀이 과다함
+    - 의미 있는 header가 거의 없음
+    """
+    if not md or "|" not in md:
+        return False
+
+    lines = [line.strip() for line in md.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+
+    stats = _table_quality_stats(md)
+    return (
+        stats["header_bad_ratio"] >= 0.4
+        or stats["empty_ratio"] >= 0.55
+        or stats["broken_ratio"] >= 0.02
+        or stats["meaningful_header_count"] <= 1
+    )
+
+def _clean_bad_markdown_table(md: str) -> str:
+    """
+    열1/열2/열3 placeholder 컬럼이 많은 깨진 markdown table을
+    의미 있는 텍스트 중심 row-wise 문장으로 변환합니다.
+    """
+    if not md:
+        return ""
+    md = _strip_html(md)
+    if not _is_bad_markdown_table(md):
+        return md
+
+    lines = [line.strip() for line in md.splitlines() if line.strip()]
+    if len(lines) < 3:
+        return md
+
+    headers = [_clean_table_cell(h) for h in _split_markdown_table_row(lines[0])]
+    data_lines = [line for line in lines[1:] if not _is_markdown_separator(line)]
+
+    meaningful_col_indices = [
+        i for i, h in enumerate(headers)
+        if h and not _is_empty_or_noise_cell(h)
+    ]
+
+    out: list[str] = []
+    seen_lines: set[str] = set()
+
+    for line in data_lines:
+        cells = [_clean_table_cell(c) for c in _split_markdown_table_row(line)]
+        if not cells:
+            continue
+
+        parts: list[str] = []
+
+        for i in meaningful_col_indices:
+            if i >= len(cells):
+                continue
+            header = headers[i].strip()
+            value = cells[i].strip()
+            if _is_empty_or_noise_cell(value):
+                continue
+            parts.append(f"{header}: {value}" if header else value)
+
+        if not parts:
+            parts = [
+                c for c in cells
+                if c and not _is_empty_or_noise_cell(c)
+            ]
+
+        if parts:
+            line_text = " / ".join(parts).strip()
+            if line_text and line_text not in seen_lines:
+                seen_lines.add(line_text)
+                out.append(f"- {line_text}")
+
+    return "\n".join(out) if out else ""
+
+def _get_rag_content_from_row(r: dict) -> str:
+    """
+    RAG 결과 dict에서 LLM에게 전달할 본문을 선택합니다.
+
+    우선순위:
+    1. context_content
+    2. table chunk + table_markdown
+    3. content
+    4. raw_content
+    """
+    if not isinstance(r, dict):
+        return ""
+
+    context_content = str(r.get("context_content") or "").strip()
+    if context_content:
+        if "|" in context_content and _is_bad_markdown_table(context_content):
+            return _clean_bad_markdown_table(context_content)
+        return _strip_html(context_content)
+
+    chunk_type = str(r.get("chunk_type") or "").strip()
+    table_markdown = str(r.get("table_markdown") or "").strip()
+
+    if chunk_type == "table" and table_markdown:
+        if _is_bad_markdown_table(table_markdown):
+            return _clean_bad_markdown_table(table_markdown)
+        # 정상 표는 markdown 구조를 그대로 유지합니다.
+        return _strip_html(table_markdown)
+
+    for key in ("content", "raw_content"):
+        content = str(r.get(key) or "").strip()
+        if not content:
+            continue
+        if "|" in content and _is_bad_markdown_table(content):
+            return _clean_bad_markdown_table(content)
+        return _strip_html(content)
+
+    return ""
+
+
+def _table_priority(r: dict) -> tuple[int, int, int, int]:
+    """RAG context에서 table/neighbor chunk가 text chunk보다 먼저 들어가도록 정렬합니다."""
+    if not isinstance(r, dict):
+        return (9, 9, 9, 999999)
+    chunk_type = str(r.get("chunk_type") or "")
+    has_table = bool(str(r.get("table_markdown") or "").strip())
+    neighbor = bool(r.get("_neighbor_expanded"))
+    try:
+        idx = int(r.get("chunk_index") or 999999)
+    except (TypeError, ValueError):
+        idx = 999999
+    return (
+        0 if chunk_type == "table" or has_table else 1,
+        0 if neighbor else 1,
+        0 if _contains_table_value_hint(r) else 1,
+        idx,
+    )
+
+
+def _contains_table_value_hint(r: dict) -> bool:
+    """전기 표에서 값으로 의미 있는 토큰이 포함되어 있는지 간단히 확인합니다."""
+    text = " ".join(str(r.get(k) or "") for k in ("content", "raw_content", "table_markdown"))
+    if not text:
+        return False
+    hints = ("L1", "L2", "L3", "PE", "N", "중성선", "보호도체", "갈색", "흑색", "회색", "청색", "녹", "황")
+    return any(h in text for h in hints)
+
+def _rag_chunks_to_readable_markdown(chunks: list[dict], *, max_chunks: int = 8) -> str:
+    """RAG 청크 리스트 → LLM synthesis용 context.
+
+    - 정상 table_markdown은 markdown 표 구조를 보존
+    - 깨진 table은 의미 있는 텍스트 bullet로 fallback
+    - table/neighbor chunk를 먼저 배치하여 LLM이 실제 표 값을 볼 확률을 높임
+    """
     out_parts: list[str] = []
     n = 0
-    for r in chunks:
-        if not isinstance(r, dict): continue
-        content = _strip_html((r.get("content") or "").strip())
-        if not content: continue
+
+    sorted_chunks = sorted(
+        [r for r in chunks if isinstance(r, dict)],
+        key=_table_priority,
+    )
+
+    for r in sorted_chunks:
+        raw_table_markdown = str(r.get("table_markdown") or "").strip()
+        content = _get_rag_content_from_row(r)
+        if not content:
+            continue
+
         n += 1
-        if n > max_chunks: break
-        name = (r.get("doc_name") or f"시방 발췌 {n}").strip()
-        if len(name) > 100: name = name[:97] + "…"
-        inner = _spec_text_to_readable_markdown(content) if ("---" in content) else _lines_to_bullet_block(content)
-        out_parts.append(f"#### {name}\n\n{inner}")
-    if not out_parts: return "관련 시방 조항을 찾지 못했습니다."
+        if n > max_chunks:
+            break
+
+        name = _pretty_doc_name(
+            r.get("doc_name") or f"시방 발췌 {n}",
+            r.get("category") or "",
+        ).strip()
+        if len(name) > 100:
+            name = name[:97] + "…"
+
+        chunk_type = str(r.get("chunk_type") or "").strip()
+        table_tag = " · table" if chunk_type == "table" else ""
+        neighbor_tag = " · nearby" if r.get("_neighbor_expanded") else ""
+
+        if (
+            chunk_type == "table"
+            and raw_table_markdown
+            and not _is_bad_markdown_table(raw_table_markdown)
+        ):
+            inner = content
+        else:
+            inner = (
+                _spec_text_to_readable_markdown(content)
+                if ("---" in content)
+                else _lines_to_bullet_block(content)
+            )
+
+        out_parts.append(f"#### {name}{table_tag}{neighbor_tag}\n\n{inner}")
+
+    if not out_parts:
+        return "관련 시방 조항을 찾지 못했습니다."
+
     return "\n\n".join(out_parts)
+
 
 
 # ── AgentState 변환 ──────────────────────────────────────────────────────────
@@ -1030,7 +1353,45 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
 
         # ── query 결과 ────────────────────────────────────────────────────
         if agent == "query" and isinstance(result, list):
-            ch_list = [r for r in result if isinstance(r, dict) and (r.get("content") or "").strip()]
+            # ── [TABLE DEBUG] 청크 메타 로깅 ──────────────────────────────
+            n_table = n_text = n_neighbor = 0
+            for _r in result:
+                if not isinstance(_r, dict):
+                    continue
+                _ctype = _r.get("chunk_type") or "text"
+                _tlen  = len(_r.get("table_markdown") or "")
+                _is_nb = _r.get("_neighbor_expanded", False)
+                logger.info(
+                    "[TABLE DEBUG] chunk_idx=%-4s type=%-6s section=%-30s table_len=%-6s doc=%-30s neighbor=%s",
+                    _r.get("chunk_index"),
+                    _ctype,
+                    (_r.get("section_id") or "")[:30],
+                    _tlen,
+                    (_r.get("doc_name") or "")[:30],
+                    _is_nb,
+                )
+                if _ctype == "table":
+                    n_table += 1
+                    if _is_nb:
+                        n_neighbor += 1
+                else:
+                    n_text += 1
+            logger.info(
+                "[TABLE DEBUG] 집계: total=%d text=%d table=%d (neighbor_added=%d)",
+                len(result), n_text, n_table, n_neighbor,
+            )
+            # ─────────────────────────────────────────────────────────────
+            ch_list = [
+                r for r in result
+                if isinstance(r, dict)
+                and (
+                    str(r.get("content") or "").strip()
+                    or str(r.get("table_markdown") or "").strip()
+                    or str(r.get("raw_content") or "").strip()
+                    or str(r.get("context_content") or "").strip()
+                )
+            ]
+            ch_list = sorted(ch_list, key=_table_priority)
             if ch_list:
                 context_text = _rag_chunks_to_readable_markdown(ch_list)
                 answer_style = _detect_answer_style(user_request)
@@ -1202,7 +1563,7 @@ def _to_law_references(query_result: list[dict]) -> list[LawReference]:
             "chunk_id":        str(rid) if rid is not None else str(r.get("section_id") or r.get("chunk_index") or ""),
             "document_id":     str(r.get("document_id") or ""),
             "legal_reference": str(r.get("section_id") or r.get("doc_name") or ""),
-            "snippet":         str(r.get("content") or ""),
+            "snippet":         str(_get_rag_content_from_row(r) or ""),
             "score":           float(r.get("score") or 0.0),
             "source_type":     str(r.get("source") or "permanent"),
         }
@@ -1322,6 +1683,143 @@ async def _llm_map_unmapped(unmapped: list[str]) -> dict[str, str]:
     except Exception as exc:
         logging.warning("[ElectricNode] 2차 LLM 매핑 실패: %s", exc)
     return {}
+
+
+async def _expand_elec_table_neighbors(
+    workflow_results: list,
+    db: Any,
+    *,
+    window: int = 3,
+    max_added_per_block: int = 8,
+) -> list:
+    """
+    query agent 결과에서 표 참조 문구(표 N.N에 따른다 등)가 있는 text chunk의
+    인접 table chunk를 DB에서 자동으로 추가합니다.
+
+    - 수정 대상: query 결과 블록에 한정 (review/action 블록은 건드리지 않음)
+    - window: chunk_index ± N 범위 탐색
+    - max_added_per_block: 블록당 추가 table chunk 최대 개수
+
+    [수정 이력]
+    - document_id 컬럼이 DB에서 UUID 타입이므로 text()로 명시적 ::uuid 캐스트 사용.
+      asyncpg는 Python str을 VARCHAR($1::VARCHAR)로 바인딩하는데,
+      PostgreSQL은 uuid = varchar 비교를 암묵적으로 허용하지 않음.
+    - 첫 번째 쿼리 실패 시 트랜잭션이 aborted 상태가 되므로
+      예외 후 db.rollback()으로 세션을 정상 상태로 복구한 뒤 계속 진행.
+    """
+    from sqlalchemy import select as _sa_select, cast as _sa_cast
+    from sqlalchemy.dialects.postgresql import UUID as _PG_UUID
+    from backend.models.schema import DocumentChunk as _DC
+
+    expanded: list = []
+
+    for block in workflow_results:
+        if block.get("agent") != "query":
+            expanded.append(block)
+            continue
+
+        result = block.get("result")
+        if not isinstance(result, list):
+            expanded.append(block)
+            continue
+
+        existing_keys: set[tuple[str, str]] = {
+            (str(r.get("document_id") or ""), str(r.get("chunk_index") or ""))
+            for r in result
+            if isinstance(r, dict)
+        }
+
+        table_ref_chunks: list[dict] = []
+        for r in result:
+            if not isinstance(r, dict):
+                continue
+            if r.get("chunk_type") == "table":
+                continue
+            content_text = str(r.get("content") or r.get("raw_content") or "")
+            if not _HAS_TABLE_REF_RE.search(content_text):
+                continue
+            doc_id = str(r.get("document_id") or "")
+            try:
+                chunk_idx = int(r.get("chunk_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            if doc_id:
+                table_ref_chunks.append({"doc_id": doc_id, "chunk_idx": chunk_idx})
+
+        if not table_ref_chunks:
+            expanded.append(block)
+            continue
+
+        new_chunks: list[dict] = []
+        for ref in table_ref_chunks:
+            doc_id = ref["doc_id"]
+            base_idx = ref["chunk_idx"]
+            try:
+                # document_id 컬럼은 DB에서 UUID 타입이지만 ORM은 String으로 선언.
+                # asyncpg는 Python str을 VARCHAR($1::VARCHAR)로 바인딩하므로
+                # uuid = varchar 연산자가 없어 오류가 발생한다.
+                # cast()를 쓰면 CAST($1 AS UUID)가 생성되어 asyncpg와 호환된다.
+                stmt = (
+                    _sa_select(_DC)
+                    .where(_DC.document_id == _sa_cast(doc_id, _PG_UUID(as_uuid=False)))
+                    .where(_DC.chunk_index >= base_idx - window)
+                    .where(_DC.chunk_index <= base_idx + window)
+                    .where(_DC.chunk_type == "table")
+                )
+                rows = await db.execute(stmt)
+                neighbors = rows.scalars().all()
+            except Exception as exc:
+                logger.warning(
+                    "[ELEC TABLE EXPAND] DB 조회 실패 doc=%s idx=%s err=%s",
+                    doc_id, base_idx, exc,
+                )
+                # 트랜잭션 aborted 상태 복구 — 이후 쿼리가 InFailedSQLTransactionError 로
+                # 연쇄 실패하지 않도록 롤백 후 계속 진행.
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                continue
+
+            for nb in neighbors:
+                key = (str(nb.document_id), str(nb.chunk_index))
+                if key in existing_keys:
+                    continue
+                existing_keys.add(key)
+                tm = str(nb.table_markdown or "")
+                content_for_llm = tm if tm else str(nb.content or "")
+                new_chunks.append({
+                    "source": "permanent",
+                    "id": nb.id,
+                    "document_id": str(nb.document_id),
+                    "chunk_index": nb.chunk_index,
+                    "content": content_for_llm,
+                    "raw_content": str(nb.content or ""),
+                    "table_markdown": tm or None,
+                    "chunk_type": nb.chunk_type,
+                    "domain": nb.domain,
+                    "category": nb.category,
+                    "doc_name": nb.doc_name,
+                    "section_id": nb.section_id,
+                    "page_number": None,
+                    "_neighbor_expanded": True,
+                })
+                if len(new_chunks) >= max_added_per_block:
+                    break
+            if len(new_chunks) >= max_added_per_block:
+                break
+
+        if new_chunks:
+            logger.info(
+                "[ELEC TABLE EXPAND] table chunk %d개 추가 (table_ref 감지 %d개 청크)",
+                len(new_chunks),
+                len(table_ref_chunks),
+            )
+
+        new_result = list(result) + new_chunks
+        expanded.append({**block, "result": new_result})
+
+    return expanded
 
 
 def _make_fallback_call(message: str, has_drawing: bool = False, intent: str = "answer", active_ids: list[str] | None = None) -> dict:
