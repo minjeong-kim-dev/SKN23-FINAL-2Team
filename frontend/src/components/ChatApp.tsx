@@ -19,6 +19,7 @@ import ChatMessageRow from "./chat/ChatMessageRow";
 import { Header, TabBar, InputBar } from "./chat/ChatLayout";
 import { ViolationPane } from "./cad/ViolationReview";
 import { getDocumentApiHeaders, isAgentApiRegistered } from "../utils/documentApiAuth";
+import DogLoadingGame from "./chat/loading/DogLoadingGame";
 
 type View = "idle" | "sessions" | "chat";
 type TabId = "chat" | "violations";
@@ -1020,6 +1021,12 @@ export default function ChatApp() {
                   onSuggestQuery={(query) => void send(query)}
                 />
               ))}
+              {(reviewing || chatGenerating) && (
+                <DogLoadingGame
+                  active={reviewing || chatGenerating}
+                  title={reviewing ? "도면을 분석하는 중입니다..." : "답변을 생성하는 중입니다..."}
+                />
+              )}
               {reviewing && (
                 <div className="px-2" aria-live="polite">
                   <ChatStatusStrip agentName={agent} />
