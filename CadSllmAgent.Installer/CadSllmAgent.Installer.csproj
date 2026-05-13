@@ -13,4 +13,5 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
+  <!-- AutoCAD 신뢰 경로 등록은 Microsoft.Win32 네임스페이스 사용 (net10.0-windows 에 기본 포함) -->
 </Project>

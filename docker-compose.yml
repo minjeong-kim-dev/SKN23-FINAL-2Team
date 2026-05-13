@@ -92,8 +92,8 @@ services:
       # AI 모델 캐시 (볼륨 마운트와 일치)
       # 최초 기동 시 모델 자동 다운로드 → 이후 캐시 사용
       HF_HOME:              /app/models
-      # Langfuse 트레이싱 (선택 — langfuse 서비스 비활성화 시 빈 값 유지)
-      LANGFUSE_HOST:        ${LANGFUSE_HOST:-http://langfuse-server:3000}
+      # Langfuse 트레이싱 (backend 컨테이너에서는 Docker 내부 DNS 사용)
+      LANGFUSE_HOST:        ${BACKEND_LANGFUSE_HOST:-http://langfuse-server:3000}
       LANGFUSE_PUBLIC_KEY:  ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY:  ${LANGFUSE_SECRET_KEY:-}
       # AWS S3
