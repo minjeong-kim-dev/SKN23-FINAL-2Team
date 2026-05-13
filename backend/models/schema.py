@@ -202,6 +202,7 @@ class DocumentChunk(Base):
     section_id = Column(Text, nullable=True)
     chunk_type = Column(Text, nullable=True)
     search_vector = Column(TSVECTOR, nullable=True)
+    table_markdown = Column(Text, nullable=True)
     __table_args__ = (
         Index("idx_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
         Index("idx_document_chunks_section_trgm", "section_id", postgresql_using="gin", postgresql_ops={"section_id": "gin_trgm_ops"}),

@@ -18,7 +18,7 @@ import logging
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from backend.services.llm_service import generate_answer
-from backend.services.agents.fire.query_rag_engine import QueryRagEngine
+from backend.services.agents.fire.rag_engine import FireRagEngine
 
 =======
 import logging
@@ -46,12 +46,68 @@ async def call_query_agent(query: str) -> str:
 >>>>>>> Stashed changes
 
 class QueryAgent:
-    FIRE_DOMAINS = ("fire", "소방")  # 정보성 — 실제 검색은 QueryRagEngine이 담당
+    FIRE_DOMAINS = ("fire", "소방")
+    FINAL_LIMIT = 8
 
 <<<<<<< Updated upstream
     def __init__(self, db: AsyncSession):
         self.db  = db
-        self._rag = QueryRagEngine(db)
+        self._rag = FireRagEngine(db)
+
+    @staticmethod
+    def _normalize_limit(limit, default: int = FINAL_LIMIT) -> int:
+        try:
+            value = int(limit)
+            return max(1, min(value, 50))
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _fire_extra_queries(query: str) -> list[str]:
+        q = (query or "").lower()
+        extra: list[str] = []
+
+        def add_if(triggers: tuple[str, ...], anchors: list[str]) -> None:
+            if any(t.lower() in q for t in triggers):
+                extra.extend(anchors)
+
+        add_if(
+            ("스프링클러", "sprinkler", "헤드", "살수", "방수구역", "간격"),
+            ["스프링클러 헤드 설치 간격 살수반경 NFSC", "스프링클러 설비 배관 헤드 수량 배치 기준"],
+        )
+        add_if(
+            ("감지기", "detector", "화재감지", "연기", "열감지"),
+            ["감지기 설치 높이 감지 면적 설치 간격 NFSC", "자동화재탐지설비 감지기 기준"],
+        )
+        add_if(
+            ("소화전", "hydrant", "옥내소화전", "방수압", "방수량"),
+            ["옥내소화전 설치 기준 방수압력 방수량 이격거리 NFSC"],
+        )
+        add_if(
+            ("소화기", "extinguisher", "보행거리", "능력단위"),
+            ["소화기 설치 기준 보행거리 능력단위 소방시설법"],
+        )
+        add_if(
+            ("펌프", "pump", "가압송수", "토출", "양정"),
+            ["소방펌프 토출압력 양정 유량 기준 NFSC"],
+        )
+        add_if(
+            ("배관", "밸브", "플랜지", "관경", "구경", "압력배관"),
+            ["소방 배관 재질 구경 밸브 플랜지 KS KCS NFSC"],
+        )
+        add_if(
+            ("방화문", "방화구획", "내화", "제연", "연기"),
+            ["방화문 방화구획 제연설비 소방시설법 건축법 NFSC"],
+        )
+
+        extra.extend(["NFSC", "소방시설법 시행령 시행규칙", "화재안전기술기준 KCS KS"])
+        seen: set[str] = set()
+        deduped: list[str] = []
+        for item in extra:
+            if item and item not in seen:
+                seen.add(item)
+                deduped.append(item)
+        return deduped[:6]
 
     async def execute(
         self,
@@ -61,20 +117,44 @@ class QueryAgent:
         domain: str = "fire",
         limit: int = 5,
         permanent_category: str | None = None,
+        target_doc: str | None = None,
+        strict_target_doc: bool = False,
+        **kwargs,
     ) -> list[dict]:
         """
-        소방 법규(NFSC) / 시방서를 QueryRagEngine으로 검색합니다.
+        소방 법규(NFSC) / 시방서를 FireRagEngine으로 검색합니다.
 
         공개 API는 기존과 동일. 내부에서 멀티쿼리·domain 확장·reranker를 적용합니다.
         결과가 없으면 빈 리스트를 반환하며, 상위 레이어에서 안내 메시지를 출력합니다.
         """
+        query = (query or "").strip()
+        if not query:
+            logging.warning("[FireQueryAgent] 빈 query 입력")
+            return []
+
+        limit = self._normalize_limit(limit)
+        logging.info(
+            "[FireQueryAgent] query=%r domain=%s limit=%s target_doc=%r strict=%s category=%r ignored_kwargs=%s",
+            query[:120],
+            domain,
+            limit,
+            target_doc,
+            strict_target_doc,
+            permanent_category,
+            sorted(kwargs.keys()) if kwargs else [],
+        )
+
         return await self._rag.retrieve(
             main_query         = query,
             spec_guid          = spec_guid,
             org_id             = org_id,
             domain             = domain,
-            final_limit        = max(limit, 6),
+            extra_queries      = self._fire_extra_queries(query),
+            final_limit        = max(limit, self.FINAL_LIMIT),
+            include_default_queries = False,
             permanent_category = permanent_category,
+            target_doc         = target_doc,
+            strict_target_doc  = strict_target_doc,
         )
 =======
     @staticmethod
