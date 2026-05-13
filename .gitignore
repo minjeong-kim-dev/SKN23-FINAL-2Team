@@ -26,7 +26,7 @@ dist-ssr
 *.venv
 *venv
 *venv*
-
+.env.ec2
 .env
 scripts/tunnel.env
 skn23-2team-key.pem

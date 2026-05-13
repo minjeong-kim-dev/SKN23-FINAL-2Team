@@ -87,7 +87,9 @@ New-Item -ItemType Directory -Path $ContentsDir -Force | Out-Null
 Write-Host "[2/7] CadSllmAgent 빌드 (Release)..." -ForegroundColor Yellow
 $MSBuildPath = Get-MSBuildPath
 if ($MSBuildPath) {
-    & $MSBuildPath $PluginProject /p:Configuration=Release /p:Platform="Any CPU" /nologo /verbosity:quiet
+    # Platform="Any CPU" 명시 시 산출물이 bin\Any CPU\Release\ 로 들어가 PluginBuildDir 와 mismatch.
+    # Platform 미지정 시 default(AnyCPU) 사용하고 bin\Release\ 에 산출 → 스크립트 하단 경로와 일치.
+    & $MSBuildPath $PluginProject /p:Configuration=Release /nologo /verbosity:quiet
 }
 else {
     Write-Host "  ⚠️ MSBuild.exe를 찾지 못해 dotnet build로 시도합니다." -ForegroundColor Yellow
