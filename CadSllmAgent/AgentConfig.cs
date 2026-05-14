@@ -10,9 +10,18 @@ namespace CadSllmAgent
 {
     public static class AgentConfig
     {
-        // ─── EC2 운영 환경 고정 ─────────────────────────────────────────────
-        // DEBUG/Release 분기 제거 — 빌드 설정 의존성 없이 항상 EC2 사용.
-        // 로컬 개발 시 일시적으로 127.0.0.1 로 바꾸려면 이 파일만 수정하면 됨.
+#if DEBUG
+        // ─── 로컬 개발 환경 ────────────────────────────────────────────────
+        /// <summary>FastAPI 백엔드 REST 기본 주소</summary>
+        public const string BackendBaseUrl = "http://127.0.0.1:8000";
+
+        /// <summary>WebSocket 연결 URI (cad 그룹)</summary>
+        public const string WebSocketUri = "ws://127.0.0.1:8000/ws/cad";
+
+        /// <summary>React 프론트엔드 URL</summary>
+        public const string FrontendBaseUrl = "http://localhost:5173/";
+#else
+        // ─── EC2 운영 환경 ────────────────────────────────────────────────
         /// <summary>FastAPI 백엔드 REST 기본 주소</summary>
         public const string BackendBaseUrl = "http://15.164.110.240:8000";
 
@@ -21,6 +30,7 @@ namespace CadSllmAgent
 
         /// <summary>React 프론트엔드 URL</summary>
         public const string FrontendBaseUrl = "http://15.164.110.240:5173/";
+#endif
 
         public const string LocalFrontendBaseUrl = "http://localhost:5173/";
         public const bool PreferLocalFrontendWhenAvailable = true;

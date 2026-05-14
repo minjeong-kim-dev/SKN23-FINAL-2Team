@@ -18,7 +18,6 @@ networks:
 
 volumes:
   pgdata:
-  langfuse-pgdata:
   redis_data:
   model_cache:      # BGE-M3 + Qwen3-Reranker HF 캐시 — scripts/download_models.py 로 사전 다운로드
 
@@ -92,10 +91,6 @@ services:
       # AI 모델 캐시 (볼륨 마운트와 일치)
       # 최초 기동 시 모델 자동 다운로드 → 이후 캐시 사용
       HF_HOME:              /app/models
-      # Langfuse 트레이싱 (backend 컨테이너에서는 Docker 내부 DNS 사용)
-      LANGFUSE_HOST:        ${BACKEND_LANGFUSE_HOST:-http://langfuse-server:3000}
-      LANGFUSE_PUBLIC_KEY:  ${LANGFUSE_PUBLIC_KEY:-}
-      LANGFUSE_SECRET_KEY:  ${LANGFUSE_SECRET_KEY:-}
       # AWS S3
       AWS_ACCESS_KEY_ID:     ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
@@ -128,60 +123,3 @@ services:
       - "5173:5173"
     environment:
       VITE_API_BASE_URL: "http://15.164.110.240:8000"
-
-  # ── 5. Langfuse 전용 Postgres ─────────────────────────────────────────────
-  # Langfuse 불필요 시 이 서비스와 langfuse-server/worker를 주석 처리
-  langfuse-db:
-    image: postgres:16-alpine
-    container_name: langfuse_db_container
-    restart: unless-stopped
-    networks: [backend_net]
-    environment:
-      POSTGRES_USER:     langfuse
-      POSTGRES_PASSWORD: ${LANGFUSE_DB_PASSWORD}
-      POSTGRES_DB:       langfuse
-    volumes:
-      - langfuse-pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U langfuse -d langfuse"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-      start_period: 20s
-
-  # ── 5. Langfuse Web + API (v2) ───────────────────────────────────────────
-  langfuse-server:
-    image: langfuse/langfuse:2
-    container_name: langfuse_server
-    restart: unless-stopped
-    networks: [backend_net]
-    depends_on:
-      langfuse-db:
-        condition: service_healthy
-    ports:
-      - "127.0.0.1:3000:3000"   # EC2: localhost만 접근. 외부 접근 시 nginx로 reverse proxy
-    environment:
-      DATABASE_URL:     postgresql://langfuse:${LANGFUSE_DB_PASSWORD}@langfuse-db:5432/langfuse
-      NEXTAUTH_URL:     ${NEXTAUTH_URL:-http://localhost:3000}
-      NEXTAUTH_SECRET:  ${NEXTAUTH_SECRET}
-      SALT:             ${SALT}
-      ENCRYPTION_KEY:   ${ENCRYPTION_KEY}
-      TELEMETRY_ENABLED: "false"
-      HOSTNAME:         0.0.0.0
-
-  # ── 6. Langfuse 비동기 워커 ──────────────────────────────────────────────
-  langfuse-worker:
-    image: langfuse/langfuse-worker:2
-    container_name: langfuse_worker
-    restart: unless-stopped
-    networks: [backend_net]
-    depends_on:
-      langfuse-db:
-        condition: service_healthy
-      langfuse-server:
-        condition: service_started
-    environment:
-      DATABASE_URL:    postgresql://langfuse:${LANGFUSE_DB_PASSWORD}@langfuse-db:5432/langfuse
-      SALT:            ${SALT}
-      ENCRYPTION_KEY:  ${ENCRYPTION_KEY}
-      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
