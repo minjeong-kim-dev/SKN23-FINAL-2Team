@@ -178,11 +178,12 @@ export default function ChatApp() {
     if (view !== "chat" || activeTab !== "chat") return;
     const el = chatScrollRef.current;
     if (!el) return;
+    el.scrollTop = el.scrollHeight;
     const t = requestAnimationFrame(() => {
       el.scrollTop = el.scrollHeight;
     });
     return () => cancelAnimationFrame(t);
-  }, [view, activeTab, chat, reviewing, progressLine]);
+  }, [view, activeTab, chat, reviewing, chatGenerating, progressLine]);
 
   // 분석 중 마침표 애니메이션 로직
   useEffect(() => {
@@ -998,7 +999,7 @@ export default function ChatApp() {
           />
           <div ref={chatScrollRef} className="flex-1 overflow-y-auto min-h-0 relative">
             {/* CHAT TAB */}
-            <div className={`flex flex-col gap-4 px-3.5 py-5 max-w-3xl w-full mx-auto ${activeTab !== "chat" ? "hidden" : ""}`}>
+            <div className={`flex w-full flex-col gap-4 px-3.5 py-5 ${activeTab !== "chat" ? "hidden" : ""}`}>
               {pendingFixCount > 0 && (
                 <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 space-y-3 shadow-lg shadow-blue-500/5">
                   <p className="text-sm text-blue-200">
@@ -1021,16 +1022,16 @@ export default function ChatApp() {
                   onSuggestQuery={(query) => void send(query)}
                 />
               ))}
-              {(reviewing || chatGenerating) && (
-                <DogLoadingGame
-                  active={reviewing || chatGenerating}
-                  title={reviewing ? "도면을 분석하는 중입니다..." : "답변을 생성하는 중입니다..."}
-                />
-              )}
               {reviewing && (
                 <div className="px-2" aria-live="polite">
                   <ChatStatusStrip agentName={agent} />
                 </div>
+              )}
+              {reviewing && (
+                <DogLoadingGame
+                  active={reviewing}
+                  title="도면을 분석하는 중입니다..."
+                />
               )}
               {domainMismatch && (
                 <div className="rounded-xl border border-yellow-500/40 bg-yellow-500/10 p-4 space-y-3 shadow-lg shadow-yellow-500/5">

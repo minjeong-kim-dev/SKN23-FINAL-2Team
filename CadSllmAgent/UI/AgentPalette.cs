@@ -21,10 +21,12 @@ namespace CadSllmAgent.UI
         static WebView2?   _webView = null;
         static bool        _isOn    = false;
         static string      _lastAgent = "";   // 마지막으로 열린 에이전트 ID
-        const int FixedPaletteWidth = 490;
+        static string?     _resolvedFrontendBaseUrl = null;
+        const int MinimumPaletteWidth = 490;
+        const int DefaultPaletteWidth = MinimumPaletteWidth;
         const int DefaultPaletteHeight = 800;
         const int MinimumPaletteHeight = 600;
-        static System.Windows.Forms.Timer? _fixedSizeTimer = null;
+        static System.Windows.Forms.Timer? _minimumWidthTimer = null;
 
         // ── 공개 메서드 ───────────────────────────────────────────────
 
@@ -96,8 +98,8 @@ namespace CadSllmAgent.UI
                                      PaletteSetStyles.ShowCloseButton;
                     _ps.DockEnabled = DockSides.Left | DockSides.Right;
                     _ps.Dock        = DockSides.Right;
-                    _ps.Size        = new System.Drawing.Size(FixedPaletteWidth, DefaultPaletteHeight);
-                    _ps.MinimumSize = new System.Drawing.Size(FixedPaletteWidth, MinimumPaletteHeight);
+                    _ps.Size        = new System.Drawing.Size(DefaultPaletteWidth, DefaultPaletteHeight);
+                    _ps.MinimumSize = new System.Drawing.Size(MinimumPaletteWidth, MinimumPaletteHeight);
 
                     _ps.StateChanged += (s, e) =>
                     {
@@ -108,13 +110,15 @@ namespace CadSllmAgent.UI
                     _webView = new WebView2();
                     SafeTaskDispatcher.CaptureUiDispatcher(_webView.Dispatcher);
 
-                    _webView.CoreWebView2InitializationCompleted += (s, e) =>
+                    _webView.CoreWebView2InitializationCompleted += async (s, e) =>
                     {
                         if (!e.IsSuccess)
                         {
                             Log($"[WebView2 초기화 실패]: {e.InitializationException?.Message}");
                             return;
                         }
+
+                        await ClearWebViewFrontendCacheAsync();
 
                         // React → C# 메시지 수신 (REACT_READY 등)
                         _webView.CoreWebView2.WebMessageReceived += (sender, args) =>
@@ -184,8 +188,7 @@ namespace CadSllmAgent.UI
                             }
                         };
 
-                        _webView.Source = new Uri(AgentConfig.FrontendBaseUrl);
-                        Log($"[CAD-Agent] WebView2 Navigate → {AgentConfig.FrontendBaseUrl}");
+                        await NavigateFrontendAsync();
 
                         // 테마 동기화. 에이전트 전환(OPEN_AGENT)은 REACT_READY 수신 후 전송.
                         _webView.NavigationCompleted += (sender, args) =>
@@ -211,8 +214,8 @@ namespace CadSllmAgent.UI
 
                 _ps.Visible = true;
                 _ps.Dock    = DockSides.Right;
-                EnforceFixedPaletteWidth();
-                StartFixedSizeGuard();
+                SetPaletteWidth(DefaultPaletteWidth);
+                StartMinimumWidthGuard();
 
                 if (_webView != null && _webView.CoreWebView2 == null)
                     _ = InitWebViewAsync();
@@ -228,43 +231,56 @@ namespace CadSllmAgent.UI
         private static void ClosePalette()
         {
             if (_ps != null) _ps.Visible = false;
-            StopFixedSizeGuard();
+            StopMinimumWidthGuard();
             SetOff();
         }
 
-        private static void EnforceFixedPaletteWidth()
+        private static void SetPaletteWidth(int width)
         {
             if (_ps == null) return;
-            var current = _ps.Size;
-            if (current.Width == FixedPaletteWidth) return;
 
+            var current = _ps.Size;
             int height = Math.Max(current.Height, MinimumPaletteHeight);
-            _ps.Size = new System.Drawing.Size(FixedPaletteWidth, height);
+            _ps.Size = new System.Drawing.Size(width, height);
         }
 
-        private static void StartFixedSizeGuard()
+        private static void EnforceMinimumPaletteWidth()
         {
-            if (_fixedSizeTimer != null) return;
+            if (_ps == null) return;
 
-            _fixedSizeTimer = new System.Windows.Forms.Timer { Interval = 250 };
-            _fixedSizeTimer.Tick += (s, e) =>
+            var current = _ps.Size;
+            int width = Math.Max(current.Width, MinimumPaletteWidth);
+            int height = Math.Max(current.Height, MinimumPaletteHeight);
+
+            if (current.Width == width && current.Height == height) return;
+            _ps.Size = new System.Drawing.Size(width, height);
+        }
+
+        private static void StartMinimumWidthGuard()
+        {
+            if (_minimumWidthTimer != null) return;
+
+            _minimumWidthTimer = new System.Windows.Forms.Timer { Interval = 150 };
+            _minimumWidthTimer.Tick += (s, e) =>
             {
                 if (_ps == null || !_ps.Visible)
                 {
-                    StopFixedSizeGuard();
+                    StopMinimumWidthGuard();
                     return;
                 }
-                EnforceFixedPaletteWidth();
+
+                EnforceMinimumPaletteWidth();
             };
-            _fixedSizeTimer.Start();
+            _minimumWidthTimer.Start();
         }
 
-        private static void StopFixedSizeGuard()
+        private static void StopMinimumWidthGuard()
         {
-            if (_fixedSizeTimer == null) return;
-            _fixedSizeTimer.Stop();
-            _fixedSizeTimer.Dispose();
-            _fixedSizeTimer = null;
+            if (_minimumWidthTimer == null) return;
+
+            _minimumWidthTimer.Stop();
+            _minimumWidthTimer.Dispose();
+            _minimumWidthTimer = null;
         }
 
         // ── 상태 동기화 ───────────────────────────────────────────────
@@ -340,6 +356,77 @@ namespace CadSllmAgent.UI
             return "untitled.dwg";
         }
 
+        private static async Task<string> ResolveFrontendBaseUrlAsync()
+        {
+            if (_resolvedFrontendBaseUrl == AgentConfig.LocalFrontendBaseUrl)
+                return _resolvedFrontendBaseUrl;
+
+            if (AgentConfig.PreferLocalFrontendWhenAvailable &&
+                await IsFrontendReachableAsync(AgentConfig.LocalFrontendBaseUrl))
+            {
+                _resolvedFrontendBaseUrl = AgentConfig.LocalFrontendBaseUrl;
+                return _resolvedFrontendBaseUrl;
+            }
+
+            return AgentConfig.FrontendBaseUrl;
+        }
+
+        private static async Task<bool> IsFrontendReachableAsync(string url)
+        {
+            try
+            {
+                using var client = new System.Net.Http.HttpClient
+                {
+                    Timeout = TimeSpan.FromMilliseconds(700)
+                };
+                using var response = await client.GetAsync(url);
+                return response.IsSuccessStatusCode;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static Uri GetFrontendUri(string baseUrl)
+        {
+            string separator = baseUrl.Contains("?") ? "&" : "?";
+            string token = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString();
+            return new Uri($"{baseUrl}{separator}cad=1&v={token}");
+        }
+
+        private static async Task NavigateFrontendAsync()
+        {
+            if (_webView == null) return;
+
+            string baseUrl = await ResolveFrontendBaseUrlAsync();
+            Uri uri = GetFrontendUri(baseUrl);
+            if (_webView.CoreWebView2 != null)
+                _webView.CoreWebView2.Navigate(uri.ToString());
+            else
+                _webView.Source = uri;
+
+            Log($"[CAD-Agent] WebView2 Navigate -> {uri}");
+        }
+
+        private static async Task ClearWebViewFrontendCacheAsync()
+        {
+            try
+            {
+                var profile = _webView?.CoreWebView2?.Profile;
+                if (profile == null) return;
+
+                var kinds = CoreWebView2BrowsingDataKinds.DiskCache |
+                            CoreWebView2BrowsingDataKinds.CacheStorage |
+                            CoreWebView2BrowsingDataKinds.ServiceWorkers;
+                await profile.ClearBrowsingDataAsync(kinds);
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[WebView2 cache clear failed]: {ex.Message}");
+            }
+        }
+
         private static async Task InitWebViewAsync()
         {
             try
@@ -347,7 +434,7 @@ namespace CadSllmAgent.UI
                 string folder = Path.Combine(Path.GetTempPath(), "CadSllmAgent_WebView2");
                 var env = await CoreWebView2Environment.CreateAsync(null, folder, null);
                 await _webView!.EnsureCoreWebView2Async(env);
-                _webView.Source = new Uri(AgentConfig.FrontendBaseUrl);
+                await NavigateFrontendAsync();
             }
             catch (System.Exception ex)
             {
