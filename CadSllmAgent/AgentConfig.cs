@@ -22,6 +22,9 @@ namespace CadSllmAgent
         /// <summary>React 프론트엔드 URL</summary>
         public const string FrontendBaseUrl = "http://15.164.110.240:5173/";
 
+        public const string LocalFrontendBaseUrl = "http://localhost:5173/";
+        public const bool PreferLocalFrontendWhenAvailable = true;
+
         /// <summary>도면 HTTP 전송 시 청크당 엔티티 최대 수</summary>
         public const int ExtractionEntityChunkSize = 800;
 
