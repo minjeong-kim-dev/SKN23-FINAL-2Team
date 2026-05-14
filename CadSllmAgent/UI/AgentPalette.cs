@@ -22,6 +22,7 @@ namespace CadSllmAgent.UI
         static bool        _isOn    = false;
         static string      _lastAgent = "";   // 마지막으로 열린 에이전트 ID
         static string?     _resolvedFrontendBaseUrl = null;
+        static System.Drawing.Size? _lastPaletteSize = null;
         const int MinimumPaletteWidth = 490;
         const int DefaultPaletteWidth = MinimumPaletteWidth;
         const int DefaultPaletteHeight = 800;
@@ -41,8 +42,10 @@ namespace CadSllmAgent.UI
 
             _lastAgent = agentId;
 
-            if (!_isOn)
+            if (!IsPaletteVisible())
                 OpenPalette();
+            else
+                SetOn();
 
             // React에 에이전트 전환 + 현재 DWG 파일명 전달
             string dwgName = GetCurrentDwgName();
@@ -62,7 +65,12 @@ namespace CadSllmAgent.UI
         {
             if (DispatchIfNeeded(Show)) return;
 
-            if (_isOn) return;
+            if (IsPaletteVisible())
+            {
+                SetOn();
+                return;
+            }
+
             OpenPalette();
         }
 
@@ -71,7 +79,7 @@ namespace CadSllmAgent.UI
         {
             if (DispatchIfNeeded(Toggle)) return;
 
-            if (_isOn) ClosePalette();
+            if (IsPaletteVisible()) ClosePalette();
             else
             {
                 OpenPalette();
@@ -103,8 +111,19 @@ namespace CadSllmAgent.UI
 
                     _ps.StateChanged += (s, e) =>
                     {
-                        if (_ps != null && !_ps.Visible)
+                        if (_ps == null) return;
+
+                        if (_ps.Visible)
+                        {
+                            SetOn();
+                            StartMinimumWidthGuard();
+                        }
+                        else
+                        {
+                            RememberPaletteSize();
+                            StopMinimumWidthGuard();
                             SetOff();
+                        }
                     };
 
                     _webView = new WebView2();
@@ -212,9 +231,9 @@ namespace CadSllmAgent.UI
                     _ps.Add(" ", host);
                 }
 
+                RestorePaletteSize();
                 _ps.Visible = true;
-                _ps.Dock    = DockSides.Right;
-                SetPaletteWidth(DefaultPaletteWidth);
+                EnforceMinimumPaletteWidth();
                 StartMinimumWidthGuard();
 
                 if (_webView != null && _webView.CoreWebView2 == null)
@@ -230,18 +249,44 @@ namespace CadSllmAgent.UI
 
         private static void ClosePalette()
         {
+            RememberPaletteSize();
             if (_ps != null) _ps.Visible = false;
             StopMinimumWidthGuard();
             SetOff();
         }
 
-        private static void SetPaletteWidth(int width)
+        private static bool IsPaletteVisible()
+        {
+            try
+            {
+                return _ps?.Visible == true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void RememberPaletteSize()
         {
             if (_ps == null) return;
 
             var current = _ps.Size;
-            int height = Math.Max(current.Height, MinimumPaletteHeight);
-            _ps.Size = new System.Drawing.Size(width, height);
+            if (current.Width <= 0 || current.Height <= 0) return;
+
+            _lastPaletteSize = new System.Drawing.Size(
+                Math.Max(current.Width, MinimumPaletteWidth),
+                Math.Max(current.Height, MinimumPaletteHeight));
+        }
+
+        private static void RestorePaletteSize()
+        {
+            if (_ps == null || !_lastPaletteSize.HasValue) return;
+
+            var size = _lastPaletteSize.Value;
+            _ps.Size = new System.Drawing.Size(
+                Math.Max(size.Width, MinimumPaletteWidth),
+                Math.Max(size.Height, MinimumPaletteHeight));
         }
 
         private static void EnforceMinimumPaletteWidth()
@@ -252,8 +297,14 @@ namespace CadSllmAgent.UI
             int width = Math.Max(current.Width, MinimumPaletteWidth);
             int height = Math.Max(current.Height, MinimumPaletteHeight);
 
-            if (current.Width == width && current.Height == height) return;
+            if (current.Width == width && current.Height == height)
+            {
+                RememberPaletteSize();
+                return;
+            }
+
             _ps.Size = new System.Drawing.Size(width, height);
+            RememberPaletteSize();
         }
 
         private static void StartMinimumWidthGuard()
