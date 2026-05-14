@@ -76,8 +76,8 @@ async def _run_migrations():
             "DELETE FROM devices WHERE machine_id LIKE 'browser-%'",
             """
             INSERT INTO organizations (id, company_name, admin_email, password_hash, plan, max_seats, is_active)
-            VALUES ('00000000-0000-0000-0000-000000000001', 'skn23', 'admin@skn23.local', '', 'pro', 10, true)
-            ON CONFLICT (id) DO UPDATE SET company_name = EXCLUDED.company_name, plan = 'pro', max_seats = 10
+            VALUES ('00000000-0000-0000-0000-000000000001', 'skn23', 'admin@skn23.local', '', 'Pro', 10, true)
+            ON CONFLICT (id) DO UPDATE SET company_name = EXCLUDED.company_name, plan = 'Pro', max_seats = 10
             """,
             """
             INSERT INTO licenses (id, org_id, api_key, status)
