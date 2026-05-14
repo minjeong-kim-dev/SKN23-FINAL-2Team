@@ -1,14 +1,29 @@
-// DogLoadingGame.tsx
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { KeyboardEvent } from "react";
+import type { KeyboardEvent, RefObject } from "react";
+import { ChevronDown, ChevronUp, Volume2, VolumeX } from "lucide-react";
 import dogRunSrc from "../../../assets/sprites/run.png";
 import dogDieSrc from "../../../assets/sprites/die.png";
 import jumpSoundSrc from "../../../assets/sprites/jump.mp3";
+import boneSoundSrc from "../../../assets/sprites/bone.mp3";
 
 type DogLoadingGameProps = {
   active: boolean;
   title?: string;
   subtitle?: string;
+};
+
+type Obstacle = {
+  x: number;
+  height: number;
+  width: number;
+};
+
+type Bone = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  collected: boolean;
 };
 
 const DEFAULT_GAME_WIDTH = 400;
@@ -23,22 +38,15 @@ const DOG_GROUND_OFFSET = -7;
 
 const SPRITE_FRAME_WIDTH = 32;
 const SPRITE_FRAME_HEIGHT = 32;
-
 const RUN_FRAME_COUNT = 4;
 const DIE_FRAME_COUNT = 2;
 
 const OBSTACLE_WIDTH = 24;
 
-type Obstacle = {
-  x: number;
-  height: number;
-  width: number;
-};
-
 export default function DogLoadingGame({
   active,
   title = "도면을 분석하는 중입니다...",
-  subtitle = "Space를 짧게 또는 길게 눌러 점프 높이를 조절할 수 있습니다.",
+  subtitle = "Space로 점프하고 뼈다귀를 먹어 점수를 얻을 수 있습니다.",
 }: DogLoadingGameProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -46,54 +54,51 @@ export default function DogLoadingGame({
   const runImageRef = useRef<HTMLImageElement | null>(null);
   const dieImageRef = useRef<HTMLImageElement | null>(null);
   const jumpAudioRef = useRef<HTMLAudioElement | null>(null);
+  const boneAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const frameRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
-  const lastTimeRef = useRef<number>(0);
+  const lastTimeRef = useRef(0);
 
   const [gameWidth, setGameWidth] = useState(DEFAULT_GAME_WIDTH);
+  const [score, setScore] = useState(0);
+  const [gameOver, setGameOver] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
 
+  const gameWidthRef = useRef(DEFAULT_GAME_WIDTH);
   const dogYRef = useRef(GROUND_Y - DOG_RENDER_HEIGHT - DOG_GROUND_OFFSET);
   const velocityYRef = useRef(0);
   const isJumpingRef = useRef(false);
-
-  const obstaclesRef = useRef<Obstacle[]>([
-    {
-      x: DEFAULT_GAME_WIDTH + 120,
-      height: 42,
-      width: OBSTACLE_WIDTH,
-    },
-  ]);
-
-  const speedRef = useRef(300);
-  const scoreRef = useRef(0);
-
-  const jumpChargeRef = useRef(0);
-  const jumpPressedRef = useRef(false);
-
-  const [score, setScore] = useState(0);
-  const [gameOver, setGameOver] = useState(false);
+  const soundEnabledRef = useRef(true);
   const gameOverRef = useRef(false);
 
-  const gameWidthRef = useRef(DEFAULT_GAME_WIDTH);
+  const obstaclesRef = useRef<Obstacle[]>([
+    { x: DEFAULT_GAME_WIDTH + 120, height: 42, width: OBSTACLE_WIDTH },
+  ]);
+  const bonesRef = useRef<Bone[]>([]);
+  const speedRef = useRef(300);
+  const scoreRef = useRef(0);
 
   const getDogGroundY = () => GROUND_Y - DOG_RENDER_HEIGHT - DOG_GROUND_OFFSET;
 
   const makeObstacles = useCallback((startX: number): Obstacle[] => {
-    const pattern = Math.random();
+    const height = Math.random() > 0.5 ? 42 : 54;
+    return [{ x: startX, height, width: OBSTACLE_WIDTH }];
+  }, []);
 
-    if (pattern > 0.72) {
-      return [
-        { x: startX, height: 42, width: OBSTACLE_WIDTH },
-        { x: startX + 54, height: 42, width: OBSTACLE_WIDTH },
-      ];
-    }
+  const makeBones = useCallback((startX: number): Bone[] => {
+    if (Math.random() < 0.45) return [];
 
-    if (pattern > 0.42) {
-      return [{ x: startX, height: 68, width: OBSTACLE_WIDTH }];
-    }
-
-    return [{ x: startX, height: 42, width: OBSTACLE_WIDTH }];
+    return [
+      {
+        x: startX + 70 + Math.random() * 80,
+        y: GROUND_Y - 86,
+        width: 28,
+        height: 16,
+        collected: false,
+      },
+    ];
   }, []);
 
   const resetGame = useCallback(() => {
@@ -101,29 +106,28 @@ export default function DogLoadingGame({
     velocityYRef.current = 0;
     isJumpingRef.current = false;
 
-    obstaclesRef.current = makeObstacles(gameWidthRef.current + 120);
+    const startX = gameWidthRef.current + 120;
+    obstaclesRef.current = makeObstacles(startX);
+    bonesRef.current = makeBones(startX);
 
     speedRef.current = 300;
     scoreRef.current = 0;
 
-    jumpChargeRef.current = 0;
-    jumpPressedRef.current = false;
-
     setScore(0);
     setGameOver(false);
     gameOverRef.current = false;
-  }, [makeObstacles]);
+  }, [makeObstacles, makeBones]);
 
-  const playJumpSound = () => {
-    const audio = jumpAudioRef.current;
-    if (!audio) return;
+  const playSound = (audioRef: RefObject<HTMLAudioElement | null>) => {
+    const audio = audioRef.current;
+    if (!audio || !soundEnabledRef.current) return;
 
     audio.currentTime = 0;
     audio.play().catch(() => {});
   };
 
   const jump = useCallback(() => {
-    if (!active) return;
+    if (!active || collapsed) return;
 
     if (gameOverRef.current) {
       resetGame();
@@ -131,35 +135,11 @@ export default function DogLoadingGame({
     }
 
     if (!isJumpingRef.current) {
-      const charge = Math.min(jumpChargeRef.current, 1);
-
-      const jumpPower = -390 - charge * 310;
-
-      velocityYRef.current = jumpPower;
+      velocityYRef.current = -520;
       isJumpingRef.current = true;
-
-      playJumpSound();
+      playSound(jumpAudioRef);
     }
-
-    jumpChargeRef.current = 0;
-  }, [active, resetGame]);
-
-  const drawFallbackDog = (
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    isDown: boolean
-  ) => {
-    ctx.save();
-    ctx.fillStyle = isDown ? "#8b7355" : "#b08954";
-    ctx.fillRect(x + 12, y + 28, 38, 22);
-    ctx.fillRect(x + 40, y + 18, 18, 18);
-    ctx.fillRect(x + 8, y + 46, 10, 14);
-    ctx.fillRect(x + 38, y + 46, 10, 14);
-    ctx.fillStyle = "#d6b476";
-    ctx.fillRect(x + 46, y + 22, 4, 4);
-    ctx.restore();
-  };
+  }, [active, collapsed, resetGame]);
 
   const drawDog = (
     ctx: CanvasRenderingContext2D,
@@ -171,10 +151,7 @@ export default function DogLoadingGame({
 
     if (gameOverRef.current) {
       const image = dieImageRef.current;
-      if (!image || !image.complete || image.naturalWidth === 0) {
-        drawFallbackDog(ctx, x, y, true);
-        return;
-      }
+      if (!image || !image.complete || image.naturalWidth === 0) return;
 
       const frame = Math.floor(time / 180) % DIE_FRAME_COUNT;
 
@@ -189,15 +166,11 @@ export default function DogLoadingGame({
         DOG_RENDER_WIDTH,
         DOG_RENDER_HEIGHT
       );
-
       return;
     }
 
     const image = runImageRef.current;
-    if (!image || !image.complete || image.naturalWidth === 0) {
-      drawFallbackDog(ctx, x, y, false);
-      return;
-    }
+    if (!image || !image.complete || image.naturalWidth === 0) return;
 
     const frame = Math.floor(time / 90) % RUN_FRAME_COUNT;
 
@@ -223,18 +196,30 @@ export default function DogLoadingGame({
 
     ctx.save();
     ctx.fillStyle = "#9ca3af";
+    ctx.fillRect(x + 8, y, 8, height);
+    ctx.fillRect(x + 4, y + 10, 16, 8);
+    ctx.fillRect(x + 2, y + 20, 5, 12);
+    ctx.fillRect(x + 17, y + 20, 5, 12);
+    ctx.fillRect(x + 5, y + height - 5, 14, 5);
+    ctx.restore();
+  };
 
-    if (height >= 60) {
-      ctx.fillRect(x + 8, y, 8, height);
-      ctx.fillRect(x + 2, y + 12, 20, 10);
-      ctx.fillRect(x + 5, y + height - 6, 14, 6);
-    } else {
-      ctx.fillRect(x + 8, y, 8, height);
-      ctx.fillRect(x + 4, y + 10, 16, 8);
-      ctx.fillRect(x + 2, y + 20, 5, 12);
-      ctx.fillRect(x + 17, y + 20, 5, 12);
-      ctx.fillRect(x + 5, y + height - 5, 14, 5);
-    }
+  const drawBone = (ctx: CanvasRenderingContext2D, bone: Bone) => {
+    if (bone.collected) return;
+
+    const { x, y } = bone;
+
+    ctx.save();
+    ctx.fillStyle = "#f8fafc";
+
+    ctx.fillRect(x + 7, y + 6, 14, 5);
+
+    ctx.beginPath();
+    ctx.arc(x + 5, y + 5, 4, 0, Math.PI * 2);
+    ctx.arc(x + 5, y + 13, 4, 0, Math.PI * 2);
+    ctx.arc(x + 23, y + 5, 4, 0, Math.PI * 2);
+    ctx.arc(x + 23, y + 13, 4, 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.restore();
   };
@@ -259,7 +244,6 @@ export default function DogLoadingGame({
     width: number
   ) => {
     ctx.save();
-
     ctx.strokeStyle = "rgba(209, 213, 219, 0.75)";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -277,24 +261,54 @@ export default function DogLoadingGame({
     ctx.restore();
   };
 
-  const checkCollision = () => {
-    const dogLeft = DOG_X + 18;
-    const dogRight = DOG_X + DOG_RENDER_WIDTH - 12;
-    const dogTop = dogYRef.current + 20;
-    const dogBottom = dogYRef.current + DOG_RENDER_HEIGHT - 8;
+  const getDogHitBox = () => ({
+    left: DOG_X + 18,
+    right: DOG_X + DOG_RENDER_WIDTH - 12,
+    top: dogYRef.current + 20,
+    bottom: dogYRef.current + DOG_RENDER_HEIGHT - 8,
+  });
+
+  const checkObstacleCollision = () => {
+    const dog = getDogHitBox();
 
     return obstaclesRef.current.some((obstacle) => {
-      const obstacleLeft = obstacle.x;
-      const obstacleRight = obstacle.x + obstacle.width;
-      const obstacleTop = GROUND_Y - obstacle.height;
-      const obstacleBottom = GROUND_Y;
+      const left = obstacle.x;
+      const right = obstacle.x + obstacle.width;
+      const top = GROUND_Y - obstacle.height;
+      const bottom = GROUND_Y;
 
       return (
-        dogRight > obstacleLeft &&
-        dogLeft < obstacleRight &&
-        dogBottom > obstacleTop &&
-        dogTop < obstacleBottom
+        dog.right > left &&
+        dog.left < right &&
+        dog.bottom > top &&
+        dog.top < bottom
       );
+    });
+  };
+
+  const checkBoneCollection = () => {
+    const dog = getDogHitBox();
+
+    bonesRef.current.forEach((bone) => {
+      if (bone.collected) return;
+
+      const left = bone.x;
+      const right = bone.x + bone.width;
+      const top = bone.y;
+      const bottom = bone.y + bone.height;
+
+      const hit =
+        dog.right > left &&
+        dog.left < right &&
+        dog.bottom > top &&
+        dog.top < bottom;
+
+      if (hit) {
+        bone.collected = true;
+        scoreRef.current += 3;
+        setScore(scoreRef.current);
+        playSound(boneAudioRef);
+      }
     });
   };
 
@@ -304,7 +318,7 @@ export default function DogLoadingGame({
       const ctx = canvas?.getContext("2d");
       const width = gameWidthRef.current;
 
-      if (!canvas || !ctx || !active) return;
+      if (!canvas || !ctx || !active || collapsed) return;
 
       if (!lastTimeRef.current) lastTimeRef.current = time;
 
@@ -324,14 +338,7 @@ export default function DogLoadingGame({
       drawGround(ctx, time, width);
 
       if (!gameOverRef.current) {
-        if (jumpPressedRef.current && !isJumpingRef.current) {
-          jumpChargeRef.current = Math.min(
-            jumpChargeRef.current + delta * 2.4,
-            1
-          );
-        }
-
-        velocityYRef.current += 1550 * delta;
+        velocityYRef.current += 1450 * delta;
         dogYRef.current += velocityYRef.current * delta;
 
         if (dogYRef.current >= getDogGroundY()) {
@@ -345,40 +352,38 @@ export default function DogLoadingGame({
           x: obstacle.x - speedRef.current * delta,
         }));
 
+        bonesRef.current = bonesRef.current.map((bone) => ({
+          ...bone,
+          x: bone.x - speedRef.current * delta,
+        }));
+
         const allPassed = obstaclesRef.current.every(
           (obstacle) => obstacle.x < -obstacle.width
         );
 
         if (allPassed) {
-          const startX = width + 80 + Math.random() * 150;
+          const startX = width + 120 + Math.random() * 180;
           obstaclesRef.current = makeObstacles(startX);
+          bonesRef.current = makeBones(startX);
 
           scoreRef.current += 1;
-          speedRef.current = Math.min(speedRef.current + 20, 760);
+          speedRef.current = Math.min(speedRef.current + 8, 520);
           setScore(scoreRef.current);
         }
 
-        if (checkCollision()) {
+        checkBoneCollection();
+
+        if (checkObstacleCollision()) {
           gameOverRef.current = true;
           setGameOver(true);
         }
       }
 
+      bonesRef.current.forEach((bone) => drawBone(ctx, bone));
       drawDog(ctx, DOG_X, dogYRef.current, time);
-
       obstaclesRef.current.forEach((obstacle) => {
         drawObstacle(ctx, obstacle.x, obstacle.height);
       });
-
-      if (!gameOverRef.current && jumpPressedRef.current && !isJumpingRef.current) {
-        ctx.save();
-        ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
-        ctx.fillRect(DOG_X, GROUND_Y + 26, 54, 5);
-
-        ctx.fillStyle = "rgba(226, 232, 240, 0.8)";
-        ctx.fillRect(DOG_X, GROUND_Y + 26, 54 * jumpChargeRef.current, 5);
-        ctx.restore();
-      }
 
       ctx.fillStyle = "rgba(229, 231, 235, 0.9)";
       ctx.font = "14px monospace";
@@ -404,11 +409,10 @@ export default function DogLoadingGame({
           width / 2,
           GAME_HEIGHT * 0.62
         );
-
         ctx.textAlign = "start";
       }
     },
-    [active, makeObstacles]
+    [active, collapsed, makeObstacles, makeBones]
   );
 
   useEffect(() => {
@@ -424,14 +428,6 @@ export default function DogLoadingGame({
 
       gameWidthRef.current = nextWidth;
       setGameWidth(nextWidth);
-
-      const farthestObstacleX = Math.max(
-        ...obstaclesRef.current.map((obstacle) => obstacle.x)
-      );
-
-      if (farthestObstacleX > nextWidth + 260) {
-        obstaclesRef.current = makeObstacles(nextWidth + 120);
-      }
     };
 
     updateSize();
@@ -457,7 +453,7 @@ export default function DogLoadingGame({
 
       window.removeEventListener("resize", updateSize);
     };
-  }, [makeObstacles]);
+  }, []);
 
   useEffect(() => {
     const runImage = new Image();
@@ -472,7 +468,21 @@ export default function DogLoadingGame({
     jumpAudio.volume = 0.25;
     jumpAudio.preload = "auto";
     jumpAudioRef.current = jumpAudio;
+
+    const boneAudio = new Audio(boneSoundSrc);
+    boneAudio.volume = 0.28;
+    boneAudio.preload = "auto";
+    boneAudioRef.current = boneAudio;
   }, []);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+
+    if (!soundEnabled) {
+      jumpAudioRef.current?.pause();
+      boneAudioRef.current?.pause();
+    }
+  }, [soundEnabled]);
 
   useEffect(() => {
     if (!active) {
@@ -483,6 +493,16 @@ export default function DogLoadingGame({
 
       lastTimeRef.current = 0;
       resetGame();
+      return;
+    }
+
+    if (collapsed) {
+      if (frameRef.current != null) {
+        window.cancelAnimationFrame(frameRef.current);
+        frameRef.current = null;
+      }
+
+      lastTimeRef.current = 0;
       return;
     }
 
@@ -503,32 +523,17 @@ export default function DogLoadingGame({
 
       lastTimeRef.current = 0;
     };
-  }, [active, render, resetGame]);
+  }, [active, collapsed, render, resetGame]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (
-      (event.code === "Space" || event.code === "ArrowUp") &&
-      !jumpPressedRef.current
-    ) {
+    if (event.code === "Space" || event.code === "ArrowUp") {
       event.preventDefault();
-
-      if (gameOverRef.current) {
-        jump();
-        return;
-      }
-
-      jumpPressedRef.current = true;
-      jumpChargeRef.current = 0;
+      jump();
     }
   };
 
-  const handleKeyUp = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.code === "Space" || event.code === "ArrowUp") {
-      event.preventDefault();
-
-      jumpPressedRef.current = false;
-      jump();
-    }
+  const stopControlKeyPropagation = (event: KeyboardEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
   };
 
   if (!active) return null;
@@ -538,33 +543,84 @@ export default function DogLoadingGame({
       ref={wrapperRef}
       tabIndex={0}
       onKeyDown={handleKeyDown}
-      onKeyUp={handleKeyUp}
       className="mx-auto mt-10 flex w-full flex-col items-center px-2 outline-none"
     >
       <div className="relative w-full overflow-hidden rounded-2xl border border-slate-700/60 bg-slate-950/30 px-3 py-3 shadow-[0_0_40px_rgba(15,23,42,0.55)]">
-        <canvas
-          ref={canvasRef}
-          width={gameWidth}
-          height={GAME_HEIGHT}
-          className="block w-full"
-          style={{ height: GAME_HEIGHT }}
-          onClick={() => wrapperRef.current?.focus()}
-        />
+        <div className="mb-2 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="truncate text-base font-semibold text-slate-200">
+              {title}
+            </p>
+            {!collapsed && (
+              <p className="mt-1 text-sm text-slate-400">{subtitle}</p>
+            )}
+          </div>
 
-        <div className="mt-2 text-center">
-          <p className="text-base font-semibold text-slate-200">{title}</p>
-          <p className="mt-1 text-sm text-slate-400">{subtitle}</p>
-
-          <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-600/70 px-4 py-2 text-sm text-slate-300">
-            <span className="rounded border border-slate-500 px-2 py-0.5 font-mono text-xs">
-              Space
-            </span>
-            <span>짧게/길게 점프</span>
-            <span className="text-slate-500">|</span>
-            <span>점수 {score}</span>
-            {gameOver && <span className="text-slate-400">다시 시작 가능</span>}
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setSoundEnabled((value) => !value)}
+              onKeyDown={stopControlKeyPropagation}
+              className="grid h-8 w-8 place-items-center rounded-md border border-slate-700 bg-slate-900/70 text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
+              aria-label={soundEnabled ? "효과음 끄기" : "효과음 켜기"}
+              title={soundEnabled ? "효과음 끄기" : "효과음 켜기"}
+            >
+              {soundEnabled ? (
+                <Volume2 className="h-4 w-4" />
+              ) : (
+                <VolumeX className="h-4 w-4" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setCollapsed((value) => !value)}
+              onKeyDown={stopControlKeyPropagation}
+              className="grid h-8 w-8 place-items-center rounded-md border border-slate-700 bg-slate-900/70 text-slate-300 transition-colors hover:bg-slate-800 hover:text-slate-100"
+              aria-label={collapsed ? "게임 펼치기" : "게임 접기"}
+              title={collapsed ? "게임 펼치기" : "게임 접기"}
+            >
+              {collapsed ? (
+                <ChevronDown className="h-4 w-4" />
+              ) : (
+                <ChevronUp className="h-4 w-4" />
+              )}
+            </button>
           </div>
         </div>
+
+        {collapsed ? (
+          <div className="flex items-center justify-between rounded-lg border border-slate-700/70 bg-slate-900/45 px-3 py-2 text-sm text-slate-300">
+            <span>게임 접힘</span>
+            <span className="font-mono text-xs text-slate-400">
+              SCORE {score}
+            </span>
+          </div>
+        ) : (
+          <>
+            <canvas
+              ref={canvasRef}
+              width={gameWidth}
+              height={GAME_HEIGHT}
+              className="block w-full"
+              style={{ height: GAME_HEIGHT }}
+              onClick={() => wrapperRef.current?.focus()}
+            />
+
+            <div className="mt-2 text-center">
+              <div className="mt-4 inline-flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-600/70 px-4 py-2 text-sm text-slate-300">
+                <span className="rounded border border-slate-500 px-2 py-0.5 font-mono text-xs">
+                  Space
+                </span>
+                <span>점프</span>
+                <span className="text-slate-500">|</span>
+                <span>점수 {score}</span>
+                {gameOver && (
+                  <span className="text-slate-400">다시 시작 가능</span>
+                )}
+              </div>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
