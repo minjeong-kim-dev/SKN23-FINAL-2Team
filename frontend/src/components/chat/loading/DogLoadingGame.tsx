@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 import dogRunSrc from "../../../assets/sprites/run.png";
 import dogDieSrc from "../../../assets/sprites/die.png";
+import jumpSoundSrc from "../../../assets/sprites/jump.mp3";
 
 type DogLoadingGameProps = {
   active: boolean;
@@ -27,18 +28,24 @@ const RUN_FRAME_COUNT = 4;
 const DIE_FRAME_COUNT = 2;
 
 const OBSTACLE_WIDTH = 24;
-const OBSTACLE_HEIGHT = 42;
+
+type Obstacle = {
+  x: number;
+  height: number;
+  width: number;
+};
 
 export default function DogLoadingGame({
   active,
   title = "도면을 분석하는 중입니다...",
-  subtitle = "기다리는 동안 Space로 강아지를 점프시킬 수 있습니다.",
+  subtitle = "Space를 짧게 또는 길게 눌러 점프 높이를 조절할 수 있습니다.",
 }: DogLoadingGameProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
   const runImageRef = useRef<HTMLImageElement | null>(null);
   const dieImageRef = useRef<HTMLImageElement | null>(null);
+  const jumpAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const frameRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
@@ -50,9 +57,19 @@ export default function DogLoadingGame({
   const velocityYRef = useRef(0);
   const isJumpingRef = useRef(false);
 
-  const obstacleXRef = useRef(DEFAULT_GAME_WIDTH);
-  const speedRef = useRef(280);
+  const obstaclesRef = useRef<Obstacle[]>([
+    {
+      x: DEFAULT_GAME_WIDTH + 120,
+      height: 42,
+      width: OBSTACLE_WIDTH,
+    },
+  ]);
+
+  const speedRef = useRef(300);
   const scoreRef = useRef(0);
+
+  const jumpChargeRef = useRef(0);
+  const jumpPressedRef = useRef(false);
 
   const [score, setScore] = useState(0);
   const [gameOver, setGameOver] = useState(false);
@@ -62,17 +79,48 @@ export default function DogLoadingGame({
 
   const getDogGroundY = () => GROUND_Y - DOG_RENDER_HEIGHT - DOG_GROUND_OFFSET;
 
+  const makeObstacles = useCallback((startX: number): Obstacle[] => {
+    const pattern = Math.random();
+
+    if (pattern > 0.72) {
+      return [
+        { x: startX, height: 42, width: OBSTACLE_WIDTH },
+        { x: startX + 54, height: 42, width: OBSTACLE_WIDTH },
+      ];
+    }
+
+    if (pattern > 0.42) {
+      return [{ x: startX, height: 68, width: OBSTACLE_WIDTH }];
+    }
+
+    return [{ x: startX, height: 42, width: OBSTACLE_WIDTH }];
+  }, []);
+
   const resetGame = useCallback(() => {
     dogYRef.current = getDogGroundY();
     velocityYRef.current = 0;
     isJumpingRef.current = false;
-    obstacleXRef.current = gameWidthRef.current + 120;
-    speedRef.current = 280;
+
+    obstaclesRef.current = makeObstacles(gameWidthRef.current + 120);
+
+    speedRef.current = 300;
     scoreRef.current = 0;
+
+    jumpChargeRef.current = 0;
+    jumpPressedRef.current = false;
+
     setScore(0);
     setGameOver(false);
     gameOverRef.current = false;
-  }, []);
+  }, [makeObstacles]);
+
+  const playJumpSound = () => {
+    const audio = jumpAudioRef.current;
+    if (!audio) return;
+
+    audio.currentTime = 0;
+    audio.play().catch(() => {});
+  };
 
   const jump = useCallback(() => {
     if (!active) return;
@@ -83,9 +131,17 @@ export default function DogLoadingGame({
     }
 
     if (!isJumpingRef.current) {
-      velocityYRef.current = -420;
+      const charge = Math.min(jumpChargeRef.current, 1);
+
+      const jumpPower = -390 - charge * 310;
+
+      velocityYRef.current = jumpPower;
       isJumpingRef.current = true;
+
+      playJumpSound();
     }
+
+    jumpChargeRef.current = 0;
   }, [active, resetGame]);
 
   const drawFallbackDog = (
@@ -121,6 +177,7 @@ export default function DogLoadingGame({
       }
 
       const frame = Math.floor(time / 180) % DIE_FRAME_COUNT;
+
       ctx.drawImage(
         image,
         frame * SPRITE_FRAME_WIDTH,
@@ -132,6 +189,7 @@ export default function DogLoadingGame({
         DOG_RENDER_WIDTH,
         DOG_RENDER_HEIGHT
       );
+
       return;
     }
 
@@ -142,6 +200,7 @@ export default function DogLoadingGame({
     }
 
     const frame = Math.floor(time / 90) % RUN_FRAME_COUNT;
+
     ctx.drawImage(
       image,
       frame * SPRITE_FRAME_WIDTH,
@@ -155,14 +214,28 @@ export default function DogLoadingGame({
     );
   };
 
-  const drawObstacle = (ctx: CanvasRenderingContext2D, x: number, y: number) => {
+  const drawObstacle = (
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    height: number
+  ) => {
+    const y = GROUND_Y - height;
+
     ctx.save();
     ctx.fillStyle = "#9ca3af";
-    ctx.fillRect(x + 8, y, 8, OBSTACLE_HEIGHT);
-    ctx.fillRect(x + 4, y + 10, 16, 8);
-    ctx.fillRect(x + 2, y + 20, 5, 12);
-    ctx.fillRect(x + 17, y + 20, 5, 12);
-    ctx.fillRect(x + 5, y + OBSTACLE_HEIGHT - 5, 14, 5);
+
+    if (height >= 60) {
+      ctx.fillRect(x + 8, y, 8, height);
+      ctx.fillRect(x + 2, y + 12, 20, 10);
+      ctx.fillRect(x + 5, y + height - 6, 14, 6);
+    } else {
+      ctx.fillRect(x + 8, y, 8, height);
+      ctx.fillRect(x + 4, y + 10, 16, 8);
+      ctx.fillRect(x + 2, y + 20, 5, 12);
+      ctx.fillRect(x + 17, y + 20, 5, 12);
+      ctx.fillRect(x + 5, y + height - 5, 14, 5);
+    }
+
     ctx.restore();
   };
 
@@ -186,6 +259,7 @@ export default function DogLoadingGame({
     width: number
   ) => {
     ctx.save();
+
     ctx.strokeStyle = "rgba(209, 213, 219, 0.75)";
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -195,9 +269,11 @@ export default function DogLoadingGame({
 
     ctx.fillStyle = "rgba(209, 213, 219, 0.55)";
     const offset = (time / 20) % 28;
+
     for (let i = -offset; i < width; i += 28) {
       ctx.fillRect(i, GROUND_Y + 13, 4, 3);
     }
+
     ctx.restore();
   };
 
@@ -207,17 +283,19 @@ export default function DogLoadingGame({
     const dogTop = dogYRef.current + 20;
     const dogBottom = dogYRef.current + DOG_RENDER_HEIGHT - 8;
 
-    const obstacleLeft = obstacleXRef.current;
-    const obstacleRight = obstacleXRef.current + OBSTACLE_WIDTH;
-    const obstacleTop = GROUND_Y - OBSTACLE_HEIGHT;
-    const obstacleBottom = GROUND_Y;
+    return obstaclesRef.current.some((obstacle) => {
+      const obstacleLeft = obstacle.x;
+      const obstacleRight = obstacle.x + obstacle.width;
+      const obstacleTop = GROUND_Y - obstacle.height;
+      const obstacleBottom = GROUND_Y;
 
-    return (
-      dogRight > obstacleLeft &&
-      dogLeft < obstacleRight &&
-      dogBottom > obstacleTop &&
-      dogTop < obstacleBottom
-    );
+      return (
+        dogRight > obstacleLeft &&
+        dogLeft < obstacleRight &&
+        dogBottom > obstacleTop &&
+        dogTop < obstacleBottom
+      );
+    });
   };
 
   const render = useCallback(
@@ -229,6 +307,7 @@ export default function DogLoadingGame({
       if (!canvas || !ctx || !active) return;
 
       if (!lastTimeRef.current) lastTimeRef.current = time;
+
       const delta = Math.min((time - lastTimeRef.current) / 1000, 0.033);
       lastTimeRef.current = time;
 
@@ -245,7 +324,14 @@ export default function DogLoadingGame({
       drawGround(ctx, time, width);
 
       if (!gameOverRef.current) {
-        velocityYRef.current += 1450 * delta;
+        if (jumpPressedRef.current && !isJumpingRef.current) {
+          jumpChargeRef.current = Math.min(
+            jumpChargeRef.current + delta * 2.4,
+            1
+          );
+        }
+
+        velocityYRef.current += 1550 * delta;
         dogYRef.current += velocityYRef.current * delta;
 
         if (dogYRef.current >= getDogGroundY()) {
@@ -254,12 +340,21 @@ export default function DogLoadingGame({
           isJumpingRef.current = false;
         }
 
-        obstacleXRef.current -= speedRef.current * delta;
+        obstaclesRef.current = obstaclesRef.current.map((obstacle) => ({
+          ...obstacle,
+          x: obstacle.x - speedRef.current * delta,
+        }));
 
-        if (obstacleXRef.current < -OBSTACLE_WIDTH) {
-          obstacleXRef.current = width + 140 + Math.random() * 260;
+        const allPassed = obstaclesRef.current.every(
+          (obstacle) => obstacle.x < -obstacle.width
+        );
+
+        if (allPassed) {
+          const startX = width + 80 + Math.random() * 150;
+          obstaclesRef.current = makeObstacles(startX);
+
           scoreRef.current += 1;
-          speedRef.current = Math.min(speedRef.current + 12, 520);
+          speedRef.current = Math.min(speedRef.current + 20, 760);
           setScore(scoreRef.current);
         }
 
@@ -270,7 +365,20 @@ export default function DogLoadingGame({
       }
 
       drawDog(ctx, DOG_X, dogYRef.current, time);
-      drawObstacle(ctx, obstacleXRef.current, GROUND_Y - OBSTACLE_HEIGHT);
+
+      obstaclesRef.current.forEach((obstacle) => {
+        drawObstacle(ctx, obstacle.x, obstacle.height);
+      });
+
+      if (!gameOverRef.current && jumpPressedRef.current && !isJumpingRef.current) {
+        ctx.save();
+        ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+        ctx.fillRect(DOG_X, GROUND_Y + 26, 54, 5);
+
+        ctx.fillStyle = "rgba(226, 232, 240, 0.8)";
+        ctx.fillRect(DOG_X, GROUND_Y + 26, 54 * jumpChargeRef.current, 5);
+        ctx.restore();
+      }
 
       ctx.fillStyle = "rgba(229, 231, 235, 0.9)";
       ctx.font = "14px monospace";
@@ -291,33 +399,45 @@ export default function DogLoadingGame({
 
         ctx.font = "14px sans-serif";
         ctx.fillStyle = "#9ca3af";
-        ctx.fillText("Space를 누르면 다시 시작합니다", width / 2, GAME_HEIGHT * 0.62);
+        ctx.fillText(
+          "Space를 누르면 다시 시작합니다",
+          width / 2,
+          GAME_HEIGHT * 0.62
+        );
+
         ctx.textAlign = "start";
       }
     },
-    [active]
+    [active, makeObstacles]
   );
 
   useEffect(() => {
     const updateSize = () => {
       const wrapper = wrapperRef.current;
+
       const rawWidth =
         wrapper?.clientWidth ||
         wrapper?.parentElement?.clientWidth ||
         DEFAULT_GAME_WIDTH;
+
       const nextWidth = Math.max(MIN_GAME_WIDTH, Math.floor(rawWidth - 24));
 
       gameWidthRef.current = nextWidth;
       setGameWidth(nextWidth);
 
-      if (obstacleXRef.current > nextWidth + 260) {
-        obstacleXRef.current = nextWidth + 140;
+      const farthestObstacleX = Math.max(
+        ...obstaclesRef.current.map((obstacle) => obstacle.x)
+      );
+
+      if (farthestObstacleX > nextWidth + 260) {
+        obstaclesRef.current = makeObstacles(nextWidth + 120);
       }
     };
 
     updateSize();
 
     let resizeObserver: ResizeObserver | null = null;
+
     if (typeof ResizeObserver !== "undefined" && wrapperRef.current) {
       resizeObserver = new ResizeObserver(updateSize);
       resizeObserver.observe(wrapperRef.current);
@@ -329,13 +449,15 @@ export default function DogLoadingGame({
 
     return () => {
       resizeObserver?.disconnect();
+
       if (resizeTimerRef.current != null) {
         window.clearInterval(resizeTimerRef.current);
         resizeTimerRef.current = null;
       }
+
       window.removeEventListener("resize", updateSize);
     };
-  }, []);
+  }, [makeObstacles]);
 
   useEffect(() => {
     const runImage = new Image();
@@ -345,6 +467,11 @@ export default function DogLoadingGame({
     const dieImage = new Image();
     dieImage.src = dogDieSrc;
     dieImageRef.current = dieImage;
+
+    const jumpAudio = new Audio(jumpSoundSrc);
+    jumpAudio.volume = 0.25;
+    jumpAudio.preload = "auto";
+    jumpAudioRef.current = jumpAudio;
   }, []);
 
   useEffect(() => {
@@ -353,6 +480,7 @@ export default function DogLoadingGame({
         window.cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
       }
+
       lastTimeRef.current = 0;
       resetGame();
       return;
@@ -372,13 +500,33 @@ export default function DogLoadingGame({
         window.cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
       }
+
       lastTimeRef.current = 0;
     };
   }, [active, render, resetGame]);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (
+      (event.code === "Space" || event.code === "ArrowUp") &&
+      !jumpPressedRef.current
+    ) {
+      event.preventDefault();
+
+      if (gameOverRef.current) {
+        jump();
+        return;
+      }
+
+      jumpPressedRef.current = true;
+      jumpChargeRef.current = 0;
+    }
+  };
+
+  const handleKeyUp = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.code === "Space" || event.code === "ArrowUp") {
       event.preventDefault();
+
+      jumpPressedRef.current = false;
       jump();
     }
   };
@@ -390,6 +538,7 @@ export default function DogLoadingGame({
       ref={wrapperRef}
       tabIndex={0}
       onKeyDown={handleKeyDown}
+      onKeyUp={handleKeyUp}
       className="mx-auto mt-10 flex w-full flex-col items-center px-2 outline-none"
     >
       <div className="relative w-full overflow-hidden rounded-2xl border border-slate-700/60 bg-slate-950/30 px-3 py-3 shadow-[0_0_40px_rgba(15,23,42,0.55)]">
@@ -410,7 +559,7 @@ export default function DogLoadingGame({
             <span className="rounded border border-slate-500 px-2 py-0.5 font-mono text-xs">
               Space
             </span>
-            <span>점프</span>
+            <span>짧게/길게 점프</span>
             <span className="text-slate-500">|</span>
             <span>점수 {score}</span>
             {gameOver && <span className="text-slate-400">다시 시작 가능</span>}
