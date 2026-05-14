@@ -11,7 +11,6 @@
  * - 2026-04-15 (김지우) : AI 수정 테스트용 커맨드(TEST_AI_FIX) 및 참조(using) 추가
  */
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Text;
 using Autodesk.AutoCAD.Runtime;
@@ -91,43 +90,6 @@ namespace CadSllmAgent.commands
         /// <summary>팔레트 토글 (열려있으면 닫고, 닫혀있으면 마지막 에이전트로 열기)</summary>
         [CommandMethod("AGENTTOGGLE")]
         public void ToggleAgent() => AgentPalette.Toggle();
-
-        /// <summary>
-        /// 디버그 로그 파일 경로 + 마지막 줄을 커맨드 창에 표시. 오류 조사용.
-        /// 파일: %LocalAppData%\CadSllmAgent\cad_agent_debug.log
-        /// </summary>
-        [CommandMethod("CADAGENTLOG")]
-        public void ShowDebugLog()
-        {
-            var ed = AcApp.DocumentManager.MdiActiveDocument?.Editor;
-            var path = CadDebugLog.GetLogFilePath();
-            CadDebugLog.Info("CADAGENTLOG 명령으로 로그 tail 표시");
-            ed?.WriteMessage($"\n[CAD-Agent] Debug log: {path}\n");
-            ed?.WriteMessage(CadDebugLog.ReadTail(35));
-        }
-
-        /// <summary>위 로그를 메모장으로 연다 (경로는 CADAGENTLOG와 동일).</summary>
-        [CommandMethod("CADAGENTLOGOPEN")]
-        public void OpenDebugLogInNotepad()
-        {
-            var path = CadDebugLog.GetLogFilePath();
-            CadDebugLog.Info("CADAGENTLOGOPEN — 메모장에서 로그 열기");
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "notepad.exe",
-                    Arguments = path,
-                    UseShellExecute = true,
-                });
-            }
-            catch (System.Exception ex)
-            {
-                CadDebugLog.Exception("CADAGENTLOGOPEN", ex);
-                AcApp.DocumentManager.MdiActiveDocument?.Editor?.WriteMessage(
-                    $"\n[CAD-Agent] 메모장 실행 실패: {ex.Message}\n수동으로 열기: {path}\n");
-            }
-        }
 
         [CommandMethod("CADJSONEXPORT")]
         public void ExportCurrentDrawingJson()

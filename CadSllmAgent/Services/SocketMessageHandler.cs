@@ -143,7 +143,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleExtractData", ex);
-                ed?.WriteMessage($"\n[EXT-01 오류] {ex.Message} | CADAGENTLOG");
+                ed?.WriteMessage($"\n[EXT-01 오류] {ex.Message}");
             }
         }
 
@@ -180,7 +180,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleReviewResult", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] REVIEW_RESULT 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] REVIEW_RESULT 오류: {ex.Message}\n");
             }
         }
 
@@ -311,7 +311,7 @@ namespace CadSllmAgent.Services
                 {
                     ed?.WriteMessage(
                         "\n[CAD-Agent] 자동으로 바꿀 수 있는 entity는 0건(auto_fix 없음·대상이 선/원/폴리라인 등). " +
-                        "RevCloud·주석은 승인 완료로 제거했습니다. 재질/규격은 필요 시 수동으로 반영하세요. (CADAGENTLOG)\n");
+                        "RevCloud·주석은 승인 완료로 제거했습니다. 재질/규격은 필요 시 수동으로 반영하세요.\n");
                 }
                 else
                 {
@@ -332,7 +332,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleApproveFix", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] APPROVE_FIX 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] APPROVE_FIX 오류: {ex.Message}\n");
             }
         }
 
@@ -550,7 +550,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleCadAction", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] CAD_ACTION 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] CAD_ACTION 오류: {ex.Message}\n");
             }
         }
 
@@ -659,7 +659,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleZoomToEntity", ex);
-                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message}\n");
             }
         }
 

@@ -202,8 +202,6 @@ namespace CadSllmAgent
                     agentMenu.AddSeparator(agentMenu.Count);
                     agentMenu.AddMenuItem(agentMenu.Count, "시방서 관리...", "AGENT_SPEC_MANAGE ");
                     agentMenu.AddMenuItem(agentMenu.Count, "API키 관리...", "AGENT_KEY_MANAGE ");
-                    agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (명령창)…", "CADAGENTLOG ");
-                    agentMenu.AddMenuItem(agentMenu.Count, "디버그 로그 (메모장)", "CADAGENTLOGOPEN ");
                     agentMenu.InsertInMenuBar(acadApp.MenuBar.Count);
                     return true;
                 }
