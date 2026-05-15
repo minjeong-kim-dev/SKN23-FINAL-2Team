@@ -61,8 +61,7 @@ namespace CadSllmAgent
                 DrawingRevisionTracker.RefreshSnapshotBaselineForActiveDocument("document_activated");
 
                 var dir = TempSpecLinkService.GetActiveDwgDirectory();
-                if (!string.IsNullOrEmpty(dir))
-                    AgentPalette.SyncTempSpecLinkFromDisk(dir);
+                AgentPalette.SyncTempSpecLinkFromDisk(dir);
             }
             catch (System.Exception ex)
             {

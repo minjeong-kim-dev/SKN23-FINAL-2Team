@@ -56,6 +56,7 @@ namespace CadSllmAgent.UI
             };
             string json = JsonSerializer.Serialize(new { action = "OPEN_AGENT", payload });
             PostMessage(json);
+            SyncTempSpecLinkFromDisk();
 
             Log($"[CAD-Agent] {agentId} 에이전트 활성화 — {dwgName}");
         }
@@ -165,6 +166,10 @@ namespace CadSllmAgent.UI
                                 {
                                     var payload = doc.RootElement.GetProperty("payload");
                                     HandleTempSpecSelectionPayload(payload);
+                                }
+                                else if (action == "TEMP_SPEC_LINK_CLEAR_CURRENT")
+                                {
+                                    HandleTempSpecLinkClearCurrent();
                                 }
                                 else if (action == "NATIVE_UNMAPPED_ALERT")
                                 {
@@ -538,17 +543,44 @@ namespace CadSllmAgent.UI
             }
         }
 
+        public static void HandleTempSpecLinkClearCurrent()
+        {
+            try
+            {
+                var dwgDir = TempSpecLinkService.GetActiveDwgDirectory();
+                if (!string.IsNullOrEmpty(dwgDir))
+                    TempSpecLinkService.DeleteLinkJson(dwgDir);
+                PostMessage("{\"action\":\"TEMP_SPEC_LINK_CLEARED\"}");
+            }
+            catch (System.Exception ex)
+            {
+                Log($"[TEMP_SPEC_LINK_CLEAR_CURRENT 처리 오류]: {ex.Message}");
+            }
+        }
+
         /// <summary>디스크의 link.json을 읽어 팔레트 React에 전달 (도면 전환 시).</summary>
         public static void SyncTempSpecLinkFromDisk(string? dwgDir = null)
         {
             try
             {
                 dwgDir ??= TempSpecLinkService.GetActiveDwgDirectory();
-                if (string.IsNullOrEmpty(dwgDir)) return;
+                if (string.IsNullOrEmpty(dwgDir))
+                {
+                    PostMessage("{\"action\":\"TEMP_SPEC_LINK_CLEARED\"}");
+                    return;
+                }
                 var json = TempSpecLinkService.ReadLinkJson(dwgDir);
-                if (string.IsNullOrEmpty(json)) return;
+                if (string.IsNullOrEmpty(json))
+                {
+                    PostMessage("{\"action\":\"TEMP_SPEC_LINK_CLEARED\"}");
+                    return;
+                }
                 var trimmed = json.Trim();
-                if (!trimmed.StartsWith("{")) return;
+                if (!trimmed.StartsWith("{"))
+                {
+                    PostMessage("{\"action\":\"TEMP_SPEC_LINK_CLEARED\"}");
+                    return;
+                }
                 PostMessage("{\"action\":\"TEMP_SPEC_LINK_LOADED\",\"payload\":" + trimmed + "}");
             }
             catch (System.Exception ex)

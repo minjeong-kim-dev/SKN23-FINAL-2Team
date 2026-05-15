@@ -47,9 +47,11 @@ const startReviewErrorDetail = (error: unknown) => {
 const DOCUMENT_API_BASE =
   ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
     "http://localhost:8000") + "/api/v1/documents";
+const PROJECT_ID_STORAGE_KEY = "skn23_current_project_id";
 
 const filterExistingTempSpecIds = async (ids: string[]) => {
   const orgId = localStorage.getItem("skn23_org_id") || "";
+  if (localStorage.getItem("skn23_api_key_registered") !== "true") return [];
   const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
   if (!orgId || uniqueIds.length === 0) return [];
 
@@ -63,6 +65,25 @@ const filterExistingTempSpecIds = async (ids: string[]) => {
       (data.documents || []).map((doc: { id?: unknown }) => String(doc.id || "")),
     );
     return uniqueIds.filter((id) => existing.has(id));
+  } catch {
+    return [];
+  }
+};
+
+const fetchProjectTempSpecIds = async (projectId: string) => {
+  const orgId = localStorage.getItem("skn23_org_id") || "";
+  if (localStorage.getItem("skn23_api_key_registered") !== "true") return [];
+  if (!orgId || !projectId) return [];
+  try {
+    const res = await fetch(
+      `${DOCUMENT_API_BASE}/temp/projects/${encodeURIComponent(projectId)}/specs?org_id=${encodeURIComponent(orgId)}`,
+      { headers: { ...getDocumentApiHeaders() } },
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.documents || [])
+      .map((doc: { temp_document_id?: unknown }) => String(doc.temp_document_id || ""))
+      .filter(Boolean);
   } catch {
     return [];
   }
@@ -253,6 +274,11 @@ export default function ChatApp() {
     }
   }, [clearResults]);
 
+  const clearProjectSpecLinkState = useCallback(() => {
+    localStorage.removeItem(PROJECT_ID_STORAGE_KEY);
+    setSelectedTempSpecIds([]);
+  }, [setSelectedTempSpecIds]);
+
   const handleClearSelection = useCallback(() => {
     setActiveObjectIds([], "full");
     if (window.chrome?.webview) {
@@ -309,6 +335,7 @@ export default function ChatApp() {
         const msg = JSON.parse((event as any).data);
         if (msg.action === "OPEN_AGENT") openAgent(msg.payload.agent, msg.payload.dwg);
         if (msg.action === "DWG_CHANGED") {
+          clearProjectSpecLinkState();
           const nextDwg = String(msg.payload?.dwg || "").trim();
           if (nextDwg) setDwg(nextDwg);
         }
@@ -318,14 +345,37 @@ export default function ChatApp() {
           localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
           sendSessionInfoToCSharp();
         }
-        if (msg.action === "TEMP_SPEC_LINK_LOADED" && Array.isArray(msg.payload?.documents)) {
+        if (msg.action === "TEMP_SPEC_LINK_LOADED") {
           const org = localStorage.getItem("skn23_org_id") || "";
           const payloadOrg = msg.payload.org_id as string | undefined;
-          if (payloadOrg && org && payloadOrg !== org) return;
+          if (payloadOrg && org && payloadOrg !== org) {
+            clearProjectSpecLinkState();
+            return;
+          }
+          if (localStorage.getItem("skn23_api_key_registered") !== "true" || !org) {
+            clearProjectSpecLinkState();
+            return;
+          }
+          const projectId = String(msg.payload?.project_id || "").trim();
+          if (projectId) {
+            localStorage.setItem(PROJECT_ID_STORAGE_KEY, projectId);
+            void fetchProjectTempSpecIds(projectId).then((ids) => {
+              setSelectedTempSpecIds(ids);
+            });
+            return;
+          }
+          if (!Array.isArray(msg.payload?.documents)) return;
           const ids = (msg.payload.documents as { temp_document_id?: string }[])
             .map((d) => d.temp_document_id)
             .filter((id): id is string => !!id);
+          if (ids.length === 0) {
+            setSelectedTempSpecIds([]);
+            return;
+          }
           void filterExistingTempSpecIds(ids).then(setSelectedTempSpecIds);
+        }
+        if (msg.action === "TEMP_SPEC_LINK_CLEARED") {
+          clearProjectSpecLinkState();
         }
         if (msg.action === "CAD_ANALYZE_COMPLETE" && msg.session_id) {
           const id = String(msg.session_id).trim();
@@ -363,7 +413,7 @@ export default function ChatApp() {
       sendSessionInfoToCSharp();
     }
     return () => window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
-  }, [openAgent, setSelectedTempSpecIds]);
+  }, [clearProjectSpecLinkState, openAgent, setSelectedTempSpecIds]);
 
   const pickSession = useCallback(
     async (sid: string) => {
@@ -532,6 +582,7 @@ export default function ChatApp() {
       const latestStore = useAgentStore.getState();
       const requestSpecIds = latestStore.selectedSpecIds;
       const requestTempSpecIds = latestStore.selectedTempSpecIds;
+      const requestProjectId = localStorage.getItem(PROJECT_ID_STORAGE_KEY) || "";
       agentApi
         .startReview({
           sessionId: sid,
@@ -544,6 +595,7 @@ export default function ChatApp() {
           userPrompt: prompt,
           specDocumentIds: requestSpecIds,
           tempSpecIds: requestTempSpecIds,
+          projectId: requestProjectId || undefined,
           orgId: localStorage.getItem("skn23_org_id") || "",
         })
         .catch((error) => {
@@ -582,7 +634,8 @@ export default function ChatApp() {
     const latestStore = useAgentStore.getState();
     const requestSpecIds = latestStore.selectedSpecIds;
     const requestTempSpecIds = latestStore.selectedTempSpecIds;
-    const hasSpecs = requestSpecIds.length > 0 || requestTempSpecIds.length > 0;
+    const requestProjectId = localStorage.getItem(PROJECT_ID_STORAGE_KEY) || "";
+    const hasSpecs = requestSpecIds.length > 0 || requestTempSpecIds.length > 0 || !!requestProjectId;
     const mode = hasSpecs ? "HYBRID" : "KEC_ONLY";
     const nSel = activeObjectIds?.length || 0;
     const defaultReview =
@@ -663,6 +716,7 @@ export default function ChatApp() {
         userPrompt: defaultReview,
         specDocumentIds: requestSpecIds,
         tempSpecIds: requestTempSpecIds,
+        projectId: requestProjectId || undefined,
         orgId,
       }).catch((error) => {
         const detail = startReviewErrorDetail(error);
@@ -720,6 +774,7 @@ export default function ChatApp() {
     const latestStore = useAgentStore.getState();
     const requestSpecIds = latestStore.selectedSpecIds;
     const requestTempSpecIds = latestStore.selectedTempSpecIds;
+    const requestProjectId = localStorage.getItem(PROJECT_ID_STORAGE_KEY) || "";
     agentApi
       .confirmReview({
         sessionId: sid,
@@ -728,9 +783,10 @@ export default function ChatApp() {
         fileFingerprint: fileFingerprint || undefined,
         domain: domainMismatch.original_domain,
         activeObjectIds,
-        reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",
+        reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0 || !!requestProjectId) ? "HYBRID" : "KEC_ONLY",
         specDocumentIds: requestSpecIds,
         tempSpecIds: requestTempSpecIds,
+        projectId: requestProjectId || undefined,
         orgId: localStorage.getItem("skn23_org_id") || "",
       })
       .catch((error) => {
@@ -1123,7 +1179,18 @@ export default function ChatApp() {
                 resolved={resolved}
                 onApprove={approve}
                 onReject={reject}
-                onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
+                onZoom={(e: any) => {
+                  const v = e?.violation || {};
+                  const violationType = String(v.violation_type || v.type || v.issue_type || "");
+                  const source = String(v._source || v.source || "");
+                  sendMessage("ZOOM_TO_ENTITY", {
+                    handle: e?.handle,
+                    bbox: e?.bbox,
+                    violation_type: violationType,
+                    source,
+                    prefer_bbox: source === "drawing_qa" || violationType.startsWith("drawing_quality_"),
+                  });
+                }}
                 onApproveAll={() => approve("ALL")}
                 onRejectAll={() => reject("ALL")}
                 pendingProposals={pendingCreationProposals}

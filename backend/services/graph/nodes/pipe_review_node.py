@@ -1891,12 +1891,46 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
             det_items = result.get("deterministic_violations") or []
             qa_items = result.get("drawing_quality_issues") or []
             low_conf = result.get("low_confidence_violations") or []
+            result_meta = result.get("meta") or {}
             if rag_refs:
                 retrieved_laws = _to_law_references(rag_refs)
 
+            seen_item_keys = {
+                _review_item_identity(item)
+                for item in items
+                if isinstance(item, dict)
+            }
+            qa_report_items = []
+            for v in qa_items:
+                if not isinstance(v, dict):
+                    continue
+                key = _review_item_identity(v)
+                if key in seen_item_keys:
+                    continue
+                seen_item_keys.add(key)
+                qa_report_items.append({
+                    "seq": len(items) + len(qa_report_items) + 1,
+                    "equipment_id": v.get("equipment_id"),
+                    "violation_type": v.get("violation_type") or v.get("issue_type"),
+                    "reference_rule": v.get("reference_rule"),
+                    "current_value": v.get("current_value"),
+                    "required_value": v.get("required_value"),
+                    "reason": v.get("reason"),
+                    "confidence_score": v.get("confidence_score", 0.0),
+                    "confidence_reason": v.get("confidence_reason", "drawing_qa"),
+                    "position": v.get("position"),
+                    "_source": v.get("_source", "drawing_qa"),
+                    "related_handles": v.get("related_handles"),
+                    "group_id": v.get("group_id"),
+                    "display_object_id": v.get("display_object_id"),
+                    "evidence_strength": v.get("evidence_strength"),
+                    "pipe_evidence": v.get("pipe_evidence"),
+                    "proposed_action": v.get("proposed_action"),
+                })
+
             low_conf_items = [
                 {
-                    "seq": len(items) + idx + 1,
+                    "seq": len(items) + len(qa_report_items) + idx + 1,
                     "equipment_id": v.get("equipment_id"),
                     "violation_type": v.get("violation_type"),
                     "reference_rule": v.get("reference_rule"),
@@ -1910,20 +1944,34 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                     "related_handles": v.get("related_handles"),
                     "group_id": v.get("group_id"),
                     "display_object_id": v.get("display_object_id"),
+                    "evidence_strength": v.get("evidence_strength"),
+                    "pipe_evidence": v.get("pipe_evidence"),
                     "proposed_action": v.get("proposed_action"),
                 }
                 for idx, v in enumerate(low_conf)
                 if isinstance(v, dict)
             ]
-            violations    = _violations_from_items([*items, *low_conf_items])
-            pending_fixes = _build_pending_fixes(fixes, items, retrieved_laws)
+            visible_items = [*items, *qa_report_items]
+            violations    = _violations_from_items([*visible_items, *low_conf_items])
+            pending_fixes = _build_pending_fixes(fixes, visible_items, retrieved_laws)
+            print(
+                "[PipingNode REVIEW] "
+                f"report_items={len(items)} qa_items={len(qa_items)} "
+                f"qa_report_items={len(qa_report_items)} low_conf={len(low_conf_items)} "
+                f"fixes={len(fixes)} violations={len(violations)} pending={len(pending_fixes)}"
+            )
             suggestions   = [f["description"] for f in pending_fixes if f.get("description")]
             referenced_laws = list({
                 v.get("legal_reference", "")
                 for v in violations if v.get("legal_reference")
             })
-            total         = (result.get("meta") or {}).get("total_violations") or report.get("total_violations", len(violations))
+            total         = result_meta.get("total_violations") or report.get("total_violations", len(violations))
             qa_count      = len(qa_items)
+            candidate_qa_count = result_meta.get("candidate_drawing_quality_count", qa_count)
+            candidate_qa_suppressed_count = result_meta.get(
+                "candidate_drawing_quality_suppressed_count",
+                result_meta.get("continuity_filter_suppressed_count", 0),
+            )
             final_message = (
                 f"배관 검토 완료: 위반/품질 이슈 {total}건"
                 + (f" (도면 품질검사 {qa_count}건 포함)" if qa_count else "")
@@ -1940,8 +1988,26 @@ async def _format_state(state: AgentState, workflow_results: list) -> AgentState
                     "rag_reference_count": len(rag_refs),
                     "deterministic_count": len(det_items),
                     "drawing_quality_count": qa_count,
+                    "visible_drawing_quality_count": result_meta.get(
+                        "visible_drawing_quality_count",
+                        qa_count,
+                    ),
+                    "candidate_drawing_quality_count": candidate_qa_count,
+                    "candidate_drawing_quality_suppressed_count": candidate_qa_suppressed_count,
                     "low_confidence_count": len(low_conf),
+                    "continuity_filter_suppressed_count": result_meta.get(
+                        "continuity_filter_suppressed_count",
+                        0,
+                    ),
                 },
+                "continuity_filter_diagnostics": result_meta.get(
+                    "continuity_filter_diagnostics",
+                    [],
+                ),
+                "candidate_drawing_quality_diagnostics": result_meta.get(
+                    "candidate_drawing_quality_diagnostics",
+                    [],
+                ),
                 # KPI(recall_lower_bound) 산출용 — 결정론적으로 잡힌 위반의 equipment_id 집합.
                 "deterministic_equipment_ids": sorted({
                     str(v.get("equipment_id") or v.get("handle") or "")
@@ -2045,6 +2111,22 @@ def _to_law_references(query_result: list[dict]) -> list[LawReference]:
     return refs
 
 
+def _review_item_identity(item: dict) -> tuple:
+    vtype = str(item.get("violation_type") or item.get("issue_type") or "")
+    group_id = str(item.get("group_id") or "")
+    if group_id:
+        return ("group", vtype, group_id)
+    related = tuple(
+        sorted(str(h) for h in (item.get("related_handles") or []) if h)
+    )
+    if related:
+        return ("related", vtype, *related)
+    display = str(item.get("display_object_id") or "")
+    if display:
+        return ("display", vtype, display)
+    return ("single", vtype, str(item.get("equipment_id") or ""))
+
+
 def _violations_from_items(items: list) -> list[ViolationItem]:
     """ReportAgent items → AgentState ViolationItem 형식 변환"""
     out: list[ViolationItem] = []
@@ -2069,6 +2151,8 @@ def _violations_from_items(items: list) -> list[ViolationItem]:
             "related_handles",
             "group_id",
             "display_object_id",
+            "evidence_strength",
+            "pipe_evidence",
         ):
             if item.get(extra_key) is not None:
                 row[extra_key] = item.get(extra_key)
@@ -2129,21 +2213,27 @@ def _build_pending_fixes(
     laws = retrieved_laws or []
     violation_by_eq: dict[str, dict] = {}
     violation_by_pair: dict[tuple[str, str], dict] = {}
+    violation_by_group: dict[str, dict] = {}
     for item in violation_items or []:
         eq = str(item.get("equipment_id") or "")
         vt = str(item.get("violation_type") or "")
+        group = str(item.get("group_id") or "")
         if eq:
             violation_by_eq.setdefault(eq, item)
         if eq and vt:
             violation_by_pair.setdefault((eq, vt), item)
+        if group:
+            violation_by_group.setdefault(group, item)
     result: list[PendingFix] = []
     for fix in fixes:
         eq_id    = fix.get("equipment_id", "")
         proposed = fix.get("proposed_fix") or {}
         action   = proposed.get("action") or proposed.get("type") or ""
         fix_vtype = str(fix.get("violation_type") or "")
+        fix_group = str(fix.get("group_id") or "")
         violation = (
-            violation_by_pair.get((str(eq_id), fix_vtype))
+            violation_by_group.get(fix_group)
+            or violation_by_pair.get((str(eq_id), fix_vtype))
             or violation_by_eq.get(str(eq_id))
             or {}
         )
