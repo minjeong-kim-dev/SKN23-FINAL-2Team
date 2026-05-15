@@ -4,11 +4,12 @@ import {
   Check,
   ChevronRight,
   Eye,
-  MousePointerClick,
+  Layers,
   X,
 } from "lucide-react";
 import { C } from "../../constants/theme";
 import { labelForAutoFixType } from "../../utils/cadUtils";
+import type { CreationProposal } from "../../store/agentStore";
 
 function isDrawingQaViolation(v: any) {
   const source = v?._source || v?.source;
@@ -235,6 +236,76 @@ export function ViolationDetailModal({
   );
 }
 
+export function CreationProposalPane({
+  proposals,
+  onApprove,
+  onReject,
+}: {
+  proposals: CreationProposal[];
+  onApprove: (proposalId: string) => void;
+  onReject: (proposalId: string, handles: string[]) => void;
+}) {
+  if (!proposals || proposals.length === 0) return null;
+
+  return (
+    <section
+      className="rounded-xl p-3 mb-3"
+      style={{
+        background: "rgba(14,165,233,0.06)",
+        border: `1px solid rgba(14,165,233,0.3)`,
+      }}
+    >
+      <h3 className="mb-3 flex items-center gap-2 text-[13px] font-semibold" style={{ color: "#7dd3fc" }}>
+        <Layers className="h-4 w-4" />
+        생성 제안 ({proposals.length}건) — 승인 또는 취소
+      </h3>
+      <div className="space-y-2">
+        {proposals.map((p) => (
+          <div
+            key={p.proposal_id}
+            className="rounded-lg px-3 py-2"
+            style={{
+              background: "rgba(2,6,23,0.5)",
+              border: `1px solid rgba(14,165,233,0.2)`,
+            }}
+          >
+            <p className="mb-2 text-[12px] font-medium" style={{ color: C.textPrimary }}>
+              {p.description}
+            </p>
+            <div className="flex flex-wrap gap-1 mb-2">
+              {p.layers.map((l) => (
+                <span
+                  key={l}
+                  className="rounded px-1.5 py-0.5 text-[10px]"
+                  style={{ background: "rgba(14,165,233,0.15)", color: "#7dd3fc", border: "1px solid rgba(14,165,233,0.3)" }}
+                >
+                  {l}
+                </span>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => onReject(p.proposal_id, p.handles)}
+                className="rounded px-2 py-1 text-[11px] transition-colors hover:bg-red-900/20"
+                style={{ color: "#fca5a5", border: "1px solid rgba(248,113,113,0.3)" }}
+              >
+                취소
+              </button>
+              <button
+                onClick={() => onApprove(p.proposal_id)}
+                className="rounded px-3 py-1 text-[11px] font-semibold text-white transition-transform active:scale-95"
+                style={{ background: "#0ea5e9" }}
+              >
+                승인
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export function ViolationPane({
   violations,
   resolved,
@@ -243,6 +314,9 @@ export function ViolationPane({
   onZoom,
   onApproveAll,
   onRejectAll,
+  pendingProposals = [],
+  onApproveProposal,
+  onRejectProposal,
 }: any) {
   const [detailEnt, setDetailEnt] = useState<any>(null);
   const [reviewListMode, setReviewListMode] = useState<"pending" | "completed">("pending");
@@ -290,10 +364,23 @@ export function ViolationPane({
   );
   const visibleGroups = reviewListMode === "completed" ? completedGroups : pendingGroups;
 
+  const hasProposals = Array.isArray(pendingProposals) && pendingProposals.length > 0;
+
   if (!violations || violations.length === 0) {
     return (
-      <div className="p-4 text-center text-[12px]" style={{ color: C.textMuted }}>
-        검토·수정 대기 항목이 없습니다.
+      <div className="p-4">
+        {hasProposals && onApproveProposal && onRejectProposal && (
+          <CreationProposalPane
+            proposals={pendingProposals}
+            onApprove={onApproveProposal}
+            onReject={onRejectProposal}
+          />
+        )}
+        {!hasProposals && (
+          <div className="text-center text-[12px]" style={{ color: C.textMuted }}>
+            검토·수정 대기 항목이 없습니다.
+          </div>
+        )}
       </div>
     );
   }
@@ -328,6 +415,14 @@ export function ViolationPane({
           border: `1px solid ${C.border}`,
         }}
       >
+        {hasProposals && onApproveProposal && onRejectProposal && (
+          <CreationProposalPane
+            proposals={pendingProposals}
+            onApprove={onApproveProposal}
+            onReject={onRejectProposal}
+          />
+        )}
+
         <section
           className="rounded-xl p-3"
           style={{

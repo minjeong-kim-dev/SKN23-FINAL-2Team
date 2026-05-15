@@ -20,9 +20,11 @@ import { Header, TabBar, InputBar } from "./chat/ChatLayout";
 import { ViolationPane } from "./cad/ViolationReview";
 import { getDocumentApiHeaders, isAgentApiRegistered } from "../utils/documentApiAuth";
 import DogLoadingGame from "./chat/loading/DogLoadingGame";
+import TetrisLoadingGame from "./chat/loading/TetrisLoadingGame";
 
 type View = "idle" | "sessions" | "chat";
 type TabId = "chat" | "violations";
+type LoadingGameKind = "dog" | "tetris";
 
 const fmtDate = (iso: string) => {
   if (!iso) return "";
@@ -67,7 +69,7 @@ const filterExistingTempSpecIds = async (ids: string[]) => {
 };
 
 export default function ChatApp() {
-  const { sendMessage, isConnected, connectionStatus } = useSocket();
+  const { sendMessage, isConnected, connectionStatus, viewCenter } = useSocket();
   const {
     messages: chat,
     reviewResults: violations,
@@ -88,6 +90,8 @@ export default function ChatApp() {
     setActiveObjectIds,
     drawingState,
     fileFingerprint,
+    pendingCreationProposals,
+    removeCreationProposal,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -103,11 +107,14 @@ export default function ChatApp() {
   const [showDomainDropdown, setShowDomainDropdown] = useState(false);
   const [buttonReviewing, setButtonReviewing] = useState(false);
   const [chatGenerating, setChatGenerating] = useState(false);
+  const [loadingGameKind, setLoadingGameKind] = useState<LoadingGameKind>("dog");
+  const [loadingGameOpen, setLoadingGameOpen] = useState(false);
   const [loadingDots, setLoadingDots] = useState("");
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
   const sessionIdRef = useRef("");
+  const prevLoadingGameActiveRef = useRef(false);
   const reviewTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReviewRef = useRef<{
     domain: string;
@@ -162,6 +169,7 @@ export default function ChatApp() {
       !resolved.has(String(v.violation.id)),
   ).length;
   const selectedObjectCount = activeObjectIds?.length || 0;
+  const loadingGameActive = reviewing || chatGenerating;
   const drawingReviewBlocked =
     drawingState?.changeMode === "INCREMENTAL_PENDING" ||
     drawingState?.changeMode === "FULL_RESYNC_PENDING" ||
@@ -196,6 +204,17 @@ export default function ChatApp() {
     }, 500);
     return () => clearInterval(interval);
   }, [buttonReviewing]);
+
+  useEffect(() => {
+    if (loadingGameActive && !prevLoadingGameActiveRef.current) {
+      setLoadingGameKind(Math.random() < 0.5 ? "dog" : "tetris");
+      setLoadingGameOpen(false);
+    }
+    if (!loadingGameActive) {
+      setLoadingGameOpen(false);
+    }
+    prevLoadingGameActiveRef.current = loadingGameActive;
+  }, [loadingGameActive]);
 
   useEffect(() => {
     if (view === "sessions") {
@@ -436,6 +455,7 @@ export default function ChatApp() {
         session_id: sid,
         active_object_ids: activeObjectIds,
         cad_session_id: cadSid,
+        ...(viewCenter ? { view_center_x: viewCenter.x, view_center_y: viewCenter.y } : {}),
       });
     },
     [
@@ -818,6 +838,16 @@ export default function ChatApp() {
     }
   };
 
+  const approveProposal = (proposalId: string) => {
+    sendMessage("APPROVE_ENTITY", { proposal_id: proposalId });
+    removeCreationProposal(proposalId);
+  };
+
+  const rejectProposal = (proposalId: string, handles: string[]) => {
+    sendMessage("REJECT_ENTITY", { proposal_id: proposalId, handles });
+    removeCreationProposal(proposalId);
+  };
+
   const reject = async (vid: string) => {
     try {
       if (vid === "ALL" && sessionId) {
@@ -1027,11 +1057,47 @@ export default function ChatApp() {
                   <ChatStatusStrip agentName={agent} />
                 </div>
               )}
-              {reviewing && (
-                <DogLoadingGame
-                  active={reviewing}
-                  title="도면을 분석하는 중입니다..."
-                />
+              {loadingGameActive && (
+                <div className="px-6">
+                  <div className="rounded-lg border border-slate-800/70 bg-slate-950/20 px-3 py-2">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="h-2 w-2 rounded-full bg-orange-500 shadow-[0_0_10px_rgba(249,115,22,0.75)]" />
+                        <span className="truncate text-[12px] font-semibold text-orange-300">
+                          대기 게임
+                        </span>
+                        <span className="truncate text-[11px] text-slate-500">
+                          {loadingGameKind === "dog" ? "강아지 점프" : "테트리스"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLoadingGameOpen((value) => !value)}
+                        className="shrink-0 rounded-md border border-slate-700/70 bg-slate-900/60 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100"
+                      >
+                        {loadingGameOpen ? "접기" : "게임 열기"}
+                      </button>
+                    </div>
+
+                    {loadingGameOpen && (
+                      <div className="mt-3">
+                        {loadingGameKind === "dog" ? (
+                          <DogLoadingGame
+                            active={loadingGameActive}
+                            title="강아지 점프"
+                            subtitle="Space로 점프하고 뼈다귀를 먹어 점수를 얻을 수 있습니다."
+                          />
+                        ) : (
+                          <TetrisLoadingGame
+                            active={loadingGameActive}
+                            title="테트리스"
+                            subtitle="방향키와 Space로 조작할 수 있습니다."
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
               {domainMismatch && (
                 <div className="rounded-xl border border-yellow-500/40 bg-yellow-500/10 p-4 space-y-3 shadow-lg shadow-yellow-500/5">
@@ -1060,6 +1126,9 @@ export default function ChatApp() {
                 onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
                 onApproveAll={() => approve("ALL")}
                 onRejectAll={() => reject("ALL")}
+                pendingProposals={pendingCreationProposals}
+                onApproveProposal={approveProposal}
+                onRejectProposal={rejectProposal}
               />
             </div>
           </div>

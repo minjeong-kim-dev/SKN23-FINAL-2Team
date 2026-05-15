@@ -543,7 +543,7 @@ export default function DogLoadingGame({
       ref={wrapperRef}
       tabIndex={0}
       onKeyDown={handleKeyDown}
-      className="mx-auto mt-10 flex w-full flex-col items-center px-2 outline-none"
+      className="mx-auto mt-3 flex w-full flex-col items-center px-1 outline-none"
     >
       <div className="relative w-full overflow-hidden rounded-2xl border border-slate-700/60 bg-slate-950/30 px-3 py-3 shadow-[0_0_40px_rgba(15,23,42,0.55)]">
         <div className="mb-2 flex items-start justify-between gap-3">

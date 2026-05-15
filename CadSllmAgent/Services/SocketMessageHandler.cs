@@ -98,6 +98,10 @@ namespace CadSllmAgent.Services
                         HandleCadAction(root, ed);
                         break;
 
+                    case "CLEAR_ZOOM_HIGHLIGHT":
+                        ClearZoomHighlight(doc);
+                        break;
+
                     case "CANCEL_REVIEW":
                         ApiClient.CancelCurrentSend();
                         ed?.WriteMessage("\n[CAD-Agent] 도면 분석 중단 요청을 받았습니다.\n");
@@ -125,6 +129,23 @@ namespace CadSllmAgent.Services
         {
             try
             {
+                // 현재 뷰포트 중심 좌표를 먼저 전송 (그리기 위치 결정용)
+                if (ed != null)
+                {
+                    try
+                    {
+                        var view = ed.GetCurrentView();
+                        double vcx = view.CenterPoint.X;
+                        double vcy = view.CenterPoint.Y;
+                        _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            action = "VIEW_CENTER",
+                            payload = new { x = vcx, y = vcy }
+                        }));
+                    }
+                    catch { /* 뷰포트 정보 없어도 추출은 계속 */ }
+                }
+
                 // 전체 도면은 항상 추출. 선택이 있으면 같은 요청에 선택 구간 스냅샷을 추가로 실어
                 // 서버/LLM이 전체 맥락과 관심 영역을 함께 보도록 함.
                 ed?.WriteMessage($"\n[CAD-Agent] 도면 전체 추출 중... 도메인={domainType} (선택이 있으면 해당 구간 스냅샷도 함께 전송)\n");
@@ -408,6 +429,12 @@ namespace CadSllmAgent.Services
                 if (isCreateMode)
                 {
                     // ── 모드 A: 신규 객체 생성 ────────────────────────────────
+                    // batch_proposal_id 읽기 (배치 생성 핸들 추적용)
+                    string batchProposalId = "";
+                    if (payload.TryGetProperty("batch_proposal_id", out var bpProp)
+                        && bpProp.ValueKind == System.Text.Json.JsonValueKind.String)
+                        batchProposalId = bpProp.GetString() ?? "";
+
                     bool success;
                     string createdHandle = "";
                     using (DrawingRevisionTracker.SuppressDirtyEvents())
@@ -437,6 +464,8 @@ namespace CadSllmAgent.Services
                             success = success,
                             type    = fix.Type ?? "CREATE_ENTITY",
                             layer   = resultLayer,
+                            handle  = createdHandle,
+                            batch_proposal_id = batchProposalId,
                             message = success
                                 ? $"새 객체가 CAD에 추가되었습니다 (레이어: {resultLayer})"
                                 : "객체 생성 실패: 좌표 또는 블록명을 확인하세요.",
@@ -756,7 +785,7 @@ namespace CadSllmAgent.Services
                     x1 - margin, y1 - margin, x2 + margin, y2 + margin);
                 cloud.Layer = ZoomHighlightLayer;
                 cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 2); // 노란색(2=yellow)
+                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 150); // 하늘파랑(150) — 수정/생성 제안
                 cloud.ConstantWidth = System.Math.Clamp((x2 - x1 + y2 - y1) * 0.003, 3.0, 20.0);
                 btr.AppendEntity(cloud);
                 tr.AddNewlyCreatedDBObject(cloud, true);
@@ -807,6 +836,38 @@ namespace CadSllmAgent.Services
             }
 
             return false;
+        }
+
+        private static void ClearZoomHighlight(Document? doc)
+        {
+            if (doc == null) return;
+            try
+            {
+                using var tr = doc.TransactionManager.StartTransaction();
+                var db = doc.Database;
+                var bt  = (Autodesk.AutoCAD.DatabaseServices.BlockTable)tr.GetObject(
+                    db.BlockTableId, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                var btr = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)tr.GetObject(
+                    bt[Autodesk.AutoCAD.DatabaseServices.BlockTableRecord.ModelSpace],
+                    Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite);
+
+                var toErase = new List<Autodesk.AutoCAD.DatabaseServices.ObjectId>();
+                foreach (Autodesk.AutoCAD.DatabaseServices.ObjectId oid in btr)
+                {
+                    var obj = tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                    if (obj is Autodesk.AutoCAD.DatabaseServices.Entity ent
+                        && ent.Layer == ZoomHighlightLayer)
+                        toErase.Add(oid);
+                }
+                foreach (var oid in toErase)
+                    tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite).Erase();
+                tr.Commit();
+                CadDebugLog.Info($"ClearZoomHighlight: {toErase.Count}개 삭제");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ClearZoomHighlight", ex);
+            }
         }
 
         private static async void CommitAutoFixDeltaAsync(List<string> handles, bool appended = false)
