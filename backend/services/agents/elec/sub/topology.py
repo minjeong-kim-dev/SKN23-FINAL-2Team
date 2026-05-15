@@ -41,6 +41,7 @@ _log = logging.getLogger(__name__)
 # 상수
 _CONN_TOL             = 50.0    # 끝점 연결 허용 오차 (도면 단위, mm 기준)
 _BREAK_DETECT_MAX_MM  = 200.0   # 이 거리 이내 미연결 쌍은 단선 후보 (mm)
+_ISOLATED_DEVICE_MAX_GAP_MM = 1500.0
 _BLOCK_CONN_TOL_MUL   = 1.5
 _MAX_LINES            = 5000
 _MIN_WIRE_LENGTH_MM   = 300.0
@@ -62,11 +63,12 @@ _EXCLUDED_WIRE_LAYER_RE = re.compile(
 )
 # 다형(점선/파선) 선종: 이 선종끼리 gap은 의도적 패턴이며 단선이 아님
 _DASHED_LINETYPE_RE = re.compile(
-    r"^(?:G[0-9]+|F[0-9]+|DASHED|HIDDEN|DOTTED|PHANTOM|DIVIDE|ZIGZAG|CENTER2?|DOT)",
+    r"^(?:G[0-9]+|F[0-9]+|HID[0-9]*|DASHED|HIDDEN|DOTTED|PHANTOM|DIVIDE|ZIGZAG|CENTER2?|DOT|지중|매설|숨은|은선)",
     re.IGNORECASE,
 )
 _WIRE_LAYER_RE = re.compile(
-    r"(?:^|[-_ ])(?:E|EL|ELEC|WIRE|CABLE|LIGHT|LIGHTING|POWER|SOCKET|OUTLET|CONDUIT|CIRCUIT|GROUND|GND|GRD|TRAY|DUCT)(?:$|[-_ ])",
+    r"(?:^|[-_ ])(?:E\d+|W\d+|E|W|EL|ELEC|WIRE|CABLE|LIGHT|LIGHTING|POWER|SOCKET|OUTLET|CONDUIT|CIRCUIT|GROUND|GND|GRD|TRAY|DUCT)(?:$|[-_ ])"
+    r"|전등|조명|전기|배선|콘센트|회로|전원",
     re.IGNORECASE,
 )
 _WIRE_TEXT_RE = re.compile(
@@ -97,9 +99,19 @@ _DEVICE_CATEGORIES: frozenset[str] = frozenset({
     "HEATER",       # 전기 히터
 })
 
-# 블록명 접두사로 디바이스를 판별하는 패턴 (category 필드가 없는 경우 폴백)
+# 블록명/레이어명으로 디바이스를 판별하는 패턴 (category 필드가 없는 경우 폴백)
+# 한국어 블록명("콘센트", "조명", "스위치" 등) 포함
 _DEVICE_NAME_RE = re.compile(
-    r"(LIGHT|LT|LAMP|EXIT|EM|SW|SWITCH|SOCKET|OUTLET|PLUG|FAN|MOTOR|SENSOR|HEATER)",
+    r"(LIGHT|LT|LAMP|EXIT|EM|SW|SWITCH|SOCKET|OUTLET|PLUG|FAN|MOTOR|SENSOR|HEATER"
+    r"|콘센트"          # 콘센트
+    r"|조명"                # 조명
+    r"|전등"                # 전등
+    r"|비상등"          # 비상등
+    r"|스위치"          # 스위치
+    r"|환풍기"          # 환풍기
+    r"|방향지시기" # 방향지시기(비상유도등)
+    r"|감지기"          # 감지기
+    r"|E-OUTLET|E-SOCKET|E-LIGHT|E-SWITCH)",
     re.IGNORECASE,
 )
 
@@ -200,6 +212,73 @@ def _point_line_distance(p: tuple[float, float], a: tuple[float, float], b: tupl
     return abs(v[0] * (a[1] - p[1]) - (a[0] - p[0]) * v[1]) / length
 
 
+def _point_in_unordered_bbox(point: tuple[float, float], bbox: dict, margin: float = 0.0) -> bool:
+    try:
+        x1 = float(bbox["x1"])
+        y1 = float(bbox["y1"])
+        x2 = float(bbox["x2"])
+        y2 = float(bbox["y2"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    left, right = min(x1, x2), max(x1, x2)
+    bottom, top = min(y1, y2), max(y1, y2)
+    return left - margin <= point[0] <= right + margin and bottom - margin <= point[1] <= top + margin
+
+
+def _arc_can_bridge_route(arc: dict, line_a: dict, line_b: dict) -> bool:
+    arc_layer, arc_linetype = _route_signature(arc)
+    a_layer, a_linetype = _route_signature(line_a)
+    b_layer, b_linetype = _route_signature(line_b)
+    default_types = {"", "CONTINUOUS", "BYLAYER", "BYBLOCK"}
+    if arc_linetype not in default_types and arc_linetype in {a_linetype, b_linetype}:
+        return True
+    return bool(arc_layer and arc_layer in {a_layer, b_layer})
+
+
+def _arc_bridges_wire_endpoints(
+    raw_lines: list[dict],
+    line_a: dict | None,
+    line_b: dict | None,
+    point_a: tuple[float, float],
+    point_b: tuple[float, float],
+    unit_factor: float,
+) -> bool:
+    if not line_a or not line_b:
+        return False
+    gap = _dist(point_a, point_b)
+    margin = max(10.0 / max(unit_factor, 1e-9), gap * 0.1)
+    for arc in raw_lines:
+        if _etype(arc) != "ARC":
+            continue
+        if not _arc_can_bridge_route(arc, line_a, line_b):
+            continue
+        bbox = arc.get("bbox")
+        if not isinstance(bbox, dict):
+            continue
+        if _point_in_unordered_bbox(point_a, bbox, margin) and _point_in_unordered_bbox(point_b, bbox, margin):
+            return True
+    return False
+
+
+def _arc_bridge_candidates(
+    arc: dict,
+    lines: list[dict],
+    eps_list: list[tuple],
+    unit_factor: float,
+    tol: float,
+) -> list[tuple[int, str, tuple[float, float]]]:
+    bbox = arc.get("bbox")
+    if not isinstance(bbox, dict):
+        return []
+    margin = max(tol, 10.0 / max(unit_factor, 1e-9))
+    candidates: list[tuple[int, str, tuple[float, float]]] = []
+    for idx, (start, end) in enumerate(eps_list):
+        for side, point in (("start", start), ("end", end)):
+            if point and _point_in_unordered_bbox(point, bbox, margin):
+                candidates.append((idx, side, point))
+    return candidates
+
+
 def _is_short_route_gap_fragment(
     handle: str,
     line: dict,
@@ -240,20 +319,26 @@ def _is_device(block: dict) -> bool:
 
     판별 우선순위:
       1. block.category 필드: elec_attr_extractor 또는 mapping_agent가 부여한 확정 카테고리
-      2. effective_name 또는 block_name 패턴: category 필드가 없을 때 이름 기반 폴백
+      2. effective_name 또는 block_name 패턴 (한/영 혼용)
+      3. layer 이름 패턴: E-OUTLET, E-SOCKET, E-LIGHT, E-SWITCH 등
     """
     # 1순위: category 필드 직접 확인
     category = str(block.get("category") or "").upper().strip()
     if category and category in _DEVICE_CATEGORIES:
         return True
 
-    # 2순위: 블록 이름 패턴 매칭
+    # 2순위: 블록 이름 패턴 매칭 (한국어·영문 혼용)
     name = str(
         block.get("effective_name") or
         block.get("block_name") or
         block.get("standard_name") or ""
-    ).upper()
+    )
     if name and bool(_DEVICE_NAME_RE.search(name)):
+        return True
+
+    # 3순위: 레이어명 패턴 매칭 (E-OUTLET, E-SOCKET, E-LIGHT, E-SWITCH)
+    layer = str(block.get("layer") or "")
+    if layer and bool(_DEVICE_NAME_RE.search(layer)):
         return True
 
     return False
@@ -443,8 +528,6 @@ def _is_wire_candidate(
     if raw == "ARC":
         return False
     layer = str(e.get("layer") or "")
-    if _EXCLUDED_WIRE_LAYER_RE.search(layer):
-        return False
     if raw in {"POLYLINE", "LWPOLYLINE"} and (
         e.get("is_closed") is True
         or str(e.get("closed") or "").lower() == "true"
@@ -454,6 +537,8 @@ def _is_wire_candidate(
     has_wire_attr = bool(e.get("cable_sqmm") or e.get("voltage"))
     has_wire_text = _near_wire_annotation(e, texts, _annotation_near_distance(drawing_intent, unit_factor))
     is_grounding = drawing_intent == "GROUNDING_PLAN"
+    if _EXCLUDED_WIRE_LAYER_RE.search(layer) and not (is_grounding and (has_wire_attr or has_wire_text)):
+        return False
     if _entity_inside_any_bbox(e, terminal_bboxes, margin=20.0 / max(unit_factor, 1e-9)):
         if not (is_grounding and (has_wire_attr or has_wire_text)):
             return False
@@ -480,14 +565,14 @@ def _wire_suppression_reason(
         return "not_line_like"
     if raw == "ARC":
         return "arc_shape"
-    if _EXCLUDED_WIRE_LAYER_RE.search(layer):
-        return "excluded_layer"
     if raw in {"POLYLINE", "LWPOLYLINE"} and (e.get("is_closed") is True or str(e.get("closed") or "").lower() == "true"):
         return "closed_shape"
     has_wire_layer = bool(_WIRE_LAYER_RE.search(layer))
     has_wire_attr = bool(e.get("cable_sqmm") or e.get("voltage"))
     has_wire_text = _near_wire_annotation(e, texts, _annotation_near_distance(drawing_intent, unit_factor))
     is_grounding = drawing_intent == "GROUNDING_PLAN"
+    if _EXCLUDED_WIRE_LAYER_RE.search(layer) and not (is_grounding and (has_wire_attr or has_wire_text)):
+        return "excluded_layer"
     if _entity_inside_any_bbox(e, terminal_bboxes, margin=20.0 / max(unit_factor, 1e-9)):
         if not (is_grounding and (has_wire_attr or has_wire_text)):
             return "inside_terminal_symbol"
@@ -924,6 +1009,43 @@ class ElecTopologyBuilder:
                         uf.union(i, j)
                         break
 
+        # [2-b] ARC 연결 보강: ARC는 선 후보에서는 제외되지만, 코너/엘보 연결선으로
+        # 두 배선 끝점을 잇는 경우가 많으므로 회로 그래프에서는 연결 요소로 반영한다.
+        arc_bridge_connections: list[dict] = []
+        arc_gap_max = _BREAK_DETECT_MAX_MM / max(unit_factor, 1e-9)
+        for arc in raw_lines:
+            if _etype(arc) != "ARC":
+                continue
+            candidates = _arc_bridge_candidates(arc, lines, eps_list, unit_factor, self.tol)
+            if len(candidates) < 2:
+                continue
+            for pos_a in range(len(candidates)):
+                idx_a, side_a, point_a = candidates[pos_a]
+                for idx_b, side_b, point_b in candidates[pos_a + 1:]:
+                    if idx_a == idx_b or uf.find(idx_a) == uf.find(idx_b):
+                        continue
+                    gap = _dist(point_a, point_b)
+                    if gap > arc_gap_max:
+                        continue
+                    if not _arc_can_bridge_route(arc, lines[idx_a], lines[idx_b]):
+                        continue
+                    uf.union(idx_a, idx_b)
+                    arc_bridge_connections.append({
+                        "arc_handle": str(arc.get("handle") or ""),
+                        "from_handle": str(lines[idx_a].get("handle") or ""),
+                        "from_side": side_a,
+                        "to_handle": str(lines[idx_b].get("handle") or ""),
+                        "to_side": side_b,
+                        "gap_mm": round(gap * unit_factor, 2),
+                    })
+                    _log.debug(
+                        "[ElecTopology] ARC bridge connected: %s %s(%s) ↔ %s(%s) gap=%.1f",
+                        arc.get("handle"),
+                        lines[idx_a].get("handle"), side_a,
+                        lines[idx_b].get("handle"), side_b,
+                        gap * unit_factor,
+                    )
+
         # [3] Annotation Bridging
         # [3] Annotation Bridging
         virtual_connections: list[dict] = []
@@ -1043,6 +1165,7 @@ class ElecTopologyBuilder:
             # 회로 끝점과의 거리 기준으로 가장 가까운 circuit_run에 연결
             # 동일 블록이 여러 회로 끝점에 닿는 경우 최근접 1개에만 연결
             best_dist = blk_tol  # 허용 오차 이내에서만 연결
+            best_run = None
             for run in circuit_runs:
                 for hi in run["handles"]:
                     idx = handle_to_idx.get(hi)
@@ -1132,8 +1255,55 @@ class ElecTopologyBuilder:
             if not connected:
                 dangling.append(ep)
 
+        # 고립된 디바이스(회로에 연결되지 않은 device block) 감지
+        # device_graph에 없는 device block = LINE 끝점이 blk_tol 이내에 없음
+        isolated_devices: list[dict] = []
+        isolated_device_max_gap_raw = _ISOLATED_DEVICE_MAX_GAP_MM / max(unit_factor, 1e-9)
+        if drawing_intent != "DETAIL_DRAWING":
+            for block in blocks:
+                bh = str(block.get("handle") or "")
+                if bh in panel_graph or bh in device_graph:
+                    continue
+                if not _is_device(block):
+                    continue
+                bc = _pt(block, "insert_point", "center", "position")
+                if not bc:
+                    continue
+                # 가장 가까운 LINE 끝점까지 거리 계산
+                nearest_gap_raw: float | None = None
+                nearest_line_handle: str = ""
+                for ep in all_eps:
+                    d = math.hypot(bc[0] - ep["x"], bc[1] - ep["y"])
+                    if nearest_gap_raw is None or d < nearest_gap_raw:
+                        nearest_gap_raw = d
+                        nearest_line_handle = ep["handle"]
+                if nearest_gap_raw is None or nearest_gap_raw > isolated_device_max_gap_raw:
+                    continue
+                category = str(block.get("category") or "").upper()
+                name = str(
+                    block.get("effective_name") or
+                    block.get("block_name") or
+                    block.get("standard_name") or ""
+                )
+                entry: dict = {
+                    "handle":   bh,
+                    "category": category or "DEVICE",
+                    "name":     name,
+                    "position": {"x": round(bc[0], 4), "y": round(bc[1], 4)},
+                }
+                if nearest_gap_raw is not None:
+                    entry["gap_mm"] = round(nearest_gap_raw * unit_factor, 2)
+                    entry["nearest_line_handle"] = nearest_line_handle
+                    # 가까운 dangling 끝점이 있으면 broken_segment 후보로도 기록
+                    entry["is_near_dangling"] = nearest_gap_raw <= break_max_raw
+                isolated_devices.append(entry)
+
         handle_to_linetype = {
             str(e.get("handle") or ""): str(e.get("linetype") or "").strip().upper()
+            for e in lines
+        }
+        handle_to_line = {
+            str(e.get("handle") or ""): e
             for e in lines
         }
 
@@ -1162,6 +1332,19 @@ class ElecTopologyBuilder:
                                 a["handle"], lt_a, b["handle"], lt_b, gap * unit_factor,
                             )
                             continue
+                        if _arc_bridges_wire_endpoints(
+                            raw_lines,
+                            handle_to_line.get(a["handle"]),
+                            handle_to_line.get(b["handle"]),
+                            (a["x"], a["y"]),
+                            (b["x"], b["y"]),
+                            unit_factor,
+                        ):
+                            _log.debug(
+                                "[ElecTopology] broken_segment suppressed by bridge ARC: %s <-> %s gap=%.1f",
+                                a["handle"], b["handle"], gap * unit_factor,
+                            )
+                            continue
                         reported.add(key)
                         broken_segments.append({
                             "handle_a": a["handle"], "side_a": a["side"],
@@ -1180,9 +1363,10 @@ class ElecTopologyBuilder:
         total_devices = sum(len(r["connected_devices"]) for r in clean_runs)
         _log.info(
             "[ElecTopology] runs=%d noise_removed=%d unconnected=%d "
-            "panels=%d devices=%d broken=%d virtual=%d",
+            "panels=%d devices=%d broken=%d isolated_devices=%d virtual=%d",
             len(clean_runs), noise_removed, unconnected,
-            len(panel_graph), total_devices, len(broken_segments), len(virtual_connections),
+            len(panel_graph), total_devices, len(broken_segments),
+            len(isolated_devices), len(virtual_connections),
         )
 
         return {
@@ -1193,7 +1377,9 @@ class ElecTopologyBuilder:
             "panel_graph":         panel_graph,
             "terminal_candidates": terminal_candidates,
             "broken_segments":     broken_segments,
+            "isolated_devices":    isolated_devices,
             "virtual_connections": virtual_connections,
+            "arc_bridge_connections": arc_bridge_connections,
             "dangling_endpoints":  dangling,
             "device_graph": device_graph,
             "summary": {
@@ -1209,9 +1395,11 @@ class ElecTopologyBuilder:
                 "unconnected_wires":  unconnected,
                 "panel_count":        len(panel_graph),
                 "device_count":       len(device_graph),
+                "isolated_device_count": len(isolated_devices),
                 "terminal_candidate_count": len(terminal_candidates),
                 "broken_count":       len(broken_segments),
                 "virtual_conn_count": len(virtual_connections),
+                "arc_bridge_count":   len(arc_bridge_connections),
                 "noise_removed":      noise_removed,
                 "unit_factor":        unit_factor,
             },
