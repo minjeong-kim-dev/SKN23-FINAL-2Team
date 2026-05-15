@@ -407,6 +407,46 @@ def _is_weak_generic_pipe_candidate(el: dict, run: dict | None = None) -> bool:
     return bool(_is_generic_non_pipe_layer(el) and not _has_strong_pipe_evidence(el, run))
 
 
+def _has_weak_topology_pipe_context(
+    el: dict,
+    *,
+    unit_factor: float = 1.0,
+) -> bool:
+    if _is_pipe_symbol_fragment(el):
+        return False
+    return bool(
+        str(el.get("topology_pipe_evidence") or "") in _WEAK_TOPOLOGY_EVIDENCE
+        and _line_length_mm(el, unit_factor) >= _MIN_DANGLING_LENGTH_MM
+    )
+
+
+def _allow_weak_context_for_qa_pair(
+    a_el: dict,
+    b_el: dict,
+    a_run: dict | None = None,
+    b_run: dict | None = None,
+    *,
+    unit_factor: float = 1.0,
+) -> bool:
+    """Allow weak generic pipe candidates when paired with strong pipe evidence.
+
+    User CAD layers are often named L2/L3/TEX, so one side of a physical gas
+    pipe gap may only carry topology's layer/annotation-style hint. We keep
+    purely weak pairs suppressed, but do not drop a same-candidate gap when the
+    other side has explicit pipe evidence such as GAS/diameter attributes.
+    """
+    return bool(
+        (
+            _has_strong_pipe_evidence(a_el, a_run)
+            and _has_weak_topology_pipe_context(b_el, unit_factor=unit_factor)
+        )
+        or (
+            _has_strong_pipe_evidence(b_el, b_run)
+            and _has_weak_topology_pipe_context(a_el, unit_factor=unit_factor)
+        )
+    )
+
+
 def _is_connectable_pipe_geometry(
     el: dict,
     run: dict | None = None,
@@ -525,7 +565,7 @@ def _is_orphan_pipe_annotation_text(text: str) -> bool:
     compact = str(text or "").replace(" ", "").upper()
     values = [float(v) for v in re.findall(r"\d+(?:\.\d+)?", text or "")]
     return bool(
-        compact in {"G", "GAS", "LPG", "LNG"}
+        compact in {"GAS", "LPG", "LNG"}
         or _SANITARY_SYSTEM_TEXT_RE.match(text or "")
         or compact.startswith("DN")
         or (compact.endswith("A") and compact[:-1].replace(".", "", 1).isdigit())
@@ -813,7 +853,7 @@ def run_drawing_qa_checks(
 
     # 1) Annotation-bridged gaps are normal drafting notation. A "G", "20A",
     # "DN20" etc. can intentionally interrupt a plotted pipe line so the text
-    # stays readable; these pairs should not become QA gap/mismatch issues.
+    # stays readable; these exact pairs should not become QA gap/mismatch issues.
     virtual_pairs: set[frozenset[str]] = set()
     virtual_handles: set[str] = set()
     virtual_annotation_handles: set[str] = set()
@@ -843,23 +883,41 @@ def run_drawing_qa_checks(
         run_b = run_by_handle.get(hb)
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
+        allow_weak_annotation_context = _allow_weak_context_for_qa_pair(
+            ea,
+            eb,
+            run_a,
+            run_b,
+            unit_factor=unit_factor,
+        )
         if not (
-            _is_connectable_pipe_geometry(ea, run_a, unit_factor=unit_factor)
-            and _is_connectable_pipe_geometry(eb, run_b, unit_factor=unit_factor)
+            _is_connectable_pipe_geometry(
+                ea,
+                run_a,
+                unit_factor=unit_factor,
+                allow_weak_annotation_context=allow_weak_annotation_context,
+            )
+            and _is_connectable_pipe_geometry(
+                eb,
+                run_b,
+                unit_factor=unit_factor,
+                allow_weak_annotation_context=allow_weak_annotation_context,
+            )
         ):
             continue
         gap_mm = float(gap.get("gap_mm") or 0)
         if gap_mm <= 0:
             continue
-        if (
-            _generic_line_near_pipe_annotation(ea, annotation_points, unit_factor)
-            or _generic_line_near_pipe_annotation(eb, annotation_points, unit_factor)
-        ):
-            continue
         weak_generic_pair = (
             _is_weak_generic_pipe_candidate(ea, run_a)
             or _is_weak_generic_pipe_candidate(eb, run_b)
         )
+        if (
+            weak_generic_pair
+            and allow_weak_annotation_context
+            and gap_mm < _MIN_DANGLING_LENGTH_MM
+        ):
+            continue
         proposed = _create_aligned_gap_fix(
             ea,
             eb,
@@ -919,7 +977,17 @@ def run_drawing_qa_checks(
         run_b = run_by_handle.get(hb)
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
-        allow_weak_annotation_context = ha in virtual_handles or hb in virtual_handles
+        allow_weak_annotation_context = (
+            ha in virtual_handles
+            or hb in virtual_handles
+            or _allow_weak_context_for_qa_pair(
+                ea,
+                eb,
+                run_a,
+                run_b,
+                unit_factor=unit_factor,
+            )
+        )
         if not (
             _is_connectable_pipe_geometry(
                 ea,
@@ -949,7 +1017,7 @@ def run_drawing_qa_checks(
         if (
             _has_only_annotation_style_evidence(ea, run_a)
             or _has_only_annotation_style_evidence(eb, run_b)
-        ):
+        ) and not allow_weak_annotation_context:
             continue
         weak_generic_pair = (
             _is_weak_generic_pipe_candidate(ea, run_a)
@@ -1011,7 +1079,17 @@ def run_drawing_qa_checks(
         run_b = run_by_handle.get(hb)
         if _is_pipe_symbol_fragment(ea) or _is_pipe_symbol_fragment(eb):
             continue
-        allow_weak_annotation_context = ha in virtual_handles or hb in virtual_handles
+        allow_weak_annotation_context = (
+            ha in virtual_handles
+            or hb in virtual_handles
+            or _allow_weak_context_for_qa_pair(
+                ea,
+                eb,
+                run_a,
+                run_b,
+                unit_factor=unit_factor,
+            )
+        )
         if not (
             _is_connectable_pipe_geometry(
                 ea,
@@ -1041,7 +1119,7 @@ def run_drawing_qa_checks(
         if (
             _has_only_annotation_style_evidence(ea, run_a)
             or _has_only_annotation_style_evidence(eb, run_b)
-        ):
+        ) and not allow_weak_annotation_context:
             continue
         weak_generic_pair = (
             _is_weak_generic_pipe_candidate(ea, run_a)
@@ -1189,10 +1267,24 @@ def run_drawing_qa_checks(
             confidence_reason="orphan_pipe_annotation",
         ))
 
-    # Deduplicate by handle/type.
-    deduped: dict[tuple[str, str], dict] = {}
+    # Deduplicate by geometry group when available. A single handle can have
+    # multiple independent gap/mismatch issues, so handle+type alone is too
+    # coarse for topology QA.
+    def _dedupe_key(issue: dict) -> tuple:
+        issue_type = str(issue.get("issue_type") or issue.get("violation_type") or "")
+        group_id = str(issue.get("group_id") or "")
+        if group_id:
+            return ("group", issue_type, group_id)
+        related = tuple(
+            sorted(str(h) for h in (issue.get("related_handles") or []) if h)
+        )
+        if related:
+            return ("related", issue_type, *related)
+        return ("single", issue_type, str(issue.get("equipment_id") or ""))
+
+    deduped: dict[tuple, dict] = {}
     for issue in issues:
-        key = (str(issue.get("equipment_id") or ""), str(issue.get("issue_type") or ""))
+        key = _dedupe_key(issue)
         prev = deduped.get(key)
         if prev is None or float(issue.get("confidence_score") or 0) > float(prev.get("confidence_score") or 0):
             deduped[key] = issue

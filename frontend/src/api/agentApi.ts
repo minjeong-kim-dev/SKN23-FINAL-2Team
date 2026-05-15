@@ -26,6 +26,7 @@ export interface AgentReviewRequest {
   activeObjectIds: string[];
   specDocumentIds?: string[];
   tempSpecIds?: string[];
+  projectId?: string;
   reviewMode: "KEC_ONLY" | "HYBRID";
   userPrompt?: string;
   orgId?: string;
@@ -81,6 +82,7 @@ export const agentApi = {
         active_object_ids: payload.activeObjectIds,
         spec_document_ids: specDocumentIds.length > 0 ? specDocumentIds : undefined,
         temp_spec_ids: tempSpecIds.length > 0 ? tempSpecIds : undefined,
+        project_id: payload.projectId || undefined,
         review_mode: payload.reviewMode,
         user_prompt: payload.userPrompt,
         org_id: orgId,

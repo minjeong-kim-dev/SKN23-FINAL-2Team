@@ -506,6 +506,12 @@ def split_entities_by_layer_role(
         e_type = str(e.get("raw_type") or e.get("type") or "").upper()
         if (
             e_type in ("TEXT", "MTEXT", "MLEADER", "LEADER")
+            and _is_pipe_annotation_text_entity(e, pipe_context=pipe_context)
+        ):
+            e = {**e, "metadata_role": "pipe_annotation"}
+
+        if (
+            e_type in ("TEXT", "MTEXT", "MLEADER", "LEADER")
             and not _is_pipe_annotation_text_entity(e, pipe_context=pipe_context)
         ):
             aux.append({**e, "layer_role": "aux", "metadata_role": "general_text"})

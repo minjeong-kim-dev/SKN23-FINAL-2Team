@@ -96,10 +96,23 @@ class S3Manager:
     
     def _upload_file_sync(self, s3_key: str, file_obj: UploadFile, use_kms: bool = False) -> str:
         """실제 파일을 S3에 업로드하는 동기 함수 (KMS 지원)"""
+        try:
+            file_obj.file.seek(0)
+        except (AttributeError, OSError):
+            pass
+
+        body = file_obj.file.read()
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        if not body:
+            raise ValueError(f"S3 upload source file is empty: {s3_key}")
+
         upload_kwargs = {
             'Bucket': self.bucket_name,
             'Key': s3_key,
-            'Body': file_obj.file,
+            'Body': body,
+            'ContentLength': len(body),
+            'ContentType': getattr(file_obj, "content_type", None) or "application/octet-stream",
             'ServerSideEncryption': 'AES256'
         }
         
@@ -108,6 +121,12 @@ class S3Manager:
             upload_kwargs['SSEKMSKeyId'] = self.kms_key_id
 
         self.s3_client.put_object(**upload_kwargs)
+        uploaded_size = self.head_object_size(s3_key)
+        if uploaded_size != len(body):
+            raise RuntimeError(
+                f"S3 upload verification failed for {s3_key}: "
+                f"expected {len(body)} bytes, got {uploaded_size}"
+            )
         return f"s3://{self.bucket_name}/{s3_key}"
 
     async def upload_file_async(self, s3_key: str, file_obj: UploadFile, use_kms: bool = False) -> str:

@@ -24,7 +24,7 @@ import threading
 from pathlib import Path
 
 import torch
-from sqlalchemy import select, text
+from sqlalchemy import bindparam, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from FlagEmbedding import BGEM3FlagModel
 from transformers import AutoTokenizer, AutoModelForCausalLM
@@ -280,6 +280,28 @@ async def get_embedding(text: str) -> list[float]:
     return await asyncio.to_thread(_encode)
 
 
+def _normalize_spec_guids(spec_guid) -> list[str]:
+    if not spec_guid:
+        return []
+
+    if isinstance(spec_guid, str):
+        raw_values = spec_guid.split(",") if "," in spec_guid else [spec_guid]
+    elif isinstance(spec_guid, (list, tuple, set)):
+        raw_values = list(spec_guid)
+    else:
+        raw_values = [spec_guid]
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in raw_values:
+        value = str(raw or "").strip()
+        if not value or value in seen:
+            continue
+        seen.add(value)
+        out.append(value)
+    return out
+
+
 # ──────────────────────────────────────────────
 # Dense 검색
 # ──────────────────────────────────────────────
@@ -287,14 +309,15 @@ async def get_embedding(text: str) -> list[float]:
 async def search_temp_chunks(
     db: AsyncSession,
     query_vector: list,
-    spec_guid: str | None,
+    spec_guid,
     org_id: str,
     limit: int = 5,
 ) -> list[TempDocumentChunk]:
     q = select(TempDocumentChunk).where(TempDocumentChunk.org_id == org_id)
 
-    if spec_guid:
-        q = q.where(TempDocumentChunk.temp_document_id == spec_guid)
+    spec_guids = _normalize_spec_guids(spec_guid)
+    if spec_guids:
+        q = q.where(TempDocumentChunk.temp_document_id.in_(spec_guids))
 
     q = q.order_by(TempDocumentChunk.dense_embedding.cosine_distance(query_vector)).limit(limit)
 
@@ -337,7 +360,7 @@ async def search_permanent_chunks(
 async def search_temp_chunks_lexical(
     db: AsyncSession,
     query: str,
-    spec_guid: str | None,
+    spec_guid,
     org_id: str,
     limit: int = 5,
 ) -> list[TempDocumentChunk]:
@@ -352,9 +375,10 @@ async def search_temp_chunks_lexical(
         "limit": limit,
     }
 
-    if spec_guid:
-        where_clauses.append("c.temp_document_id = :spec_guid")
-        params["spec_guid"] = spec_guid
+    spec_guids = _normalize_spec_guids(spec_guid)
+    if spec_guids:
+        where_clauses.append("c.temp_document_id IN :spec_guids")
+        params["spec_guids"] = spec_guids
 
     where_sql = " AND ".join(where_clauses)
 
@@ -370,6 +394,8 @@ async def search_temp_chunks_lexical(
         ORDER BY lexical_score DESC
         LIMIT :limit
     """)
+    if spec_guids:
+        stmt = stmt.bindparams(bindparam("spec_guids", expanding=True))
 
     result = await db.execute(stmt, params)
     rows = result.fetchall()
@@ -482,7 +508,7 @@ def _rrf_merge(
 async def hybrid_search_temp_chunks(
     db: AsyncSession,
     query: str,
-    spec_guid: str | None = None,
+    spec_guid=None,
     org_id: str = "",
     limit: int = 5,
 ) -> list[TempDocumentChunk]:
@@ -617,7 +643,7 @@ async def hybrid_search_permanent_chunks_with_rerank(
 async def hybrid_search_temp_chunks_with_rerank(
     db: AsyncSession,
     query: str,
-    spec_guid: str | None = None,
+    spec_guid=None,
     org_id: str = "",
     rrf_limit: int = 20,
     final_limit: int = 5,

@@ -617,8 +617,14 @@ namespace CadSllmAgent.Services
 
                 double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
                 bool bboxFound = false;
+                bool preferPayloadBBox = IsDrawingQualityZoomPayload(payload);
                 Autodesk.AutoCAD.DatabaseServices.ObjectId targetObjectId =
                     Autodesk.AutoCAD.DatabaseServices.ObjectId.Null;
+
+                if (preferPayloadBBox && TryReadPayloadBBox(payload, out x1, out y1, out x2, out y2))
+                {
+                    bboxFound = true;
+                }
 
                 // 1. 실시간 핸들 추적 (우선순위)
                 if (!string.IsNullOrEmpty(handle))
@@ -637,12 +643,15 @@ namespace CadSllmAgent.Services
                                 if (ent != null)
                                 {
                                     targetObjectId = objId;
-                                    var ext = ent.GeometricExtents;
-                                    x1 = ext.MinPoint.X;
-                                    y1 = ext.MinPoint.Y;
-                                    x2 = ext.MaxPoint.X;
-                                    y2 = ext.MaxPoint.Y;
-                                    bboxFound = true;
+                                    if (!preferPayloadBBox || !bboxFound)
+                                    {
+                                        var ext = ent.GeometricExtents;
+                                        x1 = ext.MinPoint.X;
+                                        y1 = ext.MinPoint.Y;
+                                        x2 = ext.MaxPoint.X;
+                                        y2 = ext.MaxPoint.Y;
+                                        bboxFound = true;
+                                    }
                                 }
                             }
                         }
@@ -653,19 +662,9 @@ namespace CadSllmAgent.Services
 
                 // 2. 캐시된 bbox(Python 송신값) 폴백
                 // bbox JSON 값이 null인 경우 GetProperty 호출 시 InvalidOperationException 발생 → 명시적 null guard
-                if (!bboxFound
-                    && payload.TryGetProperty("bbox", out var bbox)
-                    && bbox.ValueKind == JsonValueKind.Object)
+                if (!bboxFound && TryReadPayloadBBox(payload, out x1, out y1, out x2, out y2))
                 {
-                    try
-                    {
-                        x1 = bbox.GetProperty("x1").GetDouble();
-                        y1 = bbox.GetProperty("y1").GetDouble();
-                        x2 = bbox.GetProperty("x2").GetDouble();
-                        y2 = bbox.GetProperty("y2").GetDouble();
-                        bboxFound = true;
-                    }
-                    catch { /* bbox 구조 이상 — 무시하고 계속 */ }
+                    bboxFound = true;
                 }
 
                 if (!bboxFound) return;
@@ -689,6 +688,58 @@ namespace CadSllmAgent.Services
             {
                 CadDebugLog.Exception("HandleZoomToEntity", ex);
                 ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message}\n");
+            }
+        }
+
+        private static bool IsDrawingQualityZoomPayload(JsonElement payload)
+        {
+            if (payload.TryGetProperty("prefer_bbox", out var preferEl) &&
+                preferEl.ValueKind == JsonValueKind.True)
+                return true;
+
+            foreach (var key in new[] { "violation_type", "type", "issue_type" })
+            {
+                if (payload.TryGetProperty(key, out var kindEl) &&
+                    kindEl.ValueKind == JsonValueKind.String)
+                {
+                    var kind = kindEl.GetString() ?? "";
+                    if (kind.StartsWith("drawing_quality_", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            if (payload.TryGetProperty("source", out var sourceEl) &&
+                sourceEl.ValueKind == JsonValueKind.String)
+            {
+                return string.Equals(sourceEl.GetString(), "drawing_qa", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        private static bool TryReadPayloadBBox(
+            JsonElement payload,
+            out double x1,
+            out double y1,
+            out double x2,
+            out double y2)
+        {
+            x1 = y1 = x2 = y2 = 0;
+            if (!payload.TryGetProperty("bbox", out var bbox) ||
+                bbox.ValueKind != JsonValueKind.Object)
+                return false;
+
+            try
+            {
+                x1 = bbox.GetProperty("x1").GetDouble();
+                y1 = bbox.GetProperty("y1").GetDouble();
+                x2 = bbox.GetProperty("x2").GetDouble();
+                y2 = bbox.GetProperty("y2").GetDouble();
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 

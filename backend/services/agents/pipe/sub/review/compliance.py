@@ -349,6 +349,8 @@ _SYSTEM_PROMPT = f"""당신은 CAD-SLLM Agent 파이프라인의 '배관설비 �
   - 도면명, 표제, 축척, 일반 주석 텍스트는 문맥 정보일 뿐이며 배관 객체로 분류하지 마십시오.
   - 좌표, handle, layer_role, topology, block 속성, RAG 규정 근거가 함께 맞을 때만 위반으로 확정하십시오.
   - 근거가 부족하면 violation을 만들지 말고 deterministic/low-confidence 결과에 맡기십시오.
+  - raw_type이 TEXT/MTEXT/MLEADER/LEADER인 element는 배관 주석 문맥입니다. 주석 텍스트 자체를
+    가스계량기·밸브·배관 본체로 간주하여 재질/규격/이격거리 위반을 만들지 마십시오.
 
 [RAG 문맥 사용 규칙]
   - [시방서 규정]에는 `[RAG n] source=... doc=... section=... hits=... doc_score=...` 헤더가 붙을 수 있습니다.
@@ -787,7 +789,7 @@ _SUPPORT_OBJECT_REQUIRED_DRAWING_TYPES = frozenset({
 })
 _SYMBOL_FRAGMENT_MAX_MM = 300.0
 _LINE_LIKE_RAW_TYPES = frozenset({"LINE", "ARC", "POLYLINE", "LWPOLYLINE", "SPLINE"})
-_TEXT_RAW_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER"})
+_TEXT_RAW_TYPES = frozenset({"TEXT", "MTEXT", "MLEADER", "LEADER"})
 _HEIGHT_CLAIM_RE = re.compile(
     r"설치\s*높이|높이|고도|표고|height|elevation|FL\s*[+.\-]|EL\s*[+.\-]|GL\s*[+.\-]",
     re.IGNORECASE,
@@ -1287,6 +1289,50 @@ def _filter_domain_mismatch(violations: list, handle_to_evidence: dict[str, obje
     return clean
 
 
+def _is_drawing_quality_violation(v: dict) -> bool:
+    source = str(v.get("_source") or v.get("source") or "")
+    kind = str(v.get("violation_type") or v.get("issue_type") or "")
+    return source == "drawing_qa" or kind.startswith("drawing_quality_")
+
+
+def _filter_text_annotation_compliance_claims(
+    violations: list,
+    handle_to_el: dict[str, dict],
+) -> list:
+    """Drop legal/spec claims attached directly to CAD text annotations.
+
+    Pipe TEXT/MTEXT/MLEADER entities are kept as context for labels such as
+    "20A", "G", or "3M 가스 계량기". They should enrich nearby pipe geometry or
+    drive drawing-quality text checks, but a label itself is not the equipment
+    body whose material, clearance, or rating can be regulated.
+    """
+    clean: list = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            clean.append(v)
+            continue
+        if _is_drawing_quality_violation(v):
+            clean.append(v)
+            continue
+
+        eq_id = str(v.get("equipment_id") or "")
+        el = handle_to_el.get(eq_id)
+        raw = str((el or {}).get("raw_type") or (el or {}).get("type") or "").upper()
+        if raw in _TEXT_RAW_TYPES:
+            logging.warning(
+                "[ComplianceAgent] TEXT annotation compliance claim removed: "
+                "equipment_id=%s violation_type=%s layer=%s text=%r",
+                eq_id,
+                v.get("violation_type"),
+                (el or {}).get("layer"),
+                str((el or {}).get("text") or (el or {}).get("content") or "")[:80],
+            )
+            continue
+
+        clean.append(v)
+    return clean
+
+
 def _filter_missing_slope_claims(violations: list, handle_to_el: dict[str, dict]) -> list:
     """Drop slope_error rows that are based only on missing slope_pct.
 
@@ -1482,6 +1528,7 @@ class ComplianceAgent:
             result = await self.check_compliance(target_id, spec_context, layout_str)
             result = _validate_violations(result)
             result = _filter_domain_mismatch(result, _handle_to_evidence)
+            result = _filter_text_annotation_compliance_claims(result, _handle_to_el)
             result = _filter_missing_slope_claims(result, _handle_to_el)
             result = _filter_unmeasured_height_claims(result, _handle_to_el)
             result = _filter_unsupported_gas_meter_fire_clearance(result, _handle_to_el)
@@ -1554,6 +1601,7 @@ class ComplianceAgent:
         deduped = _dedupe_violations(merged)
         validated = _validate_violations(deduped)
         filtered = _filter_domain_mismatch(validated, _handle_to_evidence)
+        filtered = _filter_text_annotation_compliance_claims(filtered, _handle_to_el)
         filtered = _filter_missing_slope_claims(filtered, _handle_to_el)
         filtered = _filter_unmeasured_height_claims(filtered, _handle_to_el)
         filtered = _filter_unsupported_gas_meter_fire_clearance(filtered, _handle_to_el)
