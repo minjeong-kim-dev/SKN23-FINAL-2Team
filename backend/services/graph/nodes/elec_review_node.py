@@ -343,6 +343,18 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         # LLM raw_layout_data = CORE + ELECTRIC_CONTEXT (ARCH/FORM/NOISE 제외)
         domain_tags  = mapping_result.get("domain_tags", {})
         all_elements = drawing_data.get("entities", [])
+        if obj_mappings and all_elements:
+            label_by_handle: dict[str, list[str]] = {}
+            for pair in obj_mappings:
+                bh = str(pair.get("block_handle") or "")
+                label = str(pair.get("label") or "").strip()
+                if bh and label:
+                    label_by_handle.setdefault(bh, []).append(label)
+            for el in all_elements:
+                h = str(el.get("handle") or el.get("id") or "")
+                labels = label_by_handle.get(h)
+                if labels and not el.get("name"):
+                    el["name"] = " / ".join(labels[:3])
 
         scope_buckets, signal_counts = classify_all_entities(all_elements, domain_tags)
 

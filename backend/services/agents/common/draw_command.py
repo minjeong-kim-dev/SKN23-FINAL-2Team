@@ -17,8 +17,30 @@ from backend.services.llm_service import generate_answer
 
 _DRAW_KEYWORDS = (
     "추가", "그려", "그리", "만들", "생성", "삽입", "넣어", "표기",
-    "add", "draw", "create", "insert",
+    "생성해줘", "생성해", "생성하",
+    "호", "아크", "타원", "텍스트", "글자", "문자",
+    "add", "draw", "create", "insert", "arc", "ellipse",
 )
+
+_COLOR_KEYWORD_ACI: dict[str, int] = {
+    "빨간색": 1, "빨강": 1, "레드": 1, "red": 1,
+    "노란색": 2, "노랑": 2, "옐로우": 2, "yellow": 2,
+    "초록색": 3, "초록": 3, "녹색": 3, "그린": 3, "green": 3,
+    "청록색": 4, "청록": 4, "시안": 4, "cyan": 4,
+    "파란색": 5, "파랑": 5, "블루": 5, "blue": 5,
+    "보라색": 6, "보라": 6, "마젠타": 6, "자주": 6, "magenta": 6,
+    "흰색": 7, "흰": 7, "화이트": 7, "white": 7,
+    "회색": 8, "gray": 8, "grey": 8,
+    "검은색": 250, "검정": 250, "블랙": 250, "black": 250,
+}
+
+
+def _extract_color_from_text(text: str) -> int | None:
+    lower = text.lower()
+    for kw, aci in _COLOR_KEYWORD_ACI.items():
+        if kw in lower:
+            return aci
+    return None
 
 _MODIFY_KEYWORDS = (
     "레이어", "도면층", "layer",
@@ -85,12 +107,18 @@ _COMMAND_PARSE_SYSTEM = f"""\
 지원 스키마:
 {{
   "command_type": "draw | modify | none",
-  "shape": "circle | line | rectangle | polyline | block | none",
+  "shape": "circle | line | rectangle | polyline | arc | ellipse | text | block | none",
   "direction": "right | left | up | down | upper_right | upper_left | lower_right | lower_left | none",
   "distance_mm": 500,
   "size_mm": 200,
   "width_mm": 200,
   "height_mm": 200,
+  "start_angle_deg": 0,
+  "end_angle_deg": 270,
+  "semi_minor_mm": 100,
+  "rotation_deg": 0,
+  "text_content": "TEXT",
+  "text_height_mm": 150,
   "block_name": null,
   "draw_layer": "AI_PROPOSAL",
   "action_type": "LAYER | LINEWEIGHT | COLOR | LINETYPE | DELETE | MOVE | ROTATE | SCALE | TEXT_CONTENT | TEXT_HEIGHT | ATTRIBUTE | RECTANGLE_RESIZE | CREATE_WIRE | CONNECT_DEVICE | REPLACE_WIRE_SIZE | CLEANUP_DUPLICATE",
@@ -122,9 +150,25 @@ _COMMAND_PARSE_SYSTEM = f"""\
 
 판단 규칙:
 1. 새 객체 추가/그리기/삽입 요청이면 command_type="draw".
+   - 원/circle → shape="circle", size_mm=반지름
+   - 선/line   → shape="line",   size_mm=길이
+   - 사각형/rectangle → shape="rectangle", width_mm, height_mm
+   - 호/arc    → shape="arc",    size_mm=반지름, start_angle_deg, end_angle_deg
+   - 타원/ellipse → shape="ellipse", size_mm=반장축, semi_minor_mm=반단축, rotation_deg
+   - 텍스트/글자/문자 → shape="text", text_content=내용, text_height_mm=글자높이
 2. 선택 객체의 레이어, 색상, 선두께, 선종류, 이동, 회전, 삭제, 크기, 텍스트, 속성 변경이면 command_type="modify".
 3. 질문, 검토, 설명 요청이면 command_type="none".
 4. 도메인 전용 패턴은 처리하지 말고 일반 CAD payload로 표현 가능한 경우만 반환하세요.
+
+색상(new_color) 매핑 — AutoCAD ACI 인덱스:
+  빨간색/red=1, 노란색/yellow=2, 초록색/green=3, 청록색/cyan=4,
+  파란색/blue=5, 마젠타/magenta=6, 흰색/white=7, 회색/gray=8,
+  검은색/black=250
+draw 요청에 색상이 명시되면 반드시 new_color 필드를 포함하세요.
+예) "빨간색 원을 그려줘" → command_type="draw", shape="circle", new_color=1
+예) "반지름 300인 호 그려줘" → command_type="draw", shape="arc", size_mm=300, start_angle_deg=0, end_angle_deg=270
+예) "반장축 400 타원 그려줘" → command_type="draw", shape="ellipse", size_mm=400, semi_minor_mm=200
+예) "안녕하세요 텍스트 삽입" → command_type="draw", shape="text", text_content="안녕하세요", text_height_mm=150
 
 {_TYPE_FIX_GUIDE}
 {_MOVE_GUIDE}
@@ -336,6 +380,7 @@ class DrawCommandParser:
         user_text: str,
         active_handles: list[str],
         entity_by_handle: dict[str, dict],
+        view_center: "tuple[float, float] | None" = None,
     ) -> dict | list | None:
         has_draw_kw = any(kw in user_text for kw in _DRAW_KEYWORDS)
         has_modify_kw = any(kw in user_text for kw in _MODIFY_KEYWORDS)
@@ -399,12 +444,28 @@ class DrawCommandParser:
             return result_list
 
         if command_type == "draw":
+            # 기준 좌표: 1) 선택 객체 중심  2) 뷰포트 중심  3) 도면 무게중심  4) 원점
             base_x, base_y = 0.0, 0.0
+            found_base = False
             for handle in active_handles or []:
                 ent = entity_by_handle.get(str(handle))
                 if ent:
                     base_x, base_y = self._entity_center(ent)
+                    found_base = True
                     break
+            if not found_base and view_center is not None:
+                base_x, base_y = view_center
+                found_base = True
+            if not found_base and entity_by_handle:
+                xs, ys = [], []
+                for e in list(entity_by_handle.values())[:50]:
+                    if not isinstance(e, dict):
+                        continue
+                    cx, cy = self._entity_center(e)
+                    if cx != 0.0 or cy != 0.0:
+                        xs.append(cx); ys.append(cy)
+                if xs:
+                    base_x, base_y = sum(xs) / len(xs), sum(ys) / len(ys)
 
             shape = str(parsed.get("shape", "circle")).lower()
             direction = str(parsed.get("direction", "right")).lower()
@@ -415,13 +476,24 @@ class DrawCommandParser:
             layer = str(parsed.get("draw_layer") or "AI_PROPOSAL")
             block_name = parsed.get("block_name")
 
+            # 색상 (ACI 인덱스) — LLM 결과 우선, 없으면 텍스트에서 직접 추출
+            raw_color = parsed.get("new_color")
+            new_color: int | None = None
+            if raw_color is not None:
+                try:
+                    new_color = int(float(str(raw_color)))
+                except (TypeError, ValueError):
+                    pass
+            if new_color is None:
+                new_color = _extract_color_from_text(user_text)
+
             dx, dy = _DIRECTION_VECTOR.get(direction, (1.0, 0.0))
             cx = base_x + dx * distance
             cy = base_y + dy * distance
 
             logging.info(
                 "[DrawCommandParser] draw: shape=%s dir=%s dist=%.0f size=%.0f "
-                "base=(%.0f,%.0f) center=(%.0f,%.0f) layer=%s",
+                "base=(%.0f,%.0f) center=(%.0f,%.0f) layer=%s color=%s",
                 shape,
                 direction,
                 distance,
@@ -431,28 +503,34 @@ class DrawCommandParser:
                 cx,
                 cy,
                 layer,
+                new_color,
             )
 
+            def _with_color(payload: dict) -> dict:
+                if new_color is not None:
+                    payload["new_color"] = new_color
+                return payload
+
             if shape == "circle":
-                return {
+                return _with_color({
                     "type": "CREATE_ENTITY",
                     "new_center": {"x": cx, "y": cy},
                     "new_radius": size,
                     "new_layer": layer,
-                }
+                })
 
             if shape == "line":
-                return {
+                return _with_color({
                     "type": "CREATE_ENTITY",
                     "new_start": {"x": cx, "y": cy},
                     "new_end": {"x": cx + dx * size, "y": cy + dy * size},
                     "new_layer": layer,
-                }
+                })
 
             if shape in ("rectangle", "polyline"):
                 half_w = width / 2.0
                 half_h = height / 2.0
-                return {
+                return _with_color({
                     "type": "CREATE_ENTITY",
                     "new_vertices": [
                         {"x": cx - half_w, "y": cy - half_h, "bulge": 0},
@@ -461,38 +539,73 @@ class DrawCommandParser:
                         {"x": cx - half_w, "y": cy + half_h, "bulge": 0},
                     ],
                     "new_layer": layer,
+                })
+
+            if shape == "arc":
+                start_a = _safe_float(parsed.get("start_angle_deg", 0))
+                end_a = _safe_float(parsed.get("end_angle_deg", 270))
+                return _with_color({
+                    "type": "CREATE_ENTITY",
+                    "new_center": {"x": cx, "y": cy},
+                    "new_radius": size,
+                    "new_start_angle": start_a,
+                    "new_end_angle": end_a,
+                    "new_layer": layer,
+                })
+
+            if shape == "ellipse":
+                semi_minor = _safe_float(parsed.get("semi_minor_mm", 0)) or (size * 0.5)
+                rotation = _safe_float(parsed.get("rotation_deg", 0))
+                return _with_color({
+                    "type": "CREATE_ENTITY",
+                    "new_center": {"x": cx, "y": cy},
+                    "new_semi_major": size,
+                    "new_semi_minor": semi_minor,
+                    "new_rotation": rotation,
+                    "new_layer": layer,
+                })
+
+            if shape == "text":
+                text_content = str(parsed.get("text_content") or parsed.get("new_text") or "TEXT")
+                text_height = _safe_float(parsed.get("text_height_mm", 150)) or 150.0
+                return {
+                    "type": "CREATE_ENTITY",
+                    "new_text": text_content,
+                    "base_x": cx,
+                    "base_y": cy,
+                    "new_height": text_height,
+                    "new_layer": layer,
                 }
 
             if shape == "block" and block_name:
                 matched = _match_block_name(block_name, available_blocks)
                 if matched:
-                    return {
+                    return _with_color({
                         "type": "CREATE_ENTITY",
                         "new_block_name": matched,
                         "base_x": cx,
                         "base_y": cy,
                         "new_layer": layer,
-                    }
+                    })
                 logging.warning(
                     "[DrawCommandParser] block '%s' not found in drawing (available: %s) → circle fallback",
                     block_name,
                     available_blocks[:5],
                 )
-                # 블록이 없으면 원으로 대체
-                return {
+                return _with_color({
                     "type": "CREATE_ENTITY",
                     "new_center": {"x": cx, "y": cy},
                     "new_radius": size,
                     "new_layer": layer,
-                }
+                })
 
             logging.warning("[DrawCommandParser] unknown shape=%s; using circle fallback", shape)
-            return {
+            return _with_color({
                 "type": "CREATE_ENTITY",
                 "new_center": {"x": cx, "y": cy},
                 "new_radius": size,
                 "new_layer": layer,
-            }
+            })
 
         return None
 
@@ -508,4 +621,6 @@ __all__ = [
     "_TYPE_FIX_GUIDE",
     "_build_modify_auto_fix",
     "_safe_float",
+    "_extract_color_from_text",
+    "_COLOR_KEYWORD_ACI",
 ]

@@ -75,6 +75,8 @@ export interface CreationProposal {
   handles: string[];
   layers: string[];
   description: string;
+  delete_count?: number;
+  proposal_type?: "create" | "replace" | "modify";
 }
 
 export interface DomainMismatchInfo {
