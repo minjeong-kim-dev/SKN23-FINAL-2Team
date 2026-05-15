@@ -366,7 +366,7 @@ async def search_temp_chunks_lexical(
 ) -> list[TempDocumentChunk]:
     where_clauses = [
         "c.org_id = :org_id",
-        "(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.section_id % :query OR c.doc_name ILIKE :query_like)",
+        "(c.search_vector @@ websearch_to_tsquery('simple', :query) OR c.session_id % :query OR c.doc_name ILIKE :query_like)",
     ]
     params: dict = {
         "query": query,
@@ -386,7 +386,7 @@ async def search_temp_chunks_lexical(
         SELECT c.id,
                (
                    ts_rank_cd(c.search_vector, websearch_to_tsquery('simple', :query)) +
-                   COALESCE(similarity(c.section_id, :query), 0) +
+                    COALESCE(similarity(c.session_id, :query), 0) +
                    CASE WHEN c.doc_name ILIKE :query_like THEN 1.0 ELSE 0.0 END
                ) AS lexical_score
         FROM temp_document_chunks c

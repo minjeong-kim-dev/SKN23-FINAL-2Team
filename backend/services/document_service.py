@@ -270,7 +270,7 @@ async def list_temp_document_chunks_export(
     base_cols = """
         id::text AS id, temp_document_id::text AS temp_document_id, org_id::text AS org_id,
         chunk_index, content, domain, category, doc_name,
-        effective_date, section_id, chunk_type, table_markdown
+        effective_date, session_id AS section_id, chunk_type, table_markdown
     """
     if include_embedding:
         q = text(f"""

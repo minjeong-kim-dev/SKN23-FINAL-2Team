@@ -68,6 +68,36 @@ async def _run_migrations():
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS os_user TEXT",
         "ALTER TABLE devices ADD COLUMN IF NOT EXISTS display_name TEXT",
         "ALTER TYPE fixstatus ADD VALUE IF NOT EXISTS 'FAILED'",
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'temp_document_chunks' AND column_name = 'section_id'
+            ) AND NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'temp_document_chunks' AND column_name = 'session_id'
+            ) THEN
+                ALTER TABLE temp_document_chunks RENAME COLUMN section_id TO session_id;
+            ELSIF EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'temp_document_chunks' AND column_name = 'section_id'
+            ) AND EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'temp_document_chunks' AND column_name = 'session_id'
+            ) THEN
+                UPDATE temp_document_chunks
+                SET session_id = COALESCE(session_id, section_id::text)
+                WHERE session_id IS NULL;
+            END IF;
+        END $$;
+        """,
+        "ALTER TABLE temp_document_chunks ADD COLUMN IF NOT EXISTS session_id TEXT",
+        "ALTER TABLE temp_document_chunks ADD COLUMN IF NOT EXISTS chunk_type TEXT",
+        "ALTER TABLE temp_document_chunks ADD COLUMN IF NOT EXISTS search_vector TSVECTOR",
+        "ALTER TABLE temp_document_chunks ADD COLUMN IF NOT EXISTS table_markdown TEXT",
+        "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+        "CREATE INDEX IF NOT EXISTS idx_temp_document_chunks_session_trgm ON temp_document_chunks USING gin (session_id gin_trgm_ops)",
     ]
     demo_seed = []
     if _demo_seed_enabled():

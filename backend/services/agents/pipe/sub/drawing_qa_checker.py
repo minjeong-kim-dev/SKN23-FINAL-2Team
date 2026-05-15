@@ -767,6 +767,7 @@ def _issue(
     display_object_id: str | None = None,
     confidence_reason: str = "",
     proposed_action: dict[str, Any] | None = None,
+    _weak_annotation_context_allowed: bool = False,
 ) -> dict[str, Any]:
     issue = {
         "equipment_id": equipment_id,
@@ -790,6 +791,8 @@ def _issue(
         issue["group_id"] = group_id
     if display_object_id:
         issue["display_object_id"] = display_object_id
+    if _weak_annotation_context_allowed:
+        issue["_weak_annotation_context_allowed"] = True
     return issue
 
 
@@ -1160,6 +1163,7 @@ def run_drawing_qa_checks(
             display_object_id=f"{ha} <-> {hb}",
             confidence_reason="topology_connection_overshoot",
             proposed_action=proposed_action,
+            _weak_annotation_context_allowed=allow_weak_annotation_context,
         ))
 
     # 3) Dangling single-line runs. Keep confidence lower unless explicit pipe
