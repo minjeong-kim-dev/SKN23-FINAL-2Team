@@ -64,7 +64,7 @@ namespace CadSllmAgent.Services
             var path = Path.Combine(dwgDir, FolderName, LinkFileName);
             var tmp = path + ".tmp";
 
-            using var stream = File.Create(tmp);
+            using (var stream = File.Create(tmp))
             using (var writer = new Utf8JsonWriter(stream, new JsonWriterOptions { Indented = true }))
             {
                 writer.WriteStartObject();

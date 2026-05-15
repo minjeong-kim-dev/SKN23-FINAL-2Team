@@ -1165,7 +1165,7 @@ export default function SpecManagerModal({ isOpen, onClose }: Props) {
                       : "pointer",
                 }}
               >
-                <CheckCircle size={13} /> 프로젝트 적용
+                <CheckCircle size={13} /> {selectedIds.length === 0 ? "적용 해제" : "프로젝트 적용"}
               </button>
               <button
                 type="button"

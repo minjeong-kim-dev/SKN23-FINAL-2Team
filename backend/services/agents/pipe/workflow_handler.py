@@ -225,9 +225,17 @@ def _filter_weak_generic_continuity_violations(
         }
         has_weak_generic = any(_is_weak_generic_continuity_handle(el) for el in involved)
         has_strong_context = any(_has_strong_continuity_context(el) for el in involved)
+        weak_context_allowed = (
+            vtype in {"connection_overshoot", "drawing_quality_connection_overshoot"}
+            and bool(
+                violation.get("_weak_annotation_context_allowed")
+                or violation.get("weak_annotation_context_allowed")
+            )
+        )
         if (
             has_weak_generic
             and not has_strong_context
+            and not weak_context_allowed
         ):
             dropped += 1
             if diagnostics is not None:

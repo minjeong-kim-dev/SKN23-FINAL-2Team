@@ -259,14 +259,14 @@ class TempDocumentChunk(Base):
     category = Column(Text, nullable=True)
     doc_name = Column(String(255), nullable=True)
     effective_date = Column(Date, nullable=True)
-    section_id = Column(Text, nullable=True)
+    section_id = Column("session_id", Text, nullable=True)
     chunk_type = Column(Text, nullable=True)
     org_id = Column(PGUUID, index=True)
     search_vector = Column(TSVECTOR, nullable=True)
     table_markdown = Column(Text, nullable=True)
     __table_args__ = (
         Index("idx_temp_document_chunks_search_vector", "search_vector", postgresql_using="gin"),
-        Index("idx_temp_document_chunks_section_trgm", "section_id", postgresql_using="gin", postgresql_ops={"section_id": "gin_trgm_ops"}),
+        Index("idx_temp_document_chunks_session_trgm", section_id, postgresql_using="gin", postgresql_ops={"session_id": "gin_trgm_ops"}),
         Index(
             "ix_temp_chunks_embedding_hnsw",
             dense_embedding,
