@@ -171,8 +171,6 @@ namespace CadSllmAgent.Review
                 .ToList();
             string ftype = (fix.Type ?? "").Trim().ToUpperInvariant();
             int tier = fix.ModificationTier ?? 1;
-            if (ftype == "DELETE")
-                tier = Math.Max(tier, 4);
 
             using var lockDoc = doc.LockDocument();
             using var tr = doc.Database.TransactionManager.StartTransaction();

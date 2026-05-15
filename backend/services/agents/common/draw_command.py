@@ -274,6 +274,40 @@ def _build_modify_auto_fix(parsed: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _extract_available_blocks(entity_by_handle: dict[str, dict]) -> list[str]:
+    """도면 엔티티에서 실제 존재하는 블록 정의명 목록을 반환한다."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for e in entity_by_handle.values():
+        if not isinstance(e, dict):
+            continue
+        if e.get("type") not in ("INSERT", "BlockReference", "BLOCK", "INSERT_BLOCK"):
+            continue
+        name = str(e.get("block_name") or e.get("effective_name") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            result.append(name)
+        if len(result) >= 40:
+            break
+    return result
+
+
+def _match_block_name(requested: str, available: list[str]) -> str | None:
+    """요청된 블록명과 가장 유사한 실제 블록명을 반환한다. 없으면 None."""
+    if not available or not requested:
+        return None
+    req_up = requested.upper()
+    # 1. 완전 일치
+    for name in available:
+        if name.upper() == req_up:
+            return name
+    # 2. 포함 관계
+    for name in available:
+        if req_up in name.upper() or name.upper() in req_up:
+            return name
+    return None
+
+
 class DrawCommandParser:
     """Build DrawingPatcher-compatible payloads from short direct CAD commands."""
 
@@ -308,10 +342,18 @@ class DrawCommandParser:
         if not has_draw_kw and not has_modify_kw:
             return None
 
+        available_blocks = _extract_available_blocks(entity_by_handle)
+        block_hint = (
+            f"\n\n[이 도면에 정의된 블록 목록 — 블록 삽입 시 반드시 이 중에서 선택]\n"
+            + ", ".join(available_blocks)
+            if available_blocks else ""
+        )
+        system_prompt = _COMMAND_PARSE_SYSTEM + block_hint
+
         try:
             parsed = await generate_answer(
                 messages=[
-                    {"role": "system", "content": _COMMAND_PARSE_SYSTEM},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_text},
                 ],
                 response_format={"type": "json_object"},
@@ -422,11 +464,25 @@ class DrawCommandParser:
                 }
 
             if shape == "block" and block_name:
+                matched = _match_block_name(block_name, available_blocks)
+                if matched:
+                    return {
+                        "type": "CREATE_ENTITY",
+                        "new_block_name": matched,
+                        "base_x": cx,
+                        "base_y": cy,
+                        "new_layer": layer,
+                    }
+                logging.warning(
+                    "[DrawCommandParser] block '%s' not found in drawing (available: %s) → circle fallback",
+                    block_name,
+                    available_blocks[:5],
+                )
+                # 블록이 없으면 원으로 대체
                 return {
                     "type": "CREATE_ENTITY",
-                    "new_block_name": block_name,
-                    "base_x": cx,
-                    "base_y": cy,
+                    "new_center": {"x": cx, "y": cy},
+                    "new_radius": size,
                     "new_layer": layer,
                 }
 

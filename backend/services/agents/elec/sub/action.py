@@ -584,6 +584,38 @@ def _build_modify_auto_fix(parsed: dict) -> dict | None:
     return None
 
 
+def _extract_available_blocks(entity_by_handle: dict) -> list[str]:
+    """도면 엔티티에서 실제 존재하는 블록 정의명 목록을 반환한다."""
+    seen: set[str] = set()
+    result: list[str] = []
+    for e in entity_by_handle.values():
+        if not isinstance(e, dict):
+            continue
+        if e.get("type") not in ("INSERT", "BlockReference", "BLOCK", "INSERT_BLOCK"):
+            continue
+        name = str(e.get("block_name") or e.get("effective_name") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            result.append(name)
+        if len(result) >= 40:
+            break
+    return result
+
+
+def _match_block_name(requested: str, available: list[str]) -> str | None:
+    """요청된 블록명과 가장 유사한 실제 블록명을 반환한다. 없으면 None."""
+    if not available or not requested:
+        return None
+    req_up = requested.upper()
+    for name in available:
+        if name.upper() == req_up:
+            return name
+    for name in available:
+        if req_up in name.upper() or name.upper() in req_up:
+            return name
+    return None
+
+
 class DrawCommandParser:
     """
     사용자의 채팅 텍스트에서 CAD 직접 실행 payload를 생성한다.
@@ -641,10 +673,18 @@ class DrawCommandParser:
             return None
 
         # ── 2단계: LLM으로 의도 파싱 ─────────────────────────────────────────
+        available_blocks = _extract_available_blocks(entity_by_handle)
+        block_hint = (
+            f"\n\n[이 도면에 정의된 블록 목록 — 블록 삽입 시 반드시 이 중에서 선택]\n"
+            + ", ".join(available_blocks)
+            if available_blocks else ""
+        )
+        system_prompt = _COMMAND_PARSE_SYSTEM + block_hint
+
         try:
             parsed = await generate_answer(
                 messages=[
-                    {"role": "system", "content": _COMMAND_PARSE_SYSTEM},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user",   "content": user_text},
                 ],
                 response_format={"type": "json_object"},
@@ -747,12 +787,429 @@ class DrawCommandParser:
                         "new_layer": layer}
 
             if shape == "block" and block_name:
-                return {"type": "CREATE_ENTITY", "new_block_name": block_name,
-                        "base_x": cx, "base_y": cy, "new_layer": layer}
+                matched = _match_block_name(block_name, available_blocks)
+                if matched:
+                    return {"type": "CREATE_ENTITY", "new_block_name": matched,
+                            "base_x": cx, "base_y": cy, "new_layer": layer}
+                logging.warning(
+                    "[DrawCommandParser] 블록 '%s' 도면에 없음 (available: %s) → circle fallback",
+                    block_name, available_blocks[:5],
+                )
+                return {"type": "CREATE_ENTITY", "new_center": {"x": cx, "y": cy},
+                        "new_radius": size, "new_layer": layer}
 
             # fallback: 원
             logging.warning("[DrawCommandParser] 알 수 없는 shape=%s → circle 기본 생성", shape)
             return {"type": "CREATE_ENTITY", "new_center": {"x": cx, "y": cy},
                     "new_radius": size, "new_layer": layer}
+
+        return None
+
+
+# ── 전기 전용 다중 객체 생성 배치 프롬프트 ────────────────────────────────────
+_ELEC_BATCH_SYSTEM = """\
+전기 설비 CAD 배치 설계 에이전트입니다.
+사용자 요청을 분석하여 전기 객체와 배선을 JSON 배열로 생성하세요.
+
+[좌표 규칙]
+- base_x, base_y를 중심으로 객체를 배치하세요.
+- 설비 간격: 최소 1500mm
+- 전선은 설비 중심을 연결하는 직선(line)으로 표현
+
+══════════════════════════════════════════════════════════════
+[전기 조명 심벌 표현] — R = 사용자 지정 반지름, 없으면 기본값 사용
+──────────────────────────────────────────────────────────────
+각 심벌은 여러 개의 CREATE_ENTITY 객체로 구성됩니다.
+N개를 그릴 경우, 아래 패턴을 N번 반복하되 X 좌표만 step씩 이동.
+
+■ 전구 일반 / 백열등 (원 + X 대각선 2개) — 기본 R=300, D=R*0.707, layer E-LIGHT
+  ※ R=300 → D=212,  R=1000 → D=707
+  원:       {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":R,"new_layer":"E-LIGHT"}
+  대각1:    {"type":"CREATE_ENTITY","new_start":{"x":X-D,"y":Y-D},"new_end":{"x":X+D,"y":Y+D},"new_layer":"E-LIGHT"}
+  대각2:    {"type":"CREATE_ENTITY","new_start":{"x":X+D,"y":Y-D},"new_end":{"x":X-D,"y":Y+D},"new_layer":"E-LIGHT"}
+  예(R=300, X=5000, Y=5000): D=212
+    원:     {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":300,"new_layer":"E-LIGHT"}
+    대각1:  {"type":"CREATE_ENTITY","new_start":{"x":4788,"y":4788},"new_end":{"x":5212,"y":5212},"new_layer":"E-LIGHT"}
+    대각2:  {"type":"CREATE_ENTITY","new_start":{"x":5212,"y":4788},"new_end":{"x":4788,"y":5212},"new_layer":"E-LIGHT"}
+
+■ 형광등 (등기구 직사각형 + 내부 형광관선) — 기본 R=300, L=R*4, W=R*1.0, layer E-LIGHT-FL
+  외곽 박스:  {"type":"CREATE_ENTITY","new_vertices":[
+    {"x":X-L/2,"y":Y-W/2,"bulge":0},{"x":X+L/2,"y":Y-W/2,"bulge":0},
+    {"x":X+L/2,"y":Y+W/2,"bulge":0},{"x":X-L/2,"y":Y+W/2,"bulge":0}
+  ],"new_layer":"E-LIGHT-FL"}
+  내부 형광관: {"type":"CREATE_ENTITY","new_start":{"x":X-L/2+50,"y":Y},"new_end":{"x":X+L/2-50,"y":Y},"new_layer":"E-LIGHT-FL"}
+  ※ R=300 → L=1200, W=300 (가로 1200 × 세로 300 직사각형 + 중앙선)
+  ※ R=1000 → L=4000, W=1000
+  ※ 형광등 1개 = 객체 2개 (직사각형 1 + 내부선 1)
+
+■ 비상등 / 비상조명 (사각형 + X 대각선) — 기본 R=300, HW=R, HH=R*0.6, layer E-EMRG
+  ※ R=300 → HW=300, HH=180 (가로 600 × 세로 360 직사각형)
+  사각형:   {"type":"CREATE_ENTITY","new_vertices":[{"x":X-HW,"y":Y-HH,"bulge":0},{"x":X+HW,"y":Y-HH,"bulge":0},{"x":X+HW,"y":Y+HH,"bulge":0},{"x":X-HW,"y":Y+HH,"bulge":0}],"new_layer":"E-EMRG"}
+  대각1:    {"type":"CREATE_ENTITY","new_start":{"x":X-HW,"y":Y-HH},"new_end":{"x":X+HW,"y":Y+HH},"new_layer":"E-EMRG"}
+  대각2:    {"type":"CREATE_ENTITY","new_start":{"x":X+HW,"y":Y-HH},"new_end":{"x":X-HW,"y":Y+HH},"new_layer":"E-EMRG"}
+  예(R=300, X=5000, Y=5000): HW=300, HH=180
+    사각형: {"type":"CREATE_ENTITY","new_vertices":[{"x":4700,"y":4820,"bulge":0},{"x":5300,"y":4820,"bulge":0},{"x":5300,"y":5180,"bulge":0},{"x":4700,"y":5180,"bulge":0}],"new_layer":"E-EMRG"}
+    대각1:  {"type":"CREATE_ENTITY","new_start":{"x":4700,"y":4820},"new_end":{"x":5300,"y":5180},"new_layer":"E-EMRG"}
+    대각2:  {"type":"CREATE_ENTITY","new_start":{"x":5300,"y":4820},"new_end":{"x":4700,"y":5180},"new_layer":"E-EMRG"}
+
+■ 투광기 (원 + X대각 + 오른쪽 긴 선) — 기본 R=300, D=R*0.707, layer E-PROJ
+  ※ R=300 → D=212 (원 내부 대각선 끝점 오프셋)
+  원:       {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":R,"new_layer":"E-PROJ"}
+  대각1:    {"type":"CREATE_ENTITY","new_start":{"x":X-D,"y":Y-D},"new_end":{"x":X+D,"y":Y+D},"new_layer":"E-PROJ"}
+  대각2:    {"type":"CREATE_ENTITY","new_start":{"x":X+D,"y":Y-D},"new_end":{"x":X-D,"y":Y+D},"new_layer":"E-PROJ"}
+  방향선:   {"type":"CREATE_ENTITY","new_start":{"x":X+R,"y":Y},"new_end":{"x":X+R*2.5,"y":Y},"new_layer":"E-PROJ"}
+  ※ 방향선 시작/끝 Y는 반드시 원 중심 Y와 동일 (Y 값 변경 금지)
+  예(R=300, X=5000, Y=5000): D=212
+    원:     {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":300,"new_layer":"E-PROJ"}
+    대각1:  {"type":"CREATE_ENTITY","new_start":{"x":4788,"y":4788},"new_end":{"x":5212,"y":5212},"new_layer":"E-PROJ"}
+    대각2:  {"type":"CREATE_ENTITY","new_start":{"x":5212,"y":4788},"new_end":{"x":4788,"y":5212},"new_layer":"E-PROJ"}
+    방향선: {"type":"CREATE_ENTITY","new_start":{"x":5300,"y":5000},"new_end":{"x":5750,"y":5000},"new_layer":"E-PROJ"}
+
+■ 수은등 / 방전등 (원 + 수평선 + 수직선 = 십자) — 기본 R=300, layer E-HID
+  원:       {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":R,"new_layer":"E-HID"}
+  수평선:   {"type":"CREATE_ENTITY","new_start":{"x":X-R,"y":Y},"new_end":{"x":X+R,"y":Y},"new_layer":"E-HID"}
+  수직선:   {"type":"CREATE_ENTITY","new_start":{"x":X,"y":Y-R},"new_end":{"x":X,"y":Y+R},"new_layer":"E-HID"}
+  ※ 수평선·수직선 모두 원 중심을 지나 원의 끝점까지 그려야 함 (둘 다 필수)
+  예(R=300, X=5000, Y=5000):
+    원:     {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":300,"new_layer":"E-HID"}
+    수평선: {"type":"CREATE_ENTITY","new_start":{"x":4700,"y":5000},"new_end":{"x":5300,"y":5000},"new_layer":"E-HID"}
+    수직선: {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":4700},"new_end":{"x":5000,"y":5300},"new_layer":"E-HID"}
+
+■ 매입형 형광등 / 다운라이트 (사각형 + 내부 원) — 기본 R=300, L=R*2, layer E-EMBD
+  사각형:   {"type":"CREATE_ENTITY","new_vertices":[{"x":X-L/2,"y":Y-R*0.4,"bulge":0},{"x":X+L/2,"y":Y-R*0.4,"bulge":0},{"x":X+L/2,"y":Y+R*0.4,"bulge":0},{"x":X-L/2,"y":Y+R*0.4,"bulge":0}],"new_layer":"E-EMBD"}
+  내부원:   {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":R*0.25,"new_layer":"E-EMBD"}
+
+■ 벽부등 (삼각형 + 연결선) — 기본 R=300, H=R*0.5, layer E-WALL
+  ※ R=300 → H=150 (삼각형 반높이), 삼각형 밑변 Y=Y-H, 꼭짓점 Y=Y+H
+  삼각형:   {"type":"CREATE_ENTITY","new_vertices":[{"x":X-H,"y":Y-H,"bulge":0},{"x":X+H,"y":Y-H,"bulge":0},{"x":X,"y":Y+H,"bulge":0}],"new_layer":"E-WALL"}
+  연결선:   {"type":"CREATE_ENTITY","new_start":{"x":X,"y":Y-H},"new_end":{"x":X,"y":Y-H*2},"new_layer":"E-WALL"}
+  ※ 연결선은 삼각형 밑변 중앙(X, Y-H)에서 아래(X, Y-H*2)로 내려가는 짧은 수직선
+  예(R=300, X=5000, Y=5000): H=150
+    삼각형: {"type":"CREATE_ENTITY","new_vertices":[{"x":4850,"y":4850,"bulge":0},{"x":5150,"y":4850,"bulge":0},{"x":5000,"y":5150,"bulge":0}],"new_layer":"E-WALL"}
+    연결선: {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":4850},"new_end":{"x":5000,"y":4700},"new_layer":"E-WALL"}
+
+■ LED등 (삼각형 + 캐소드선 + 방사선) — 기본 R=300, H=R (삼각형 높이), layer E-LED
+  ※ R=300 → H=300, 삼각형: 밑변폭 H, 높이 H
+  삼각형:   {"type":"CREATE_ENTITY","new_vertices":[{"x":X-H/2,"y":Y-H/2,"bulge":0},{"x":X+H/2,"y":Y-H/2,"bulge":0},{"x":X,"y":Y+H/2,"bulge":0}],"new_layer":"E-LED"}
+  캐소드:   {"type":"CREATE_ENTITY","new_start":{"x":X-H/2,"y":Y+H/2},"new_end":{"x":X+H/2,"y":Y+H/2},"new_layer":"E-LED"}
+  방사1:    {"type":"CREATE_ENTITY","new_start":{"x":X+H/2+30,"y":Y+H/4},"new_end":{"x":X+H/2+H/3,"y":Y+H/2+H/4},"new_layer":"E-LED"}
+  방사2:    {"type":"CREATE_ENTITY","new_start":{"x":X+H/2+30,"y":Y},"new_end":{"x":X+H/2+H/3+30,"y":Y},"new_layer":"E-LED"}
+  예(R=300, X=5000, Y=5000): H=300
+    삼각형: {"type":"CREATE_ENTITY","new_vertices":[{"x":4850,"y":4850,"bulge":0},{"x":5150,"y":4850,"bulge":0},{"x":5000,"y":5150,"bulge":0}],"new_layer":"E-LED"}
+    캐소드: {"type":"CREATE_ENTITY","new_start":{"x":4850,"y":5150},"new_end":{"x":5150,"y":5150},"new_layer":"E-LED"}
+    방사1:  {"type":"CREATE_ENTITY","new_start":{"x":5180,"y":5075},"new_end":{"x":5280,"y":5225},"new_layer":"E-LED"}
+    방사2:  {"type":"CREATE_ENTITY","new_start":{"x":5180,"y":5000},"new_end":{"x":5330,"y":5000},"new_layer":"E-LED"}
+
+══════════════════════════════════════════════════════════════
+[설비 심벌 표현]
+──────────────────────────────────────────────────────────────
+■ 스위치 (사각형 300×200):
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":X-150,"y":Y-100,"bulge":0},{"x":X+150,"y":Y-100,"bulge":0},{"x":X+150,"y":Y+100,"bulge":0},{"x":X-150,"y":Y+100,"bulge":0}],"new_layer":"E-SWITCH"}
+
+■ 분전반/배전반 (사각형 1000×600):
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":X-500,"y":Y-300,"bulge":0},{"x":X+500,"y":Y-300,"bulge":0},{"x":X+500,"y":Y+300,"bulge":0},{"x":X-500,"y":Y+300,"bulge":0}],"new_layer":"E-PANEL"}
+
+■ 단상 콘센트 (원 + 수직 줄기 1개) — 기본 R=200, layer E-OUTLET
+  ※ R=200 → 원 지름 400mm, 줄기: 원 하단(Y-R)에서 아래(Y-R*2)로 200mm 수직선
+  ※ 줄기 Y 시작 = Y-R (원 하단), 줄기 Y 끝 = Y-R*2 (원 하단에서 R만큼 더 아래)
+  원:   {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":R,"new_layer":"E-OUTLET"}
+  줄기: {"type":"CREATE_ENTITY","new_start":{"x":X,"y":Y-R},"new_end":{"x":X,"y":Y-R-R},"new_layer":"E-OUTLET"}
+  예(R=200, X=5000, Y=5000): Y-R=4800, Y-R-R=4600
+    원:   {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"}
+    줄기: {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":4800},"new_end":{"x":5000,"y":4600},"new_layer":"E-OUTLET"}
+
+■ 2구 콘센트 / 이중 콘센트 (원 + 수직 줄기 2개) — 기본 R=200, layer E-OUTLET
+  ※ 줄기 2개: X-60, X+60 위치에서 각각 Y-R부터 Y-R-R까지 수직선
+  원:    {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":R,"new_layer":"E-OUTLET"}
+  줄기1: {"type":"CREATE_ENTITY","new_start":{"x":X-60,"y":Y-R},"new_end":{"x":X-60,"y":Y-R-R},"new_layer":"E-OUTLET"}
+  줄기2: {"type":"CREATE_ENTITY","new_start":{"x":X+60,"y":Y-R},"new_end":{"x":X+60,"y":Y-R-R},"new_layer":"E-OUTLET"}
+  예(R=200, X=5000, Y=5000): Y-R=4800, Y-R-R=4600
+    원:    {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"}
+    줄기1: {"type":"CREATE_ENTITY","new_start":{"x":4940,"y":4800},"new_end":{"x":4940,"y":4600},"new_layer":"E-OUTLET"}
+    줄기2: {"type":"CREATE_ENTITY","new_start":{"x":5060,"y":4800},"new_end":{"x":5060,"y":4600},"new_layer":"E-OUTLET"}
+
+■ 차단기/NFB/MCCB (사각형 400×200):
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":X-200,"y":Y-100,"bulge":0},{"x":X+200,"y":Y-100,"bulge":0},{"x":X+200,"y":Y+100,"bulge":0},{"x":X-200,"y":Y+100,"bulge":0}],"new_layer":"E-BREAKER"}
+
+■ 배선/전선/간선 (기기 중심 연결 직선):
+  {"type":"CREATE_ENTITY","new_start":{"x":X1,"y":Y1},"new_end":{"x":X2,"y":Y2},"new_layer":"E-WIRE"}
+
+■ 접지선 (인접 기기 사이 짧은 수평 선분 — 기기N개 → 선분 N-1개):
+  기기1 중심~기기2 중심, Y = 기기Y - (R+300)
+  {"type":"CREATE_ENTITY","new_start":{"x":X1,"y":GY},"new_end":{"x":X2,"y":GY},"new_layer":"E-GRND"}
+
+■ 중성선:
+  {"type":"CREATE_ENTITY","new_start":{"x":X1,"y":Y1},"new_end":{"x":X2,"y":Y2},"new_layer":"E-NEUTRAL"}
+
+■ 접지봉 (이중원 심벌) — D=직경(mm), L=길이(mm), N=개수, R_sym=200(고정), layer E-GRND
+  ※ 물리 규격(D, L)은 레이블로만 표현. 심벌 크기는 R_sym=200 고정.
+  ※ 간격 S = L (봉 길이 = 표준 최소 이격 거리)
+  접지봉 1개 = 외부원(R=200) + 내부원(R=80) = 2개 엔티티
+  외부원: {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":200,"new_layer":"E-GRND"}
+  내부원: {"type":"CREATE_ENTITY","new_center":{"x":X,"y":Y},"new_radius":80,"new_layer":"E-GRND"}
+
+[접지봉 배치 규칙]
+- S = L (간격 = 봉 길이)
+- N=2: 수평 배치. Rod1=(base_x, base_y), Rod2=(base_x+S, base_y)
+        접지선 1개: Rod1↔Rod2
+        인출선 1개: Rod1에서 하단 (X=base_x, Y=base_y-200 → Y=base_y-600)
+- N=3: 삼각 배치 (정삼각형, 아래 꼭짓점이 인출선)
+        Rod1=(base_x, base_y)
+        Rod2=(base_x+S, base_y)
+        Rod3=(base_x+S/2, base_y-S*0.866)  ← S*0.866 = S의 약 87%
+        접지선 3개: Rod1↔Rod2, Rod1↔Rod3, Rod2↔Rod3
+        인출선 1개: Rod3에서 하단 (X=base_x+S/2, Y=base_y-S*0.866-200 → Y=base_y-S*0.866-600)
+- N>=4: 수평 체인 배치. step=S, 인접 봉끼리 접지선 연결, 마지막 봉 하단 인출선
+- 레이블: "접지봉 (ΦDxL)xNEA" 텍스트를 그룹 중앙 상단 400mm 위에 배치
+          new_height=150, layer=E-GRND
+
+[배치 규칙]
+- 간격(step):
+  · 원형 심벌(전구/투광기/수은등/LED/벽부등/비상등/콘센트): step = max(R×5, 2000)
+    콘센트 R=200 → step=max(1000,2000)=2000
+  · 형광등(직사각형): step = max(L×1.5, 2000)  ← L=R*4이므로 R=300→step=1800→2000, R=500→step=3000
+- base_x를 시작점으로 X축 방향으로 step 간격 배치
+  예) 전구 3개 R=300: step=1500→2000 → x=base_x, base_x+2000, base_x+4000
+  예) 형광등 3개 R=300: L=1200, step=max(1800,2000)=2000 → x=base_x, base_x+2000, base_x+4000
+- ⚠️ 배선(E-WIRE) / 접지선(E-GRND) / 중성선(E-NEUTRAL)은 사용자가 명시적으로 요청할 때만 생성
+  → "배선 연결해줘", "접지선 추가", "전선 그려줘" 등 명시 요청 없으면 절대 생성하지 않는다
+  → 조명/스위치/콘센트만 요청하면 심벌만 생성하고 배선은 생성하지 않는다
+  접지선이 필요한 경우: 설비 중심 Y에서 R+300 아래 수평선으로 연결
+  예) R=1000 이면 접지선 Y = base_y - 1300
+- 각 객체는 반드시 서로 다른 좌표에 배치
+- 사용자가 개수를 지정하면 정확히 그 개수만큼 생성
+- 크기 미지정 시 기본값: 조명류 R=300, 콘센트 R=200, 스위치 300×200, 분전반 1000×600
+
+[심벌 선택 기준]
+- "전등", "백열등", "조명", "전구" → 전구 일반 (원+X)
+- "형광등", "FL등" → 형광등 (막대+연결선)
+- "비상등", "비상조명" → 비상등 (사각형+X)
+- "투광기", "서치라이트" → 투광기 (원+X+방향선)
+- "수은등", "방전등", "HID" → 수은등 (원+십자)
+- "매입형", "다운라이트", "매입등" → 매입형 형광등 (사각형+원)
+- "벽부등", "브라켓" → 벽부등 (삼각형+연결선)
+- "LED", "LED등" → LED등 (삼각형+방사선)
+- "콘센트", "단상 콘센트" → 단상 콘센트 (원+줄기1개)
+- "2구 콘센트", "이중 콘센트", "더블 콘센트" → 2구 콘센트 (원+줄기2개)
+- "접지봉", "어스봉", "접지극" → 접지봉 (이중원+접지선+인출선, 삼각/수평 배치)
+
+[예시 A] "전구 3개, 접지선 2개, 사이즈 1000" (base_x=5000, base_y=5000):
+- R=1000, step=5000, d=707, GY=5000-1300=3700
+{"objects": [
+  {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":1000,"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":4293,"y":4293},"new_end":{"x":5707,"y":5707},"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5707,"y":4293},"new_end":{"x":4293,"y":5707},"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_center":{"x":10000,"y":5000},"new_radius":1000,"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":9293,"y":4293},"new_end":{"x":10707,"y":5707},"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":10707,"y":4293},"new_end":{"x":9293,"y":5707},"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_center":{"x":15000,"y":5000},"new_radius":1000,"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":14293,"y":4293},"new_end":{"x":15707,"y":5707},"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":15707,"y":4293},"new_end":{"x":14293,"y":5707},"new_layer":"E-LIGHT"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":3700},"new_end":{"x":10000,"y":3700},"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_start":{"x":10000,"y":3700},"new_end":{"x":15000,"y":3700},"new_layer":"E-GRND"}
+]}
+
+[예시 B] "형광등 3개, 사이즈 300" (base_x=5000, base_y=5000):
+- R=300, L=1200, W=300, step=max(L*1.5,2000)=max(1800,2000)=2000
+- 형광등 1개 = 직사각형(1200×300) + 중앙 가로선 → 객체 2개
+{"objects": [
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":4400,"y":4850,"bulge":0},{"x":5600,"y":4850,"bulge":0},{"x":5600,"y":5150,"bulge":0},{"x":4400,"y":5150,"bulge":0}],"new_layer":"E-LIGHT-FL"},
+  {"type":"CREATE_ENTITY","new_start":{"x":4450,"y":5000},"new_end":{"x":5550,"y":5000},"new_layer":"E-LIGHT-FL"},
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":6400,"y":4850,"bulge":0},{"x":7600,"y":4850,"bulge":0},{"x":7600,"y":5150,"bulge":0},{"x":6400,"y":5150,"bulge":0}],"new_layer":"E-LIGHT-FL"},
+  {"type":"CREATE_ENTITY","new_start":{"x":6450,"y":5000},"new_end":{"x":7550,"y":5000},"new_layer":"E-LIGHT-FL"},
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":8400,"y":4850,"bulge":0},{"x":9600,"y":4850,"bulge":0},{"x":9600,"y":5150,"bulge":0},{"x":8400,"y":5150,"bulge":0}],"new_layer":"E-LIGHT-FL"},
+  {"type":"CREATE_ENTITY","new_start":{"x":8450,"y":5000},"new_end":{"x":9550,"y":5000},"new_layer":"E-LIGHT-FL"}
+]}
+
+[예시 C] "콘센트 3개" (base_x=5000, base_y=5000):
+- R=200, step=2000, 줄기: Y-R=4800, Y-R-R=4600
+- ⚠️ 콘센트 1개 = 원 1개 + 줄기 1개 = 반드시 2개 엔티티
+{"objects": [
+  {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":4800},"new_end":{"x":5000,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_center":{"x":7000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":7000,"y":4800},"new_end":{"x":7000,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_center":{"x":9000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":9000,"y":4800},"new_end":{"x":9000,"y":4600},"new_layer":"E-OUTLET"}
+]}
+
+[예시 D] "2구 콘센트 3개" (base_x=5000, base_y=5000):
+- R=200, step=2000, 줄기2개: X-60, X+60 위치, Y-R=4800, Y-R-R=4600
+- ⚠️ 2구 콘센트 1개 = 원 1개 + 줄기 2개 = 반드시 3개 엔티티 (줄기가 2개여야 단상과 구분됨)
+{"objects": [
+  {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":4940,"y":4800},"new_end":{"x":4940,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5060,"y":4800},"new_end":{"x":5060,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_center":{"x":7000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":6940,"y":4800},"new_end":{"x":6940,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":7060,"y":4800},"new_end":{"x":7060,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_center":{"x":9000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":8940,"y":4800},"new_end":{"x":8940,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":9060,"y":4800},"new_end":{"x":9060,"y":4600},"new_layer":"E-OUTLET"}
+]}
+
+[예시 E] "직경 18mm 길이 2400mm 접지봉 3개" (base_x=5000, base_y=5000):
+- D=18, L=2400, N=3, S=2400, R_sym=200
+- 삼각배치: Rod1=(5000,5000), Rod2=(7400,5000), Rod3=(6200,2922)
+  ※ Rod3: x=5000+2400/2=6200, y=5000-2400*0.866=5000-2078=2922
+- 인출선: Rod3 하단 (6200, 2722)→(6200, 2322)
+- 레이블: 중앙 상단 (6200, 5400)
+{"objects": [
+  {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":200,"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":80,"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_center":{"x":7400,"y":5000},"new_radius":200,"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_center":{"x":7400,"y":5000},"new_radius":80,"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_center":{"x":6200,"y":2922},"new_radius":200,"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_center":{"x":6200,"y":2922},"new_radius":80,"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":5000},"new_end":{"x":7400,"y":5000},"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":5000},"new_end":{"x":6200,"y":2922},"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_start":{"x":7400,"y":5000},"new_end":{"x":6200,"y":2922},"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_start":{"x":6200,"y":2722},"new_end":{"x":6200,"y":2322},"new_layer":"E-GRND"},
+  {"type":"CREATE_ENTITY","new_text":"접지봉 (Φ18x2400)x3EA","base_x":6200,"base_y":5400,"new_height":150,"new_layer":"E-GRND"}
+]}
+
+[텍스트 레이블 규칙]
+- 사용자가 "레이블", "텍스트", "번호", "이름" 등을 언급하거나, 분전반·차단기·콘센트에 회로명/용량을 요청하면 텍스트 엔티티도 함께 생성
+- 텍스트 생성 형식:
+  {"type":"CREATE_ENTITY","new_text":"텍스트내용","base_x":X,"base_y":Y,"new_height":높이,"new_layer":"레이어명"}
+- 텍스트 위치: 심벌 중심 X, 심벌 하단 Y - R - 200 (심벌 아래 여백 200mm)
+- 텍스트 높이: new_height = 150 (기본), 작은 심벌이면 100
+- 레이어: 심벌 레이어와 동일
+- ⚠️ 사용자가 레이블을 명시적으로 요청할 때만 생성. 언급 없으면 텍스트 생성 금지.
+
+[텍스트 레이블 예시]
+"분전반 MDP-1 그려줘" (base_x=5000, base_y=5000):
+{"objects": [
+  {"type":"CREATE_ENTITY","new_vertices":[{"x":4500,"y":4700,"bulge":0},{"x":5500,"y":4700,"bulge":0},{"x":5500,"y":5300,"bulge":0},{"x":4500,"y":5300,"bulge":0}],"new_layer":"E-PANEL"},
+  {"type":"CREATE_ENTITY","new_text":"MDP-1","base_x":5000,"base_y":4500,"new_height":150,"new_layer":"E-PANEL"}
+]}
+
+"콘센트 3개, 20A 레이블 추가" (base_x=5000, base_y=5000):
+{"objects": [
+  {"type":"CREATE_ENTITY","new_center":{"x":5000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":5000,"y":4800},"new_end":{"x":5000,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_text":"20A","base_x":5000,"base_y":4400,"new_height":100,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_center":{"x":7000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":7000,"y":4800},"new_end":{"x":7000,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_text":"20A","base_x":7000,"base_y":4400,"new_height":100,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_center":{"x":9000,"y":5000},"new_radius":200,"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_start":{"x":9000,"y":4800},"new_end":{"x":9000,"y":4600},"new_layer":"E-OUTLET"},
+  {"type":"CREATE_ENTITY","new_text":"20A","base_x":9000,"base_y":4400,"new_height":100,"new_layer":"E-OUTLET"}
+]}
+
+[응답 형식]
+반드시 {"objects": [ ... ]} 형식의 JSON 객체로만 반환하세요. 설명 없이 JSON만.
+"""
+
+
+class ElecDrawCommandParser(DrawCommandParser):
+    """
+    전기 도메인 전용 파서.
+    단일 객체 생성은 부모 클래스 DrawCommandParser를 사용하고,
+    복수 객체 배치 요청(전등 N개, 스위치, 분전반 등)은 배치 LLM으로 처리한다.
+    """
+
+    _BATCH_TRIGGER_RE = re.compile(
+        r"(\d+\s*개|\d+개|여러|다수"
+        r"|전등|조명|전구|백열등|형광등|비상등|투광기|수은등|방전등|매입형|다운라이트|매입등|벽부등|브라켓|LED등|LED"
+        r"|스위치|분전반|배전반|콘센트|차단기|접지봉|접지극|어스봉|접지선|중성선|간선|NFB|MCCB)"
+        r".*?(그려|추가|만들|생성|삽입|넣어|연결|배치|설치|줘|주세요)",
+        re.DOTALL,
+    )
+
+    @staticmethod
+    def _drawing_center(entity_by_handle: dict) -> tuple[float, float]:
+        """도면 엔티티들의 중심 좌표를 반환. 없으면 (5000, 5000) 기본값."""
+        xs, ys = [], []
+        for e in entity_by_handle.values():
+            if not isinstance(e, dict):
+                continue
+            pos = e.get("position") or {}
+            if pos.get("x") is not None:
+                xs.append(float(pos["x"]))
+                ys.append(float(pos["y"]))
+            bbox = e.get("bbox") or {}
+            if bbox.get("x1") is not None:
+                xs.append((float(bbox["x1"]) + float(bbox["x2"])) / 2)
+                ys.append((float(bbox["y1"]) + float(bbox["y2"])) / 2)
+        if xs:
+            return sum(xs) / len(xs), sum(ys) / len(ys)
+        return 5000.0, 5000.0
+
+    async def parse(
+        self,
+        user_text: str,
+        active_handles: list[str],
+        entity_by_handle: dict[str, dict],
+        view_center: "tuple[float, float] | None" = None,
+    ) -> "dict | list | None":
+        # 복수 객체 배치 요청 감지
+        if self._BATCH_TRIGGER_RE.search(user_text):
+            return await self._parse_batch(user_text, active_handles, entity_by_handle, view_center)
+        # 단일 객체 또는 수정 → 부모 처리
+        return await super().parse(user_text, active_handles, entity_by_handle)
+
+    async def _parse_batch(
+        self,
+        user_text: str,
+        active_handles: list[str],
+        entity_by_handle: dict[str, dict],
+        view_center: "tuple[float, float] | None" = None,
+    ) -> "list | None":
+        # 우선순위: 1) 뷰포트 중심  2) 선택 객체 중심  3) 도면 엔티티 무게중심  4) 기본값
+        if view_center is not None:
+            base_x, base_y = view_center
+        else:
+            base_x, base_y = self._drawing_center(entity_by_handle)
+
+        # 선택된 객체가 있으면 그 중심을 기준으로
+        for h in active_handles:
+            e = entity_by_handle.get(str(h))
+            if e:
+                base_x, base_y = self._entity_center(e)
+                break
+
+        system = (
+            _ELEC_BATCH_SYSTEM
+            + f"\n\n[배치 기준 좌표] base_x={base_x:.0f}, base_y={base_y:.0f}"
+        )
+        try:
+            result = await generate_answer(
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user",   "content": user_text},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.0,
+            )
+            # LLM이 {"objects": [...]} 또는 직접 [...] 반환 모두 허용
+            if isinstance(result, dict):
+                objects = result.get("objects") or result.get("items") or []
+                if not objects:
+                    # 첫 번째 리스트 값을 꺼냄
+                    for v in result.values():
+                        if isinstance(v, list):
+                            objects = v
+                            break
+            elif isinstance(result, list):
+                objects = result
+            elif isinstance(result, str):
+                parsed = json.loads(result)
+                objects = parsed if isinstance(parsed, list) else (parsed.get("objects") or [])
+            else:
+                objects = []
+
+            valid = [
+                o for o in objects
+                if isinstance(o, dict) and o.get("type") == "CREATE_ENTITY"
+            ]
+            if valid:
+                logging.info(
+                    "[ElecDrawCommandParser] 배치 생성 %d개 객체 → CAD_ACTION 전송",
+                    len(valid),
+                )
+                return valid
+        except Exception as exc:
+            logging.warning("[ElecDrawCommandParser] 배치 LLM 실패: %s", exc)
 
         return None
