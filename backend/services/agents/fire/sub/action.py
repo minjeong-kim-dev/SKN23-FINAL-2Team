@@ -246,7 +246,7 @@ class ActionAgent:
             parsed.setdefault("analysis", "분석 완료")
             parsed.setdefault(
                 "message",
-                f"선택 객체 {len(selected)}개 분석 완료. {len(fixes)}개 수정 후보를 생성했습니다.",
+                f"선택하신 {len(selected)}개 객체를 살펴봤고, 적용을 검토할 수정 후보 {len(fixes)}개를 준비했습니다.",
             )
             logging.info(
                 "[FireActionAgent] completed selected=%d fixes=%d",

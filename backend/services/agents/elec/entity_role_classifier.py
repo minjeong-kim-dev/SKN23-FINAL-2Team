@@ -179,7 +179,15 @@ def classify_entity_role(el: dict, domain_tags: dict) -> RoleResult:
         except (TypeError, ValueError):
             pass
 
+    explicit_elec_hint = (
+        bool(_ELEC_BLOCK_STRONG.search(block_raw))
+        or bool(_ELEC_TEXT_STRONG.search(text))
+        or bool(_ELEC_TEXT_MEDIUM.search(text))
+    )
+
     # ── 3. ARCH_REFERENCE 하드룰 ─────────────────────────────────────────────
+    if _DW_LAYER.match(layer) and explicit_elec_hint:
+        return RoleResult(ELECTRIC_CORE, 5, ["dw_layer_electric_label"])
     if _DW_LAYER.match(layer):
         return RoleResult(ARCH_REFERENCE, -1, ["dw_layer"])
     if etype == "DIMENSION":

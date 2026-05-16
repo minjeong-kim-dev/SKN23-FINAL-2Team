@@ -63,6 +63,35 @@ class RevisionAgent:
             return self._wire_overlap_review(violation)
         if str(v_type or "") == "grounding_rod_count_mismatch":
             return self._fix_grounding_e_tag(violation)
+        if str(v_type or "") == "grounding_rod_spacing_violation":
+            return {
+                "action": RevisionAction.MANUAL_REVIEW,
+                "description": (
+                    f"접지봉 이격거리 부족 — 현재 {violation.get('current_value', '?')},"
+                    f" 기준 {violation.get('required_value', '?')} (KEC 140.6). "
+                    "접지봉을 재배치하거나 도면 설계를 수정하십시오."
+                ),
+            }
+        if str(v_type or "") == "outlet_height_violation":
+            cur = violation.get("current_value", "?")
+            req = violation.get("required_value", "?")
+            return {
+                "action": RevisionAction.MANUAL_REVIEW,
+                "description": (
+                    f"콘센트 설치 높이 미달 — 현재 {cur}, 기준 {req} (KEC 232.56). "
+                    "MH 표기 텍스트 수정 후 실물 재설치가 필요합니다."
+                ),
+            }
+        if str(v_type or "") == "wire_count_violation":
+            cur = violation.get("current_value", "?")
+            req = violation.get("required_value", "?")
+            return {
+                "action": RevisionAction.MANUAL_REVIEW,
+                "description": (
+                    f"배선 가닥 수 표기 오류 — 현재 {cur}, 기준 {req} (KEC 232). "
+                    "가닥 수 표기 텍스트를 올바른 값으로 수정하십시오."
+                ),
+            }
 
         action = _VIOLATION_ACTION_MAP.get(v_type)
         if action is None:
@@ -101,9 +130,14 @@ class RevisionAgent:
             if h
         ]
         if bridge or midpoint or snap:
+            is_outlet = "콘센트" in str(violation.get("reason") or "")
             return {
                 "action": RevisionAction.MOVE_ENTITY,
-                "reason": "끊어진 전선 후보를 다시 연결할 수 있습니다.",
+                "reason": (
+                    "끊어진 콘센트 연결선을 다시 이어 줄 수 있습니다."
+                    if is_outlet
+                    else "끊어진 전기 연결선을 다시 이어 줄 수 있습니다."
+                ),
                 "target_handles": handles,
                 "reconnect_point": midpoint,
                 "snap_vector": snap,

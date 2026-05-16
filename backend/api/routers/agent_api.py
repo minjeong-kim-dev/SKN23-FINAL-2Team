@@ -1264,7 +1264,7 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             "violation_type": v.get("violation_type", ""),
             "source":      v.get("_source", "llm"),
             "_source":     v.get("_source", "llm"),
-            "severity":    _severity(v.get("violation_type", "")),
+            "severity":    v.get("severity") or _severity(v.get("violation_type", "")),
             "rule":        v.get("legal_reference", ""),
             "description": v.get("reason", ""),
             "suggestion":  v.get("suggestion", ""),
@@ -1334,11 +1334,23 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
 
 
 def _severity(violation_type: str) -> str:
-    if violation_type in {"pressure_overload", "fire_penetration_error", "seismic_support_error"}:
+    if violation_type in {
+        "pressure_overload", "fire_penetration_error", "seismic_support_error",
+        "open_circuit_error",               # 미결선 — 전원 미공급
+        "wire_count_violation",             # 1가닥 불가 (Critical 케이스)
+    }:
         return "Critical"
-    if violation_type in {"pipe_size_mismatch", "material_mismatch", "slope_error",
-                          "expansion_joint_missing", "fire_compartment_area",
-                          "exit_distance_error", "voltage_drop_exceeded"}:
+    if violation_type in {
+        "pipe_size_mismatch", "material_mismatch", "slope_error",
+        "expansion_joint_missing", "fire_compartment_area",
+        "exit_distance_error", "voltage_drop_exceeded",
+        "grounding_rod_spacing_violation",  # KEC 140.6 접지봉 이격거리
+        "grounding_rod_count_mismatch",     # 접지봉 수량 부족
+        "breaker_pole_mismatch",            # 차단기 극수 불일치
+        "nonstandard_voltage",              # 비표준 전압
+        "outlet_height_violation",          # KEC 232.56 콘센트 설치 높이
+        "wire_count_violation",             # 배선 가닥 수 불일치
+    }:
         return "Major"
     return "Minor"
 

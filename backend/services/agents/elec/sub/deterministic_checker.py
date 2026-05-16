@@ -42,6 +42,7 @@ _CB_MIN_SQ: dict[int, float] = {
 _MAX_DEVICES_PER_CIRCUIT = 20
 _MAX_SINGLE_CIRCUIT_LEN_MM = 30_000
 _OVERLAP_TOL = 5.0
+_ISOLATED_DEVICE_MAX_GAP_MM = 1500.0
 _CIRCLE_OVERLAP_TOL = 1.0
 _TERMINAL_GRID_TOL_RATIO = 0.22
 _TERMINAL_SYMMETRY_MIN = 0.75
@@ -63,6 +64,8 @@ _GROUND_TEST_LAYER_RE = re.compile(
     r"GROUND|GND|GRD|EARTH|TEST|MEASURE|\uce21\uc815|\uc811\uc9c0|\ud14c\uc2a4\ud2b8",
     re.IGNORECASE,
 )
+_OUTLET_CONNECTION_HINT_RE = re.compile(r"OUTLET|SOCKET|RECEPT|PLUG|콘센트", re.IGNORECASE)
+_DEVICE_CONNECTION_LAYER_RE = re.compile(r"전등|조명|전기|배선|회로|전원|LIGHT|POWER|CIRCUIT", re.IGNORECASE)
 _CIRCUIT_VIOLATION_TYPES = {
     "open_circuit_error",
     "wire_disconnected",
@@ -90,6 +93,160 @@ _GROUNDING_ROD_TEXT_RE = re.compile(
 )
 _GROUNDING_E_LABEL_RE = re.compile(r"\bE([1-9]\d?)\b")
 _GROUNDING_QTY_RE = re.compile(r"[×xX]\s*(\d+)\s*EA\b", re.IGNORECASE)
+# KEC 140.6: 봉 길이 추출 (Φ18x2400 → 2400mm)
+_GROUNDING_ROD_LENGTH_RE = re.compile(r"(?:Φ|φ|fi)\s*\d+\s*[xX×]\s*(\d+)", re.IGNORECASE)
+
+# KEC 232.56: 콘센트 설치 높이(MH) 검사
+_MH_VALUE_RE = re.compile(r"\bMH\s*:?\s*(\d+)\s*m?m\b", re.IGNORECASE)
+_MH_OUTLET_CONTEXT_RE = re.compile(r"콘센트|outlet|socket|MH", re.IGNORECASE)
+_HAZARDOUS_AREA_TEXT_RE = re.compile(
+    r"가연성|위험\s*구역|위험\s*장소|방폭|가스|보일러실|기계실|"
+    r"hazard(?:ous)?|explosion[-\s]*proof|gas|boiler",
+    re.IGNORECASE,
+)
+_MH_MIN_GENERAL    = 300   # mm — KEC 232.56 일반 최솟값
+_MH_MIN_HAZARDOUS  = 500   # mm — 가연성 가스 구역 권고 최솟값
+
+# 전선 가닥 수 검사
+_WIRE_CIRCLE_NUM_RE = re.compile(r"[①②③④⑤⑥⑦⑧⑨]")
+_WIRE_CIRCLE_MAP: dict[str, int] = {
+    "①": 1, "②": 2, "③": 3, "④": 4,
+    "⑤": 5, "⑥": 6, "⑦": 7, "⑧": 8, "⑨": 9,
+}
+# 회로 타입 → 기대 가닥 수 (상선+중성+접지 포함)
+_CIRCUIT_TYPE_RE = re.compile(
+    r"(?P<phase>단상|1[φΦ]|3상|3[φΦ])\s*"
+    r"(?P<wire>[234])\s*(?:선|W|선식)",
+    re.IGNORECASE,
+)
+_CIRCUIT_WIRE_COUNT: dict[str, int] = {
+    "단상2": 2, "1φ2": 2, "1Φ2": 2,
+    "단상3": 3, "1φ3": 3, "1Φ3": 3,
+    "3상3":  3, "3φ3": 3, "3Φ3": 3,
+    "3상4":  4, "3φ4": 4, "3Φ4": 4,
+}
+
+
+def _xy_from_mapping(value: object) -> tuple[float, float] | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        return float(value["x"]), float(value["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _wire_endpoint_for_side(entity: dict | None, side: object) -> tuple[float, float] | None:
+    if not entity:
+        return None
+    side_name = str(side or "").lower()
+    if side_name not in {"start", "end"}:
+        side_name = "start"
+    etype = _etype(entity)
+    if etype == "LINE":
+        return _xy_from_mapping(entity.get(side_name)) or _xy_from_mapping(entity.get(f"{side_name}_point"))
+    if etype in {"POLYLINE", "LWPOLYLINE", "SPLINE"}:
+        vertices = entity.get("vertices") or entity.get("points") or []
+        if vertices:
+            idx = 0 if side_name == "start" else -1
+            return _xy_from_mapping(vertices[idx])
+    return _entity_point(entity)
+
+
+def _same_route_bridge_style(arc: dict, line_a: dict, line_b: dict) -> bool:
+    default_types = {"", "CONTINUOUS", "BYLAYER", "BYBLOCK"}
+    arc_layer = str(arc.get("layer") or "").strip().upper()
+    arc_linetype = str(arc.get("linetype") or "").strip().upper()
+    a_layer = str(line_a.get("layer") or "").strip().upper()
+    b_layer = str(line_b.get("layer") or "").strip().upper()
+    a_linetype = str(line_a.get("linetype") or "").strip().upper()
+    b_linetype = str(line_b.get("linetype") or "").strip().upper()
+    if arc_linetype not in default_types and arc_linetype in {a_linetype, b_linetype}:
+        return True
+    return bool(arc_layer and arc_layer in {a_layer, b_layer})
+
+
+def _point_in_unordered_bbox(point: tuple[float, float], bbox: dict, margin: float = 0.0) -> bool:
+    try:
+        x1 = float(bbox["x1"])
+        y1 = float(bbox["y1"])
+        x2 = float(bbox["x2"])
+        y2 = float(bbox["y2"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    left, right = min(x1, x2), max(x1, x2)
+    bottom, top = min(y1, y2), max(y1, y2)
+    return left - margin <= point[0] <= right + margin and bottom - margin <= point[1] <= top + margin
+
+
+def _arc_bridges_topology_segment(
+    seg: dict,
+    handle_to_element: dict[str, dict],
+    elements: list[dict],
+    unit_factor: float,
+) -> bool:
+    line_a = handle_to_element.get(str(seg.get("handle_a") or ""))
+    line_b = handle_to_element.get(str(seg.get("handle_b") or ""))
+    point_a = _wire_endpoint_for_side(line_a, seg.get("side_a"))
+    point_b = _wire_endpoint_for_side(line_b, seg.get("side_b"))
+    if not (line_a and line_b and point_a and point_b):
+        return False
+    gap = math.hypot(point_a[0] - point_b[0], point_a[1] - point_b[1])
+    margin = max(10.0 / max(unit_factor, 1e-9), gap * 0.1)
+    for entity in elements:
+        if _etype(entity) != "ARC":
+            continue
+        if not _same_route_bridge_style(entity, line_a, line_b):
+            continue
+        bbox = entity.get("bbox")
+        if isinstance(bbox, dict) and _point_in_unordered_bbox(point_a, bbox, margin) and _point_in_unordered_bbox(point_b, bbox, margin):
+            return True
+    return False
+
+
+def _entity_label_blob(entity: dict | None) -> str:
+    if not entity:
+        return ""
+    return " ".join(
+        str(entity.get(k) or "")
+        for k in ("layer", "name", "effective_name", "block_name", "standard_name", "tag_name")
+    )
+
+
+def _connection_gap_message(
+    seg: dict,
+    handle_to_element: dict[str, dict],
+) -> tuple[str, str, str, str]:
+    handle_a = str(seg.get("handle_a") or "")
+    handle_b = str(seg.get("handle_b") or "")
+    gap = float(seg.get("gap_mm") or 0)
+    blob = " ".join([
+        _entity_label_blob(handle_to_element.get(handle_a)),
+        _entity_label_blob(handle_to_element.get(handle_b)),
+    ])
+    if _OUTLET_CONNECTION_HINT_RE.search(blob):
+        return (
+            f"콘센트 연결선이 인접한 회로선과 이어지지 않습니다 (간격 {gap:.0f}mm). "
+            "이 상태에서는 해당 콘센트가 회로에서 분리됩니다.",
+            "콘센트 회로 배선 연결 확인",
+            "콘센트 연결선을 끊어진 회로선 끝점까지 이어 주십시오.",
+            "콘센트 연결선 연속 연결",
+        )
+    if _DEVICE_CONNECTION_LAYER_RE.search(blob):
+        return (
+            f"전기 기구 연결선이 인접한 회로선과 이어지지 않습니다 (간격 {gap:.0f}mm). "
+            "기구에서 나온 연결선이 회로 배선과 분리된 상태입니다.",
+            "전기 기구 회로 배선 연결 확인",
+            "기구 연결선을 끊어진 회로선 끝점까지 이어 주십시오.",
+            "기구 연결선 연속 연결",
+        )
+    return (
+        f"배선이 끊어져 있습니다 (gap {gap:.0f}mm). "
+        "미결선 상태로는 설비에 전원이 공급되지 않습니다.",
+        "KEC 232.3 배선의 연속성",
+        "끊어진 배선을 연결하거나 누락된 선분을 추가하십시오.",
+        "연속 연결",
+    )
 
 
 def run_deterministic_checks(
@@ -105,6 +262,11 @@ def run_deterministic_checks(
     handle_linetype: dict[str, str] = {
         str(e.get("handle") or ""): str(e.get("linetype") or "").strip().upper()
         for e in elements
+    }
+    handle_to_element: dict[str, dict] = {
+        str(e.get("handle") or ""): e
+        for e in elements
+        if e.get("handle")
     }
 
     qa_context = build_geometry_qa_context(
@@ -134,19 +296,111 @@ def run_deterministic_checks(
                 ha, lt_a, hb, lt_b,
             )
             continue
+        if _arc_bridges_topology_segment(seg, handle_to_element, elements, unit_factor):
+            _log.debug(
+                "[DeterministicChecker] open_circuit_error suppressed by bridge ARC: %s <-> %s",
+                ha, hb,
+            )
+            continue
+        reason, legal_reference, suggestion, required_value = _connection_gap_message(seg, handle_to_element)
+        gap_mm = float(seg.get("gap_mm") or 0)
         violations.append({
             "object_id": seg.get("handle_a", ""),
             "violation_type": "open_circuit_error",
             "category": "topology_qa",
-            "severity": "error",
-            "reason": f"전선 후보 {seg.get('handle_a', '')}와 {seg.get('handle_b', '')} 사이가 끊어진 것으로 보입니다.",
-            "legal_reference": "전기 topology QA",
-            "suggestion": "끊어진 전선 후보의 연결 여부를 확인하십시오.",
-            "current_value": f"gap {seg.get('gap_mm', 0)}mm",
-            "required_value": "connected route",
+            "severity": "Critical",
+            "reason": reason,
+            "legal_reference": legal_reference,
+            "suggestion": suggestion,
+            "current_value": f"gap {gap_mm:.0f}mm",
+            "required_value": required_value,
             "midpoint": seg.get("midpoint"),
             "handle_b": seg.get("handle_b", ""),
+            "target_handles": [h for h in (seg.get("handle_a"), seg.get("handle_b")) if h],
         })
+
+    # 1-b. 고립된 디바이스 (배선과 연결되지 않은 설비)
+    for dev in ([] if drawing_intent == "DETAIL_DRAWING" else topology.get("isolated_devices", [])):
+        gap_mm = dev.get("gap_mm")
+        try:
+            gap_value = float(gap_mm) if gap_mm is not None else None
+        except (TypeError, ValueError):
+            gap_value = None
+        if gap_value is not None and gap_value > _ISOLATED_DEVICE_MAX_GAP_MM and not dev.get("is_near_dangling"):
+            _log.debug(
+                "[DeterministicChecker] isolated device suppressed by distant route gap: %s gap=%.1fmm",
+                dev.get("handle", ""),
+                gap_value,
+            )
+            continue
+        gap_mm = gap_value
+        category_label = dev.get("category") or dev.get("name") or "설비"
+        if gap_mm is not None:
+            reason = (
+                f"{category_label} 기기(handle:{dev.get('handle','')})가 배선과 연결되어 있지 않습니다. "
+                f"가장 가까운 배선 끝점까지 {gap_mm:.0f}mm 떨어져 있습니다."
+            )
+        else:
+            reason = (
+                f"{category_label} 기기(handle:{dev.get('handle','')})가 배선과 연결되어 있지 않습니다. "
+                "근처에 배선이 없습니다."
+            )
+        violations.append({
+            "object_id": dev.get("handle", ""),
+            "violation_type": "open_circuit_error",
+            "category": "topology_qa",
+            "severity": "Critical",
+            "reason": reason,
+            "legal_reference": "KEC 232.3 배선의 연속성",
+            "suggestion": "해당 기기에 배선을 연결하세요.",
+            "current_value": f"gap {gap_mm:.0f}mm" if gap_mm is not None else "미연결",
+            "required_value": "배선 연결 필요",
+        })
+
+    # 1-c. E-OUTLET 줄기선 고립 감지
+    # "콘센트 그려줘"로 생성된 E-OUTLET 레이어 줄기선이 회로 배선에 연결 안 된 경우
+    if drawing_intent != "DETAIL_DRAWING":
+        broken_gap_handles = {
+            str(h)
+            for seg in (topology.get("broken_segments") or [])
+            for h in (seg.get("handle_a"), seg.get("handle_b"))
+            if h
+        }
+        _OUTLET_STEM_LAYER_RE = re.compile(r"^E[-_]?(?:OUTLET|SOCKET)", re.IGNORECASE)
+        _handle_to_layer: dict[str, str] = {
+            str(e.get("handle") or ""): str(e.get("layer") or "")
+            for e in elements
+            if e.get("handle")
+        }
+        _reported_outlet_runs: set[str] = set()
+        for run in topology.get("circuit_runs", []):
+            handles = run.get("handles") or []
+            if not handles:
+                continue
+            if broken_gap_handles.intersection(str(h) for h in handles):
+                continue
+            # 이 run에서 E-OUTLET 레이어 줄기선과 그 외 배선 분류
+            outlet_hs = [h for h in handles if _OUTLET_STEM_LAYER_RE.search(_handle_to_layer.get(h, ""))]
+            other_hs  = [h for h in handles if h not in outlet_hs]
+            # E-OUTLET 줄기선만 있고 다른 배선·패널에 연결 안 된 run → 고립된 콘센트
+            if outlet_hs and not other_hs and not run.get("connected_panels"):
+                run_key = outlet_hs[0]
+                if run_key not in _reported_outlet_runs:
+                    _reported_outlet_runs.add(run_key)
+                    violations.append({
+                        "object_id": run_key,
+                        "violation_type": "open_circuit_error",
+                        "category": "topology_qa",
+                        "severity": "Critical",
+                        "reason": (
+                            "콘센트 줄기선이 회로 배선과 연결되어 있지 않습니다. "
+                            "전원이 공급되지 않는 상태입니다."
+                        ),
+                        "legal_reference": "KEC 232.3 배선의 연속성",
+                        "suggestion": "콘센트 줄기선을 분전반 또는 회로 배선에 연결하세요.",
+                        "current_value": "미연결 (E-OUTLET 단독 회로)",
+                        "required_value": "회로 배선 연결 필요",
+                    })
 
     if drawing_intent != "DETAIL_DRAWING":
         violations.extend(_run_wire_overlap_checks(elements, topology, unit_factor))
@@ -328,17 +582,27 @@ def run_deterministic_checks(
 
     violations.extend(_run_electrical_symbol_overlap_checks(elements, qa_context, unit_factor))
     violations.extend(_run_grounding_rod_count_check(elements, unit_factor, qa_reference_elements))
+    violations.extend(_run_grounding_rod_spacing_check(elements, unit_factor, qa_reference_elements))
+    violations.extend(_run_outlet_height_check(elements, unit_factor, qa_reference_elements))
+    violations.extend(_run_wire_count_check(elements, unit_factor, qa_reference_elements))
 
     _log.info(
         "[DeterministicChecker] 확정적 위반 %d건 "
-        "(broken=%d, voltage=%d, cable=%d, pole=%d, nonstandard_v=%d, gnd_count=%d, crowd=%d, length=%d, block_overlap=%d, symbol_overlap=%d)",
+        "(broken=%d, isolated_dev=%d, voltage=%d, cable=%d, pole=%d, nonstandard_v=%d, "
+        "gnd_count=%d, gnd_spacing=%d, "
+        "outlet_height=%d, wire_count=%d, "
+        "crowd=%d, length=%d, block_overlap=%d, symbol_overlap=%d)",
         len(violations),
         len(topology.get("broken_segments", [])),
+        len(topology.get("isolated_devices", [])),
         sum(1 for v in violations if v["violation_type"] == "voltage_mismatch"),
         sum(1 for v in violations if v["violation_type"] == "undersized_cable"),
         sum(1 for v in violations if v["violation_type"] == "breaker_pole_mismatch"),
         sum(1 for v in violations if v["violation_type"] == "nonstandard_voltage"),
         sum(1 for v in violations if v["violation_type"] == "grounding_rod_count_mismatch"),
+        sum(1 for v in violations if v["violation_type"] == "grounding_rod_spacing_violation"),
+        sum(1 for v in violations if v["violation_type"] == "outlet_height_violation"),
+        sum(1 for v in violations if v["violation_type"] == "wire_count_violation"),
         sum(1 for v in violations if v["violation_type"] == "overcrowded_circuit"),
         sum(1 for v in violations if v["violation_type"] == "excessive_circuit_length"),
         sum(1 for v in violations if v["violation_type"] == "block_overlap"),
@@ -522,6 +786,278 @@ def _collapse_concentric_circles(circle_list: list[dict]) -> list[dict]:
     return [e for e, _ in kept]
 
 
+def _run_grounding_rod_spacing_check(
+    elements: list[dict],
+    unit_factor: float,
+    qa_reference_elements: list[dict] | None = None,
+) -> list[dict]:
+    """KEC 140.6 — 봉형 접지극 이격거리 검사.
+
+    텍스트 레이블에서 봉 길이(L)를 추출하고, 심볼 간격이 L×2 미만이면 위반.
+    """
+    all_elements = [*elements, *(qa_reference_elements or [])]
+
+    text_entities = [
+        (e, _entity_point(e), _entity_text(e))
+        for e in all_elements
+        if _etype(e) in {"TEXT", "MTEXT"} and _entity_text(e)
+    ]
+    if not text_entities:
+        return []
+
+    circle_candidates = [
+        e for e in elements
+        if _etype(e) == "CIRCLE" and _circle_center_radius(e)
+    ]
+
+    violations: list[dict] = []
+    processed: set[frozenset[str]] = set()
+
+    for _anchor_e, anchor_pos, anchor_txt in text_entities:
+        if not anchor_pos or not _GROUNDING_ROD_TEXT_RE.search(anchor_txt):
+            continue
+
+        len_match = _GROUNDING_ROD_LENGTH_RE.search(anchor_txt)
+        if not len_match:
+            continue  # 봉 길이 정보 없으면 검사 불가
+
+        rod_length_mm = float(len_match.group(1))
+        min_spacing_mm = rod_length_mm * 2.0  # KEC 140.6
+
+        ax, ay = anchor_pos
+        search_r = max(min_spacing_mm * 2.0, 6000.0) / max(unit_factor, 1e-9)
+
+        nearby = [
+            e for e in circle_candidates
+            if (cr := _circle_center_radius(e)) and
+            math.hypot(cr[0][0] - ax, cr[0][1] - ay) <= search_r
+        ]
+        if len(nearby) < 2:
+            continue
+
+        rods = _collapse_concentric_circles(nearby)
+        if len(rods) < 2:
+            continue
+
+        cluster_key = frozenset(str(e.get("handle") or "") for e in rods)
+        if cluster_key in processed:
+            continue
+        processed.add(cluster_key)
+
+        # 봉 중심 목록 및 최소 이격거리 계산
+        rod_centers: list[tuple[float, float, str]] = []
+        for r in rods:
+            cr2 = _circle_center_radius(r)
+            if cr2:
+                (cx, cy), _ = cr2
+                rod_centers.append((cx, cy, str(r.get("handle") or "")))
+
+        min_dist_mm: float | None = None
+        for i in range(len(rod_centers)):
+            for j in range(i + 1, len(rod_centers)):
+                d = math.hypot(
+                    rod_centers[i][0] - rod_centers[j][0],
+                    rod_centers[i][1] - rod_centers[j][1],
+                ) * unit_factor
+                if min_dist_mm is None or d < min_dist_mm:
+                    min_dist_mm = d
+
+        if min_dist_mm is None or min_dist_mm >= min_spacing_mm * 0.9:
+            continue
+
+        handles = [str(e.get("handle") or "") for e in rods if e.get("handle")]
+        violations.append({
+            "object_id": handles[0] if handles else "",
+            "violation_type": "grounding_rod_spacing_violation",
+            "category": "semantic_qa",
+            "severity": "Major",
+            "reason": (
+                f"접지봉(봉 길이 {rod_length_mm:.0f}mm) 간 이격거리 {min_dist_mm:.0f}mm가 "
+                f"KEC 140.6 기준({min_spacing_mm:.0f}mm = 봉 길이×2) 미만입니다."
+            ),
+            "legal_reference": "KEC 140.6 접지극 시설",
+            "suggestion": (
+                f"봉형 접지극 이격거리를 봉 길이({rod_length_mm:.0f}mm)의 2배인 "
+                f"{min_spacing_mm:.0f}mm 이상으로 재배치하십시오."
+            ),
+            "current_value": f"{min_dist_mm:.0f}mm",
+            "required_value": f"≥{min_spacing_mm:.0f}mm",
+            "affected_handles": handles,
+        })
+
+    return violations
+
+
+
+
+def _run_outlet_height_check(
+    elements: list[dict],
+    unit_factor: float,
+    qa_reference_elements: list[dict] | None = None,
+) -> list[dict]:
+    """KEC 232.56 — 콘센트 설치 높이(MH) 기준 검사.
+
+    텍스트에서 'MH:Nnn' 패턴을 찾아 최솟값 미달 여부를 판정한다.
+    위험 구역(보일러실 등) 인근이면 더 높은 기준(500mm)을 적용한다.
+    레이어명에 무관하게 모든 텍스트 엔티티를 검색한다.
+    """
+    all_elements = [*elements, *(qa_reference_elements or [])]
+    text_entities = [
+        (e, _entity_point(e), _entity_text(e))
+        for e in all_elements
+        if _etype(e) in {"TEXT", "MTEXT"} and _entity_text(e)
+    ]
+
+    violations: list[dict] = []
+    reported: set[str] = set()
+
+    for anchor_e, anchor_pos, anchor_txt in text_entities:
+        if not anchor_pos:
+            continue
+        mh_match = _MH_VALUE_RE.search(anchor_txt)
+        if not mh_match:
+            continue
+
+        mh_value = int(mh_match.group(1))
+        h = str(anchor_e.get("handle") or "")
+        if h in reported:
+            continue
+
+        # 위험 구역 여부: 텍스트 자체 또는 인근 3m 내 위험 키워드
+        is_hazardous = bool(_HAZARDOUS_AREA_TEXT_RE.search(anchor_txt))
+        if not is_hazardous:
+            ax, ay = anchor_pos
+            sr = 3000.0 / max(unit_factor, 1e-9)
+            for _, pos2, txt2 in text_entities:
+                if pos2 and math.hypot(pos2[0] - ax, pos2[1] - ay) <= sr:
+                    if _HAZARDOUS_AREA_TEXT_RE.search(txt2):
+                        is_hazardous = True
+                        break
+
+        min_mh = _MH_MIN_HAZARDOUS if is_hazardous else _MH_MIN_GENERAL
+
+        if mh_value < min_mh:
+            reported.add(h)
+            zone = "위험 구역(가연성 가스)" if is_hazardous else "일반"
+            violations.append({
+                "object_id": h,
+                "violation_type": "outlet_height_violation",
+                "category": "semantic_qa",
+                "severity": "Major",
+                "reason": (
+                    f"콘센트 설치 높이 MH:{mh_value}mm가 {zone} 최솟값 "
+                    f"{min_mh}mm 미만입니다. KEC 232.56 위반."
+                ),
+                "legal_reference": "KEC 232.56 콘센트의 시설",
+                "suggestion": (
+                    f"콘센트를 바닥에서 {min_mh}mm 이상 높이에 설치하십시오."
+                ),
+                "current_value": f"MH:{mh_value}mm",
+                "required_value": f"MH≥{min_mh}mm",
+                "affected_handles": [h] if h else [],
+            })
+
+    return violations
+
+
+def _run_wire_count_check(
+    elements: list[dict],
+    unit_factor: float,
+    qa_reference_elements: list[dict] | None = None,
+) -> list[dict]:
+    """전선 가닥 수 표기 검사.
+
+    ①-⑨ 원문자 텍스트를 찾고, 인근에 회로 타입 표기가 있으면 기대 가닥 수와 비교.
+    회로 타입 표기가 없어도 ①(1가닥)은 AC 회로 최솟값 위반으로 무조건 잡는다.
+    레이어명에 무관하게 모든 텍스트 엔티티를 검색한다.
+    """
+    all_elements = [*elements, *(qa_reference_elements or [])]
+    text_entities = [
+        (e, _entity_point(e), _entity_text(e))
+        for e in all_elements
+        if _etype(e) in {"TEXT", "MTEXT"} and _entity_text(e)
+    ]
+
+    violations: list[dict] = []
+    reported: set[str] = set()
+
+    for anchor_e, anchor_pos, anchor_txt in text_entities:
+        if not anchor_pos:
+            continue
+
+        circle_match = _WIRE_CIRCLE_NUM_RE.search(anchor_txt)
+        if not circle_match:
+            continue
+
+        wire_count = _WIRE_CIRCLE_MAP[circle_match.group()]
+        h = str(anchor_e.get("handle") or "")
+        if h in reported:
+            continue
+
+        ax, ay = anchor_pos
+        sr = 5000.0 / max(unit_factor, 1e-9)
+
+        # 인근 텍스트 blob에서 회로 타입 탐색
+        nearby_blob = " ".join(
+            txt for _, pos, txt in text_entities
+            if pos and math.hypot(pos[0] - ax, pos[1] - ay) <= sr
+        )
+        ct_match = _CIRCUIT_TYPE_RE.search(nearby_blob)
+        expected: int | None = None
+        circuit_label = ""
+        if ct_match:
+            phase_raw = ct_match.group("phase").replace("φ", "φ").replace("Φ", "φ")
+            wire_raw  = ct_match.group("wire")
+            # 정규화: 단상→1φ, 3상→3φ
+            phase_key = "1φ" if "단상" in phase_raw or "1" in phase_raw else "3φ"
+            lookup_key = f"{phase_key}{wire_raw}"
+            expected = _CIRCUIT_WIRE_COUNT.get(lookup_key)
+            circuit_label = ct_match.group()
+
+        # 판정 1: ①은 AC 회로 불가 (최솟값 위반)
+        if wire_count == 1:
+            reported.add(h)
+            violations.append({
+                "object_id": h,
+                "violation_type": "wire_count_violation",
+                "category": "semantic_qa",
+                "severity": "Critical",
+                "reason": (
+                    "배선 가닥 수 ①(1가닥) 표기는 AC 회로에서 불가합니다. "
+                    "단상 2선식 최소 2가닥이 필요합니다."
+                ),
+                "legal_reference": "KEC 232 배선설비",
+                "suggestion": "최소 ②(2가닥) 이상으로 수정하십시오.",
+                "current_value": f"①(1가닥)",
+                "required_value": "②(2가닥) 이상",
+                "affected_handles": [h] if h else [],
+            })
+            continue
+
+        # 판정 2: 회로 타입이 있고 기대값과 불일치
+        if expected is not None and wire_count != expected:
+            reported.add(h)
+            violations.append({
+                "object_id": h,
+                "violation_type": "wire_count_violation",
+                "category": "semantic_qa",
+                "severity": "Major",
+                "reason": (
+                    f"배선 가닥 수 표기 {circle_match.group()}({wire_count}가닥)가 "
+                    f"회로 타입 '{circuit_label}' 기준 기대값({expected}가닥)과 불일치합니다."
+                ),
+                "legal_reference": "KEC 232 배선설비",
+                "suggestion": (
+                    f"'{circuit_label}' 회로에 맞는 가닥 수 {expected}가닥으로 수정하십시오."
+                ),
+                "current_value": f"{circle_match.group()}({wire_count}가닥)",
+                "required_value": f"{expected}가닥",
+                "affected_handles": [h] if h else [],
+            })
+
+    return violations
+
+
 def _run_grounding_rod_count_check(
     elements: list[dict],
     unit_factor: float,
@@ -650,7 +1186,7 @@ def _run_grounding_rod_count_check(
             "object_id": object_id,
             "violation_type": "grounding_rod_count_mismatch",
             "category": "semantic_qa",
-            "severity": "error",
+            "severity": "Major",
             "reason": f"접지봉 수량 불일치: {'; '.join(mismatches)}.",
             "legal_reference": "전기 설비 의미 QA",
             "suggestion": "E 태그 번호, 수량 주석(xNEA), 실제 접지봉 심볼 개수를 모두 일치시키십시오.",

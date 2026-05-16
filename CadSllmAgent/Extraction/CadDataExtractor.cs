@@ -584,6 +584,12 @@ namespace CadSllmAgent.Extraction
                 case Polyline pl:
                     FillPolyline(cadEnt, pl);
                     break;
+                case Polyline2d pl2d:
+                    FillPolyline2d(tr, cadEnt, pl2d);
+                    break;
+                case Polyline3d pl3d:
+                    FillPolyline3d(tr, cadEnt, pl3d);
+                    break;
                 case Spline spline:
                     FillSpline(cadEnt, spline);
                     break;
@@ -641,6 +647,8 @@ namespace CadSllmAgent.Extraction
         private static void FillArc(CadEntity c, Arc a)
         {
             c.Center = Pt(a.Center);
+            c.Start = Pt(a.StartPoint);
+            c.End = Pt(a.EndPoint);
             c.Radius = Math.Round(a.Radius, 4);
             c.StartAngle = Math.Round(a.StartAngle * 180.0 / Math.PI, 4);
             c.EndAngle = Math.Round(a.EndAngle * 180.0 / Math.PI, 4);
@@ -665,10 +673,75 @@ namespace CadSllmAgent.Extraction
             }
             c.Vertices = verts;
             c.IsClosed = pl.Closed;
-            try { c.Perimeter = Math.Round(pl.Length, 4); } catch { }
+            try
+            {
+                var length = Math.Round(pl.Length, 4);
+                c.Length = length;
+                c.Perimeter = length;
+            }
+            catch { }
             try { if (pl.Closed) c.Area = Math.Round(pl.Area, 4); } catch { }
             if (pl.ConstantWidth > 0)
                 c.ConstantWidth = Math.Round(pl.ConstantWidth, 4);
+        }
+
+        private static void FillPolyline2d(Transaction tr, CadEntity c, Polyline2d pl)
+        {
+            var verts = new List<CadVertex>();
+            foreach (ObjectId vertexId in pl)
+            {
+                if (tr.GetObject(vertexId, OpenMode.ForRead) is not Vertex2d v)
+                    continue;
+
+                var p = v.Position;
+                double bulge = 0;
+                try { bulge = v.Bulge; } catch { }
+                verts.Add(new CadVertex
+                {
+                    X = Math.Round(p.X, 4),
+                    Y = Math.Round(p.Y, 4),
+                    Bulge = Math.Round(bulge, 6)
+                });
+            }
+
+            c.Vertices = verts;
+            c.IsClosed = pl.Closed;
+            FillCurveLength(c, pl);
+        }
+
+        private static void FillPolyline3d(Transaction tr, CadEntity c, Polyline3d pl)
+        {
+            var verts = new List<CadVertex>();
+            foreach (ObjectId vertexId in pl)
+            {
+                if (tr.GetObject(vertexId, OpenMode.ForRead) is not PolylineVertex3d v)
+                    continue;
+
+                var p = v.Position;
+                verts.Add(new CadVertex
+                {
+                    X = Math.Round(p.X, 4),
+                    Y = Math.Round(p.Y, 4),
+                    Bulge = 0
+                });
+            }
+
+            c.Vertices = verts;
+            c.IsClosed = pl.Closed;
+            FillCurveLength(c, pl);
+        }
+
+        private static void FillCurveLength(CadEntity c, Curve curve)
+        {
+            try
+            {
+                var length = curve.GetDistanceAtParameter(curve.EndParam)
+                             - curve.GetDistanceAtParameter(curve.StartParam);
+                length = Math.Round(Math.Abs(length), 4);
+                c.Length = length;
+                c.Perimeter = length;
+            }
+            catch { }
         }
 
         private static void FillSpline(CadEntity c, Spline sp)
