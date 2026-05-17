@@ -9,6 +9,7 @@ import { Bot, Database, FileSearch, Loader2, Network, Sparkles } from "lucide-re
 import { useAgentStore } from "../../store/agentStore";
 import { C } from "../../constants/theme";
 import { DrawingStatusBadge } from "../DrawingStatusBadge";
+import cadLoadingGif from "../../assets/loading/cad_loading_transparent.gif";
 
 const CLIENT_STATUS_ROTATE_MS = 1600;
 const CLIENT_LIVE_UI_MS = 100;
@@ -183,6 +184,15 @@ export default function ChatStatusStrip({ agentName }: { agentName: string }) {
           </svg>
         </button>
         <DrawingStatusBadge />
+      </div>
+
+      {/* CAD Loading GIF */}
+      <div className="mt-3 mb-1">
+        <img
+          src={cadLoadingGif}
+          alt="loading"
+          className="h-20 w-auto"
+        />
       </div>
 
       {/* Logs container */}
