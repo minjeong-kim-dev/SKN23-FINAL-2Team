@@ -236,6 +236,12 @@ export function ViolationDetailModal({
   );
 }
 
+const PROPOSAL_THEME = {
+  create:  { accent: "#0ea5e9", border: "rgba(14,165,233,0.25)", bg: "rgba(14,165,233,0.05)", badge: "#7dd3fc", label: "새 객체 생성", icon: "✦" },
+  replace: { accent: "#f97316", border: "rgba(249,115,22,0.3)",  bg: "rgba(249,115,22,0.05)", badge: "#fdba74", label: "객체 교체",    icon: "⇄" },
+  modify:  { accent: "#eab308", border: "rgba(234,179,8,0.3)",   bg: "rgba(234,179,8,0.05)",  badge: "#fde68a", label: "속성 수정",    icon: "✎" },
+};
+
 export function CreationProposalPane({
   proposals,
   onApprove,
@@ -248,60 +254,83 @@ export function CreationProposalPane({
   if (!proposals || proposals.length === 0) return null;
 
   return (
-    <section
-      className="rounded-xl p-3 mb-3"
-      style={{
-        background: "rgba(14,165,233,0.06)",
-        border: `1px solid rgba(14,165,233,0.3)`,
-      }}
-    >
-      <h3 className="mb-3 flex items-center gap-2 text-[13px] font-semibold" style={{ color: "#7dd3fc" }}>
-        <Layers className="h-4 w-4" />
-        생성 제안 ({proposals.length}건) — 승인 또는 취소
-      </h3>
-      <div className="space-y-2">
-        {proposals.map((p) => (
+    <section className="mb-3 space-y-2">
+      {proposals.map((p) => {
+        const theme = PROPOSAL_THEME[p.proposal_type ?? "create"] ?? PROPOSAL_THEME.create;
+        return (
           <div
             key={p.proposal_id}
-            className="rounded-lg px-3 py-2"
-            style={{
-              background: "rgba(2,6,23,0.5)",
-              border: `1px solid rgba(14,165,233,0.2)`,
-            }}
+            className="overflow-hidden rounded-xl"
+            style={{ background: theme.bg, border: `1px solid ${theme.border}` }}
           >
-            <p className="mb-2 text-[12px] font-medium" style={{ color: C.textPrimary }}>
-              {p.description}
-            </p>
-            <div className="flex flex-wrap gap-1 mb-2">
-              {p.layers.map((l) => (
-                <span
-                  key={l}
-                  className="rounded px-1.5 py-0.5 text-[10px]"
-                  style={{ background: "rgba(14,165,233,0.15)", color: "#7dd3fc", border: "1px solid rgba(14,165,233,0.3)" }}
-                >
-                  {l}
-                </span>
-              ))}
+            {/* 헤더 */}
+            <div
+              className="flex items-center gap-2 px-3 py-2"
+              style={{ borderBottom: `1px solid ${theme.border}`, background: `${theme.accent}0d` }}
+            >
+              <span className="text-[13px]" style={{ color: theme.accent }}>{theme.icon}</span>
+              <span className="text-[11px] font-bold whitespace-nowrap" style={{ color: theme.badge }}>
+                {theme.label}
+              </span>
+              <span className="text-[11px] font-semibold truncate" style={{ color: C.textPrimary }}>
+                {p.count != null ? `${p.count}개 객체` : ""}
+              </span>
+              {p.layers.length > 0 && (
+                <div className="flex flex-wrap gap-1 ml-auto shrink-0">
+                  {p.layers.map((l) => (
+                    <span
+                      key={l}
+                      className="rounded px-1.5 py-0.5 text-[10px] whitespace-nowrap"
+                      style={{ background: `${theme.accent}20`, color: theme.badge, border: `1px solid ${theme.accent}40` }}
+                    >
+                      {l}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
-            <div className="flex justify-end gap-2">
+
+            {/* 본문 */}
+            <div className="px-3 py-2">
+              <p className="text-[12px] leading-relaxed" style={{ color: C.textSub }}>
+                {p.description}
+              </p>
+
+              {p.proposal_type === "replace" && (
+                <p className="mt-1 text-[11px]" style={{ color: "#fdba74" }}>
+                  기존 {p.delete_count ?? 0}개 삭제 후 신규 {p.count}개로 교체됩니다.
+                </p>
+              )}
+            </div>
+
+            {/* 액션 버튼 */}
+            <div
+              className="flex items-center justify-end gap-2 px-3 py-2"
+              style={{ borderTop: `1px solid ${theme.border}` }}
+            >
+              <span className="mr-auto text-[10px]" style={{ color: C.textMuted }}>
+                {p.proposal_type === "create"  && "승인 시 도면에 유지 · 취소 시 삭제"}
+                {p.proposal_type === "replace" && "승인 시 교체 확정"}
+                {p.proposal_type === "modify"  && "승인 시 CAD에 즉시 반영"}
+              </span>
               <button
                 onClick={() => onReject(p.proposal_id, p.handles)}
-                className="rounded px-2 py-1 text-[11px] transition-colors hover:bg-red-900/20"
+                className="rounded px-3 py-1 text-[11px] transition-colors hover:bg-red-900/20"
                 style={{ color: "#fca5a5", border: "1px solid rgba(248,113,113,0.3)" }}
               >
                 취소
               </button>
               <button
                 onClick={() => onApprove(p.proposal_id)}
-                className="rounded px-3 py-1 text-[11px] font-semibold text-white transition-transform active:scale-95"
-                style={{ background: "#0ea5e9" }}
+                className="rounded px-3 py-1.5 text-[11px] font-semibold text-white transition-transform active:scale-95"
+                style={{ background: theme.accent }}
               >
                 승인
               </button>
             </div>
           </div>
-        ))}
-      </div>
+        );
+      })}
     </section>
   );
 }

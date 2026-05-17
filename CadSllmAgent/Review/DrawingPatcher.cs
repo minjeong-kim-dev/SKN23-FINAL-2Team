@@ -274,7 +274,13 @@ namespace CadSllmAgent.Review
                 var fix = entity.Violation.AutoFix;
                 int tier = ResolveModificationTier(entity);
                 string ftype = (fix.Type ?? "").Trim().ToUpperInvariant();
-                if (ftype == "DELETE")
+                bool deleteAsProposal =
+                    ftype == "DELETE"
+                    && (
+                        (fix.ModificationTier.HasValue && fix.ModificationTier.Value >= 4)
+                        || (entity.Violation?.ModificationTier ?? 0) >= 4
+                    );
+                if (deleteAsProposal)
                     tier = Math.Max(tier, 4);
 
                 // ✨ [수정됨] "CREATE"로 시작하는 명령은 기존 핸들이 없어도(참조용이어도) 통과시킴
@@ -295,7 +301,7 @@ namespace CadSllmAgent.Review
                     if (ok4)
                     {
                         tr.Commit();
-                        RevCloudDrawer.RemoveCloud(entity.Violation.Id);
+                        RevCloudDrawer.RemoveCloud(entity.Violation!.Id);
                     }
                     else
                         tr.Abort();
@@ -310,7 +316,7 @@ namespace CadSllmAgent.Review
                         target?.Erase();
                     }
                     tr.Commit();
-                    RevCloudDrawer.RemoveCloud(entity.Violation.Id);
+                    RevCloudDrawer.RemoveCloud(entity.Violation!.Id);
                     return true;
                 }
 
@@ -324,7 +330,7 @@ namespace CadSllmAgent.Review
                 if (ok)
                 {
                     tr.Commit();
-                    RevCloudDrawer.RemoveCloud(entity.Violation.Id);
+                    RevCloudDrawer.RemoveCloud(entity.Violation!.Id);
                 }
                 else
                 {
@@ -509,17 +515,35 @@ namespace CadSllmAgent.Review
                     pl.Closed = true;
                     newEnt = pl;
                 }
-                // 2. 원(Circle) 생성
+                // 2. 호(Arc) 생성 — 시작/끝 각도가 지정된 경우
+                else if (fix.NewCenter != null && fix.NewRadius != null && (fix.NewStartAngle != null || fix.NewEndAngle != null))
+                {
+                    double sa = (fix.NewStartAngle ?? 0.0) * Math.PI / 180.0;
+                    double ea = (fix.NewEndAngle ?? 270.0) * Math.PI / 180.0;
+                    newEnt = new Arc(new Point3d(fix.NewCenter.X, fix.NewCenter.Y, 0), Vector3d.ZAxis, fix.NewRadius.Value, sa, ea);
+                }
+                // 3. 원(Circle) 생성
                 else if (fix.NewCenter != null && fix.NewRadius != null)
                 {
                     newEnt = new Circle(new Point3d(fix.NewCenter.X, fix.NewCenter.Y, 0), Vector3d.ZAxis, fix.NewRadius.Value);
                 }
-                // 3. 선(Line) 생성
+                // 4. 선(Line) 생성
                 else if (fix.NewStart != null && fix.NewEnd != null)
                 {
                     newEnt = new Line(new Point3d(fix.NewStart.X, fix.NewStart.Y, 0), new Point3d(fix.NewEnd.X, fix.NewEnd.Y, 0));
                 }
-                // 4. 모형(Block) 추가
+                // 5. 타원(Ellipse) 생성
+                else if (fix.NewCenter != null && fix.NewSemiMajor != null)
+                {
+                    double semiMajor = fix.NewSemiMajor.Value;
+                    double semiMinor = fix.NewSemiMinor ?? (semiMajor * 0.5);
+                    double ratio = semiMajor > 0 ? Math.Min(semiMinor / semiMajor, 1.0) : 0.5;
+                    if (ratio <= 0) ratio = 0.01;
+                    double rotRad = (fix.NewRotation ?? 0.0) * Math.PI / 180.0;
+                    var majorAxis = new Vector3d(Math.Cos(rotRad) * semiMajor, Math.Sin(rotRad) * semiMajor, 0);
+                    newEnt = new Ellipse(new Point3d(fix.NewCenter.X, fix.NewCenter.Y, 0), Vector3d.ZAxis, majorAxis, ratio, 0.0, 2 * Math.PI);
+                }
+                // 6. 텍스트(DBText) 추가
                 else if (!string.IsNullOrWhiteSpace(fix.NewText))
                 {
                     newEnt = new DBText
@@ -529,6 +553,7 @@ namespace CadSllmAgent.Review
                         Height = fix.NewHeight ?? 150.0,
                     };
                 }
+                // 7. 블록(Block) 삽입
                 else if (!string.IsNullOrWhiteSpace(fix.NewBlockName))
                 {
                     var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
@@ -549,6 +574,10 @@ namespace CadSllmAgent.Review
                     EnsureLayerExists(doc.Database, tr, targetLayer);
                     newEnt.Layer = targetLayer;
 
+                    // 색상 지정이 있으면 적용 (new_color ACI 인덱스)
+                    if (fix.NewColor != null)
+                        ApplyColor(newEnt, fix);
+
                     BlockTable bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
                     BlockTableRecord ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForWrite);
 
@@ -556,7 +585,7 @@ namespace CadSllmAgent.Review
                     tr.AddNewlyCreatedDBObject(newEnt, true);
                     createdHandle = newEnt.Handle.ToString();
 
-                    doc.Editor.WriteMessage($"\n[DrawingPatcher] 신규 객체 생성 성공 (타입: {newEnt.GetType().Name}, 레이어: {targetLayer})\n");
+                    doc.Editor.WriteMessage($"\n[DrawingPatcher] 신규 객체 생성 성공 (타입: {newEnt.GetType().Name}, 레이어: {targetLayer}, 색상: {fix.NewColor?.ToString() ?? "ByLayer"})\n");
                     return true;
                 }
 

@@ -275,6 +275,21 @@ def _ensure_confidence(violations: list[dict], *, source: str) -> list[dict]:
     return violations
 
 
+_TOPOLOGY_VIOLATION_TYPES = {"open_circuit_error", "wire_disconnected", "device_not_connected"}
+
+
+def _drop_llm_topology_violations(violations: list[dict]) -> list[dict]:
+    """Topology continuity violations are owned by the deterministic checker."""
+    filtered: list[dict] = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            continue
+        if str(v.get("violation_type") or "") in _TOPOLOGY_VIOLATION_TYPES:
+            continue
+        filtered.append(v)
+    return filtered
+
+
 class ElecWorkflowHandler(BaseWorkflowHandler):
     def __init__(self, session: Any, db: AsyncSession):
         super().__init__(session, db)
@@ -558,6 +573,14 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 _save_debug("debug_topology.json", topology)
             det_violations = _ensure_confidence(det_violations, source="deterministic")
             violations = _ensure_confidence(violations, source="llm")
+            before_topology_filter = len(violations)
+            violations = _drop_llm_topology_violations(violations)
+            if before_topology_filter != len(violations):
+                logging.info(
+                    "[ElecWorkflow] LLM topology violations filtered: %d -> %d (deterministic checker owns continuity)",
+                    before_topology_filter,
+                    len(violations),
+                )
             if det_violations:
                 logging.info(
                     "[ElecWorkflow] 확정적 위반 %d건 추가 (코드 기반)",
@@ -577,6 +600,38 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                     key = _violation_key(dv)
                     if key not in existing_keys:
                         violations.append(dv)
+
+                # ── 확정적 위반의 legal_reference로 RAG 추가 조회 ────────────
+                # 신호 기반 RAG에서 누락된 KEC 조항을 보완한다.
+                det_refs = list({
+                    str(dv.get("legal_reference") or "")
+                    for dv in det_violations
+                    if dv.get("legal_reference")
+                })
+                det_rag_batches: list[list[dict]] = []
+                for ref in det_refs:
+                    try:
+                        batch = await self.query_agent.execute(
+                            ref,
+                            spec_guid=context.get("spec_guid"),
+                            org_id=context.get("org_id"),
+                            domain="elec",
+                            limit=3,
+                            target_doc=target_doc,
+                            strict_target_doc=False,
+                        )
+                        if batch:
+                            det_rag_batches.append(batch)
+                            logging.info(
+                                "[ElecWorkflow] 확정적 위반 RAG 보완 ref=%r chunks=%d",
+                                ref, len(batch),
+                            )
+                    except Exception as exc:
+                        logging.warning(
+                            "[ElecWorkflow] 확정적 위반 RAG 조회 실패 ref=%r err=%s", ref, exc
+                        )
+                if det_rag_batches:
+                    rag_results = _merge_rag_results([rag_results, *det_rag_batches])
 
             selected_handles = {str(x) for x in (context.get("active_object_ids") or []) if x}
             if selected_handles and target_id != "ALL":

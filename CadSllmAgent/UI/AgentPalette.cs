@@ -19,7 +19,6 @@ namespace CadSllmAgent.UI
     {
         static PaletteSet? _ps      = null;
         static WebView2?   _webView = null;
-        static bool        _isOn    = false;
         static string      _lastAgent = "";   // 마지막으로 열린 에이전트 ID
         static string?     _resolvedFrontendBaseUrl = null;
         static System.Drawing.Size? _lastPaletteSize = null;
@@ -44,8 +43,6 @@ namespace CadSllmAgent.UI
 
             if (!IsPaletteVisible())
                 OpenPalette();
-            else
-                SetOn();
 
             // React에 에이전트 전환 + 현재 DWG 파일명 전달
             string dwgName = GetCurrentDwgName();
@@ -67,10 +64,7 @@ namespace CadSllmAgent.UI
             if (DispatchIfNeeded(Show)) return;
 
             if (IsPaletteVisible())
-            {
-                SetOn();
                 return;
-            }
 
             OpenPalette();
         }
@@ -115,15 +109,11 @@ namespace CadSllmAgent.UI
                         if (_ps == null) return;
 
                         if (_ps.Visible)
-                        {
-                            SetOn();
                             StartMinimumWidthGuard();
-                        }
                         else
                         {
                             RememberPaletteSize();
                             StopMinimumWidthGuard();
-                            SetOff();
                         }
                     };
 
@@ -243,8 +233,6 @@ namespace CadSllmAgent.UI
 
                 if (_webView != null && _webView.CoreWebView2 == null)
                     _ = InitWebViewAsync();
-
-                SetOn();
             }
             catch (System.Exception ex)
             {
@@ -257,7 +245,6 @@ namespace CadSllmAgent.UI
             RememberPaletteSize();
             if (_ps != null) _ps.Visible = false;
             StopMinimumWidthGuard();
-            SetOff();
         }
 
         private static bool IsPaletteVisible()
@@ -385,9 +372,6 @@ namespace CadSllmAgent.UI
             });
             PostMessage(json);
         }
-
-        private static void SetOn()  => _isOn = true;
-        private static void SetOff() => _isOn = false;
 
         private static bool DispatchIfNeeded(Action action)
         {
