@@ -23,9 +23,11 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 
 namespace CadSllmAgent.Installer;
 
@@ -200,6 +202,9 @@ class Program
             Console.WriteLine();
 
             // ── 4. ZIP 해제 ──────────────────────────────────────────────
+            // build_bundle.ps1 가 Contents/ 내부 파일만 묶어서 zip 생성 (Compress-Archive `Path = $ContentsDir\*`).
+            // 따라서 zip 엔트리는 `CadSllmAgent.dll`, `WebView2Loader.dll` 등 루트에 위치.
+            // → contentsDir 기준으로 풀어야 Autodesk 표준 구조(bundle/Contents/*.dll)가 완성됨.
             Console.Write("[4/5] 파일 설치 중... ");
             int fileCount = 0;
 
@@ -210,9 +215,7 @@ class Program
                     if (string.IsNullOrEmpty(entry.Name))
                         continue;
 
-                    // ZIP 구조: Contents/CadSllmAgent.dll, PackageContents.xml
-                    // bundleDir 기준으로 추출해야 Contents/ 경로가 올바르게 배치됨
-                    string destPath = Path.Combine(bundleDir, entry.FullName);
+                    string destPath = Path.Combine(contentsDir, entry.FullName);
                     string? destDir = Path.GetDirectoryName(destPath);
                     if (destDir != null && !Directory.Exists(destDir))
                         Directory.CreateDirectory(destDir);
@@ -242,6 +245,17 @@ class Program
             // ── 임시 파일 정리 ───────────────────────────────────────────
             try { File.Delete(tempZip); } catch { }
 
+            // ── 6. AutoCAD 신뢰 경로(TRUSTEDPATHS) 자동 등록 ─────────────
+            // AutoCAD 2025+ 는 SECURELOAD 기본값이 강화되어 신뢰 경로 밖 DLL 자동 로드를 silent 차단.
+            // 설치된 모든 AutoCAD 버전/프로파일에 contentsDir 을 신뢰 경로로 추가한다.
+            Console.Write("[6/6] AutoCAD 신뢰 경로 등록 중... ");
+            int profilesUpdated = RegisterAcadTrustedPath(contentsDir);
+            if (profilesUpdated > 0)
+                Console.WriteLine($"{profilesUpdated}개 프로파일 적용됨.");
+            else
+                Console.WriteLine("적용 대상 프로파일을 찾지 못함 (AutoCAD 미설치 또는 첫 실행 전).");
+            Console.WriteLine();
+
             // ── 완료 메시지 ──────────────────────────────────────────────
             Console.WriteLine("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
             Console.WriteLine("  ✅ CadSllmAgent 플러그인 설치 완료!");
@@ -269,6 +283,69 @@ class Program
             WaitAndExit(1);
             return 1;
         }
+    }
+
+    /// <summary>
+    /// AutoCAD 2025+ 의 SECURELOAD 검증을 통과시키기 위해 contentsDir 을 모든 설치된
+    /// AutoCAD 버전/프로파일의 TrustedPaths 레지스트리에 추가한다.
+    ///
+    /// 레지스트리 경로:
+    ///   HKCU\Software\Autodesk\AutoCAD\<version>\<release>\Profiles\<profile>\General\TrustedPaths
+    ///
+    /// <returns>업데이트된 프로파일 개수 (0 이면 AutoCAD 미설치 또는 첫 실행 전 상태).</returns>
+    /// </summary>
+    private static int RegisterAcadTrustedPath(string trustedPath)
+    {
+        int updatedCount = 0;
+        try
+        {
+            using var acadRoot = Registry.CurrentUser.OpenSubKey(@"Software\Autodesk\AutoCAD", writable: false);
+            if (acadRoot == null) return 0;
+
+            foreach (string versionName in acadRoot.GetSubKeyNames())
+            {
+                // R24.0, R25.0, R26.0, R27.0 등
+                using var versionRoot = acadRoot.OpenSubKey(versionName, writable: false);
+                if (versionRoot == null) continue;
+
+                foreach (string releaseName in versionRoot.GetSubKeyNames())
+                {
+                    // ACAD-7001:412, ACAD-7001:409 등 (제품·언어별)
+                    using var profilesKey = versionRoot.OpenSubKey($@"{releaseName}\Profiles", writable: false);
+                    if (profilesKey == null) continue;
+
+                    foreach (string profileName in profilesKey.GetSubKeyNames())
+                    {
+                        using var generalKey = profilesKey.OpenSubKey($@"{profileName}\General", writable: true);
+                        if (generalKey == null) continue;
+
+                        string current = (generalKey.GetValue("TrustedPaths") as string) ?? "";
+                        bool alreadyPresent = current
+                            .Split(';', StringSplitOptions.RemoveEmptyEntries)
+                            .Any(p => string.Equals(
+                                p.Trim().TrimEnd('\\'),
+                                trustedPath.TrimEnd('\\'),
+                                StringComparison.OrdinalIgnoreCase));
+
+                        if (alreadyPresent) continue;
+
+                        string newValue = string.IsNullOrEmpty(current)
+                            ? trustedPath
+                            : current.TrimEnd(';') + ";" + trustedPath;
+                        generalKey.SetValue("TrustedPaths", newValue, RegistryValueKind.String);
+                        updatedCount++;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine();
+            Console.WriteLine($"  ⚠️ 신뢰 경로 등록 중 예외: {ex.Message}");
+            Console.WriteLine("    AutoCAD 명령창에서 TRUSTEDPATHS 로 직접 추가하세요:");
+            Console.WriteLine($"    {trustedPath}");
+        }
+        return updatedCount;
     }
 
     private static string GeneratePackageContentsXml(string version)

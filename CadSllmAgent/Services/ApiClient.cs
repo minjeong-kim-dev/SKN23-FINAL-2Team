@@ -558,7 +558,6 @@ namespace CadSllmAgent.Services
                     CadDebugLog.Error($"ApiClient POST /cad/analyze HTTP {(int)response.StatusCode}: {errorDetail}");
                     SafeWriteMessage($"\n[CAD-Agent] 전송 실패: {response.StatusCode}");
                     SafeWriteMessage($"\n[상세 원인]: {errorDetail}");
-                    SafeWriteMessage($"\n[CAD-Agent] 전체 기록: CADAGENTLOG 명령 (로그: {CadDebugLog.GetLogFilePath()})");
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -569,7 +568,6 @@ namespace CadSllmAgent.Services
             {
                 CadDebugLog.Exception("ApiClient.SendCadDataAsync", ex);
                 SafeWriteMessage($"\n[CAD-Agent] 통신 오류: {ex.Message}");
-                SafeWriteMessage($"\n[스택/파일] CADAGENTLOG | {ex.GetType().Name}: {ex.StackTrace}\n");
             }
         }
     }

@@ -217,6 +217,14 @@ namespace CadSllmAgent.Models
         /// <summary>ARC 새 끝 각도 도(°) (GEOMETRY 타입)</summary>
         [JsonPropertyName("new_end_angle")]   public double? NewEndAngle   { get; set; }
 
+        // ── GEOMETRY — ELLIPSE ────────────────────────────────────────
+        /// <summary>ELLIPSE 반장축 길이 (CREATE_ENTITY 타입)</summary>
+        [JsonPropertyName("new_semi_major")] public double? NewSemiMajor { get; set; }
+        /// <summary>ELLIPSE 반단축 길이 (CREATE_ENTITY 타입)</summary>
+        [JsonPropertyName("new_semi_minor")] public double? NewSemiMinor { get; set; }
+        /// <summary>ELLIPSE 회전 각도 도(°) (CREATE_ENTITY 타입)</summary>
+        [JsonPropertyName("new_rotation")]   public double? NewRotation  { get; set; }
+
         // ── GEOMETRY — POLYLINE ───────────────────────────────────────
         /// <summary>POLYLINE 새 꼭짓점 목록 (GEOMETRY 타입)</summary>
         [JsonPropertyName("new_vertices")] public List<FixVertex>? NewVertices { get; set; }

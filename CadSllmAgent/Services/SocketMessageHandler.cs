@@ -98,6 +98,14 @@ namespace CadSllmAgent.Services
                         HandleCadAction(root, ed);
                         break;
 
+                    case "CLEAR_ZOOM_HIGHLIGHT":
+                        ClearZoomHighlight(doc);
+                        break;
+
+                    case "MARK_ENTITIES": // 수정/교체 제안 — 기존 객체에 구름마크 표시
+                        HandleMarkEntities(root, ed);
+                        break;
+
                     case "CANCEL_REVIEW":
                         ApiClient.CancelCurrentSend();
                         ed?.WriteMessage("\n[CAD-Agent] 도면 분석 중단 요청을 받았습니다.\n");
@@ -125,6 +133,23 @@ namespace CadSllmAgent.Services
         {
             try
             {
+                // 현재 뷰포트 중심 좌표를 먼저 전송 (그리기 위치 결정용)
+                if (ed != null)
+                {
+                    try
+                    {
+                        var view = ed.GetCurrentView();
+                        double vcx = view.CenterPoint.X;
+                        double vcy = view.CenterPoint.Y;
+                        _ = SocketClient.SendAsync(System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            action = "VIEW_CENTER",
+                            payload = new { x = vcx, y = vcy }
+                        }));
+                    }
+                    catch { /* 뷰포트 정보 없어도 추출은 계속 */ }
+                }
+
                 // 전체 도면은 항상 추출. 선택이 있으면 같은 요청에 선택 구간 스냅샷을 추가로 실어
                 // 서버/LLM이 전체 맥락과 관심 영역을 함께 보도록 함.
                 ed?.WriteMessage($"\n[CAD-Agent] 도면 전체 추출 중... 도메인={domainType} (선택이 있으면 해당 구간 스냅샷도 함께 전송)\n");
@@ -143,7 +168,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleExtractData", ex);
-                ed?.WriteMessage($"\n[EXT-01 오류] {ex.Message} | CADAGENTLOG");
+                ed?.WriteMessage($"\n[EXT-01 오류] {ex.Message}");
             }
         }
 
@@ -180,7 +205,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleReviewResult", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] REVIEW_RESULT 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] REVIEW_RESULT 오류: {ex.Message}\n");
             }
         }
 
@@ -311,7 +336,7 @@ namespace CadSllmAgent.Services
                 {
                     ed?.WriteMessage(
                         "\n[CAD-Agent] 자동으로 바꿀 수 있는 entity는 0건(auto_fix 없음·대상이 선/원/폴리라인 등). " +
-                        "RevCloud·주석은 승인 완료로 제거했습니다. 재질/규격은 필요 시 수동으로 반영하세요. (CADAGENTLOG)\n");
+                        "RevCloud·주석은 승인 완료로 제거했습니다. 재질/규격은 필요 시 수동으로 반영하세요.\n");
                 }
                 else
                 {
@@ -332,7 +357,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleApproveFix", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] APPROVE_FIX 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] APPROVE_FIX 오류: {ex.Message}\n");
             }
         }
 
@@ -408,6 +433,12 @@ namespace CadSllmAgent.Services
                 if (isCreateMode)
                 {
                     // ── 모드 A: 신규 객체 생성 ────────────────────────────────
+                    // batch_proposal_id 읽기 (배치 생성 핸들 추적용)
+                    string batchProposalId = "";
+                    if (payload.TryGetProperty("batch_proposal_id", out var bpProp)
+                        && bpProp.ValueKind == System.Text.Json.JsonValueKind.String)
+                        batchProposalId = bpProp.GetString() ?? "";
+
                     bool success;
                     string createdHandle = "";
                     using (DrawingRevisionTracker.SuppressDirtyEvents())
@@ -415,7 +446,12 @@ namespace CadSllmAgent.Services
                         success = DrawingPatcher.CreateEntity(fix, out createdHandle);
                     }
                     if (success && !string.IsNullOrWhiteSpace(createdHandle))
+                    {
                         CommitAutoFixDeltaAsync(new List<string> { createdHandle }, appended: true);
+                        // 생성 객체에 구름마크 표시 — 하늘파랑(150) 수정/생성 제안 색상 (CLEAR_ZOOM_HIGHLIGHT로 제거)
+                        if (TryGetHandleBBox(createdHandle, out double cx1, out double cy1, out double cx2, out double cy2))
+                            AddActionHighlight(cx1, cy1, cx2, cy2);
+                    }
                     string resultLayer = fix.NewLayer ?? DrawingPatcher.ProposalLayerName;
 
                     if (success)
@@ -437,9 +473,11 @@ namespace CadSllmAgent.Services
                             success = success,
                             type    = fix.Type ?? "CREATE_ENTITY",
                             layer   = resultLayer,
+                            handle  = createdHandle,
+                            batch_proposal_id = batchProposalId,
                             message = success
-                                ? $"새 객체가 CAD에 추가되었습니다 (레이어: {resultLayer})"
-                                : "객체 생성 실패: 좌표 또는 블록명을 확인하세요.",
+                                ? $"요청하신 객체를 CAD에 추가했습니다. 새 객체는 {resultLayer} 레이어에서 확인할 수 있습니다."
+                                : "객체를 만들지 못했습니다. 입력한 좌표나 블록명이 올바른지 한 번 확인해 주세요.",
                         }
                     }));
                 }
@@ -468,7 +506,34 @@ namespace CadSllmAgent.Services
                         }
 
                         if (successHandles.Count > 0)
+                        {
                             CommitAutoFixDeltaAsync(successHandles);
+                            bool isBulkDelete = (fix.Type ?? "").Equals("DELETE", StringComparison.OrdinalIgnoreCase);
+                            if (isBulkDelete)
+                            {
+                                // 삭제 후 선택 해제
+                                try { ed?.SetImpliedSelection(Array.Empty<Autodesk.AutoCAD.DatabaseServices.ObjectId>()); }
+                                catch { /* 선택 해제 실패 무시 */ }
+                            }
+                            else
+                            {
+                                // 수정 객체들에 구름마크 표시
+                                double bx1 = double.MaxValue, by1 = double.MaxValue;
+                                double bx2 = double.MinValue, by2 = double.MinValue;
+                                bool bFound = false;
+                                foreach (var bh in successHandles)
+                                {
+                                    if (TryGetHandleBBox(bh, out double hx1, out double hy1, out double hx2, out double hy2))
+                                    {
+                                        bx1 = Math.Min(bx1, hx1); by1 = Math.Min(by1, hy1);
+                                        bx2 = Math.Max(bx2, hx2); by2 = Math.Max(by2, hy2);
+                                        bFound = true;
+                                    }
+                                }
+                                if (bFound)
+                                    AddActionHighlight(bx1, by1, bx2, by2);
+                            }
+                        }
 
                         int totalCount = successHandles.Count + failedHandles.Count;
                         bool allSucceeded = totalCount > 0 && failedHandles.Count == 0;
@@ -492,8 +557,8 @@ namespace CadSllmAgent.Services
                                 applied_count  = successHandles.Count,
                                 total_count    = totalCount,
                                 message        = allSucceeded
-                                    ? $"수정 완료: {_FixTypeLabel(fix.Type)} ({successHandles.Count}개 객체)"
-                                    : $"수정 일부 완료: {_FixTypeLabel(fix.Type)} ({successHandles.Count}/{totalCount}개 객체, 실패 {failedHandles.Count}개)",
+                                    ? $"요청하신 {_FixTypeLabel(fix.Type)} 작업을 완료했습니다. 선택된 {successHandles.Count}개 객체에 모두 반영했어요."
+                                    : $"요청하신 {_FixTypeLabel(fix.Type)} 작업 중 {successHandles.Count}개 객체에는 반영했지만, {failedHandles.Count}개 객체는 수정하지 못했습니다.",
                             }
                         }));
                         return;
@@ -517,7 +582,20 @@ namespace CadSllmAgent.Services
                         success = DrawingPatcher.ApplyFix(entity);
                     }
                     if (success)
+                    {
                         CommitAutoFixDeltaAsync(new List<string> { handleStr });
+                        bool isSingleDelete = (fix.Type ?? "").Equals("DELETE", StringComparison.OrdinalIgnoreCase);
+                        if (isSingleDelete)
+                        {
+                            // 삭제 후 선택 해제
+                            try { ed?.SetImpliedSelection(Array.Empty<Autodesk.AutoCAD.DatabaseServices.ObjectId>()); }
+                            catch { /* 선택 해제 실패 무시 */ }
+                        }
+                        else if (TryGetHandleBBox(handleStr, out double mx1, out double my1, out double mx2, out double my2))
+                        {
+                            AddActionHighlight(mx1, my1, mx2, my2);
+                        }
+                    }
 
                     if (success)
                         ed?.WriteMessage(
@@ -541,8 +619,8 @@ namespace CadSllmAgent.Services
                             applied_count  = success ? 1 : 0,
                             total_count    = 1,
                             message        = success
-                                ? $"수정 완료: {_FixTypeLabel(fix.Type)} (핸들: {handleStr})"
-                                : $"수정 실패: 핸들 {handleStr}을 찾을 수 없습니다.",
+                                ? $"요청하신 {_FixTypeLabel(fix.Type)} 작업을 CAD 객체에 반영했습니다."
+                                : $"수정하려는 객체를 찾지 못했습니다. AutoCAD에서 대상 객체가 아직 남아 있는지 확인해 주세요.",
                         }
                     }));
                 }
@@ -550,7 +628,7 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleCadAction", ex);
-                ed?.WriteMessage($"\n[CAD-Agent] CAD_ACTION 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed?.WriteMessage($"\n[CAD-Agent] CAD_ACTION 오류: {ex.Message}\n");
             }
         }
 
@@ -588,8 +666,14 @@ namespace CadSllmAgent.Services
 
                 double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
                 bool bboxFound = false;
+                bool preferPayloadBBox = IsDrawingQualityZoomPayload(payload);
                 Autodesk.AutoCAD.DatabaseServices.ObjectId targetObjectId =
                     Autodesk.AutoCAD.DatabaseServices.ObjectId.Null;
+
+                if (preferPayloadBBox && TryReadPayloadBBox(payload, out x1, out y1, out x2, out y2))
+                {
+                    bboxFound = true;
+                }
 
                 // 1. 실시간 핸들 추적 (우선순위)
                 if (!string.IsNullOrEmpty(handle))
@@ -608,12 +692,15 @@ namespace CadSllmAgent.Services
                                 if (ent != null)
                                 {
                                     targetObjectId = objId;
-                                    var ext = ent.GeometricExtents;
-                                    x1 = ext.MinPoint.X;
-                                    y1 = ext.MinPoint.Y;
-                                    x2 = ext.MaxPoint.X;
-                                    y2 = ext.MaxPoint.Y;
-                                    bboxFound = true;
+                                    if (!preferPayloadBBox || !bboxFound)
+                                    {
+                                        var ext = ent.GeometricExtents;
+                                        x1 = ext.MinPoint.X;
+                                        y1 = ext.MinPoint.Y;
+                                        x2 = ext.MaxPoint.X;
+                                        y2 = ext.MaxPoint.Y;
+                                        bboxFound = true;
+                                    }
                                 }
                             }
                         }
@@ -624,19 +711,9 @@ namespace CadSllmAgent.Services
 
                 // 2. 캐시된 bbox(Python 송신값) 폴백
                 // bbox JSON 값이 null인 경우 GetProperty 호출 시 InvalidOperationException 발생 → 명시적 null guard
-                if (!bboxFound
-                    && payload.TryGetProperty("bbox", out var bbox)
-                    && bbox.ValueKind == JsonValueKind.Object)
+                if (!bboxFound && TryReadPayloadBBox(payload, out x1, out y1, out x2, out y2))
                 {
-                    try
-                    {
-                        x1 = bbox.GetProperty("x1").GetDouble();
-                        y1 = bbox.GetProperty("y1").GetDouble();
-                        x2 = bbox.GetProperty("x2").GetDouble();
-                        y2 = bbox.GetProperty("y2").GetDouble();
-                        bboxFound = true;
-                    }
-                    catch { /* bbox 구조 이상 — 무시하고 계속 */ }
+                    bboxFound = true;
                 }
 
                 if (!bboxFound) return;
@@ -659,7 +736,59 @@ namespace CadSllmAgent.Services
             catch (Exception ex)
             {
                 CadDebugLog.Exception("HandleZoomToEntity", ex);
-                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message} (CADAGENTLOG)\n");
+                ed.WriteMessage($"\n[CAD-Agent] ZoomToEntity 오류: {ex.Message}\n");
+            }
+        }
+
+        private static bool IsDrawingQualityZoomPayload(JsonElement payload)
+        {
+            if (payload.TryGetProperty("prefer_bbox", out var preferEl) &&
+                preferEl.ValueKind == JsonValueKind.True)
+                return true;
+
+            foreach (var key in new[] { "violation_type", "type", "issue_type" })
+            {
+                if (payload.TryGetProperty(key, out var kindEl) &&
+                    kindEl.ValueKind == JsonValueKind.String)
+                {
+                    var kind = kindEl.GetString() ?? "";
+                    if (kind.StartsWith("drawing_quality_", StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            if (payload.TryGetProperty("source", out var sourceEl) &&
+                sourceEl.ValueKind == JsonValueKind.String)
+            {
+                return string.Equals(sourceEl.GetString(), "drawing_qa", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
+        }
+
+        private static bool TryReadPayloadBBox(
+            JsonElement payload,
+            out double x1,
+            out double y1,
+            out double x2,
+            out double y2)
+        {
+            x1 = y1 = x2 = y2 = 0;
+            if (!payload.TryGetProperty("bbox", out var bbox) ||
+                bbox.ValueKind != JsonValueKind.Object)
+                return false;
+
+            try
+            {
+                x1 = bbox.GetProperty("x1").GetDouble();
+                y1 = bbox.GetProperty("y1").GetDouble();
+                x2 = bbox.GetProperty("x2").GetDouble();
+                y2 = bbox.GetProperty("y2").GetDouble();
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -719,6 +848,76 @@ namespace CadSllmAgent.Services
             }));
         }
 
+        /// <summary>
+        /// MARK_ENTITIES — 수정/교체 대기 중인 기존 객체들을 구름마크로 표시한다.
+        /// payload.handles 배열의 핸들들을 모두 감싸는 bbox를 계산해 AI_ZOOM_HIGHLIGHT 레이어에 구름마크를 그린다.
+        /// CLEAR_ZOOM_HIGHLIGHT 수신 시 자동으로 제거된다.
+        /// </summary>
+        private static void HandleMarkEntities(JsonElement root, Editor? ed)
+        {
+            try
+            {
+                if (!root.TryGetProperty("payload", out var payload)) return;
+
+                var handles = new List<string>();
+                if (payload.TryGetProperty("handles", out var handlesEl)
+                    && handlesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var h in handlesEl.EnumerateArray())
+                    {
+                        var hs = h.ValueKind == JsonValueKind.String ? h.GetString() : h.ToString();
+                        if (!string.IsNullOrWhiteSpace(hs)) handles.Add(hs);
+                    }
+                }
+                if (handles.Count == 0) return;
+
+                var doc = AcApp.DocumentManager.MdiActiveDocument;
+                if (doc == null) return;
+
+                double minX = double.MaxValue, minY = double.MaxValue;
+                double maxX = double.MinValue, maxY = double.MinValue;
+                bool found = false;
+
+                try
+                {
+                    using var lockDoc = doc.LockDocument();
+                    using var tr = doc.Database.TransactionManager.StartTransaction();
+                    foreach (var h in handles)
+                    {
+                        try
+                        {
+                            long hv = Convert.ToInt64(h.Trim(), 16);
+                            var oid = doc.Database.GetObjectId(
+                                false,
+                                new Autodesk.AutoCAD.DatabaseServices.Handle(hv), 0);
+                            if (oid == Autodesk.AutoCAD.DatabaseServices.ObjectId.Null) continue;
+                            if (tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead)
+                                is not Autodesk.AutoCAD.DatabaseServices.Entity ent) continue;
+                            var ext = ent.GeometricExtents;
+                            minX = Math.Min(minX, ext.MinPoint.X);
+                            minY = Math.Min(minY, ext.MinPoint.Y);
+                            maxX = Math.Max(maxX, ext.MaxPoint.X);
+                            maxY = Math.Max(maxY, ext.MaxPoint.Y);
+                            found = true;
+                        }
+                        catch { /* 잘못된 핸들 무시 */ }
+                    }
+                    tr.Commit();
+                }
+                catch { }
+
+                if (!found || ed == null) return;
+
+                // 기존 DrawZoomHighlight(주황색 150→40) 재활용 — CLEAR_ZOOM_HIGHLIGHT로 제거됨
+                DrawZoomHighlight(ed, minX, minY, maxX, maxY);
+                CadDebugLog.Info($"MARK_ENTITIES: {handles.Count}개 핸들 구름마크 표시 완료");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("HandleMarkEntities", ex);
+            }
+        }
+
         private const string ZoomHighlightLayer = "AI_ZOOM_HIGHLIGHT";
 
         private static void DrawZoomHighlight(Editor ed, double x1, double y1, double x2, double y2)
@@ -756,7 +955,7 @@ namespace CadSllmAgent.Services
                     x1 - margin, y1 - margin, x2 + margin, y2 + margin);
                 cloud.Layer = ZoomHighlightLayer;
                 cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
-                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 2); // 노란색(2=yellow)
+                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, 150); // 하늘파랑(150) — 수정/생성 제안
                 cloud.ConstantWidth = System.Math.Clamp((x2 - x1 + y2 - y1) * 0.003, 3.0, 20.0);
                 btr.AppendEntity(cloud);
                 tr.AddNewlyCreatedDBObject(cloud, true);
@@ -807,6 +1006,108 @@ namespace CadSllmAgent.Services
             }
 
             return false;
+        }
+
+        private static void ClearZoomHighlight(Document? doc)
+        {
+            if (doc == null) return;
+            try
+            {
+                using var tr = doc.TransactionManager.StartTransaction();
+                var db = doc.Database;
+                var bt  = (Autodesk.AutoCAD.DatabaseServices.BlockTable)tr.GetObject(
+                    db.BlockTableId, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                var btr = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)tr.GetObject(
+                    bt[Autodesk.AutoCAD.DatabaseServices.BlockTableRecord.ModelSpace],
+                    Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite);
+
+                var toErase = new List<Autodesk.AutoCAD.DatabaseServices.ObjectId>();
+                foreach (Autodesk.AutoCAD.DatabaseServices.ObjectId oid in btr)
+                {
+                    var obj = tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                    if (obj is Autodesk.AutoCAD.DatabaseServices.Entity ent
+                        && ent.Layer == ZoomHighlightLayer)
+                        toErase.Add(oid);
+                }
+                foreach (var oid in toErase)
+                    tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite).Erase();
+                tr.Commit();
+                CadDebugLog.Info($"ClearZoomHighlight: {toErase.Count}개 삭제");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("ClearZoomHighlight", ex);
+            }
+        }
+
+        /// <summary>핸들로 도면 엔티티 bbox를 읽는다. 트랜잭션 외부에서 호출 가능.</summary>
+        private static bool TryGetHandleBBox(
+            string handle,
+            out double x1, out double y1,
+            out double x2, out double y2)
+        {
+            x1 = y1 = x2 = y2 = 0;
+            if (string.IsNullOrWhiteSpace(handle)) return false;
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return false;
+            try
+            {
+                using var lockDoc = doc.LockDocument();
+                using var tr = doc.Database.TransactionManager.StartTransaction();
+                long hv = Convert.ToInt64(handle.Trim(), 16);
+                var oid = doc.Database.GetObjectId(
+                    false, new Autodesk.AutoCAD.DatabaseServices.Handle(hv), 0);
+                if (oid == Autodesk.AutoCAD.DatabaseServices.ObjectId.Null) { tr.Abort(); return false; }
+                if (tr.GetObject(oid, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead)
+                    is not Autodesk.AutoCAD.DatabaseServices.Entity ent) { tr.Abort(); return false; }
+                var ext = ent.GeometricExtents;
+                x1 = ext.MinPoint.X; y1 = ext.MinPoint.Y;
+                x2 = ext.MaxPoint.X; y2 = ext.MaxPoint.Y;
+                tr.Commit();
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// 채팅 생성/수정 시 구름마크를 추가한다. 기존 마크를 지우지 않고 누적.
+        /// aciColor 기본값 150 = 하늘파랑(수정/생성 제안 — DrawZoomHighlight와 동일).
+        /// CLEAR_ZOOM_HIGHLIGHT 수신 시 AI_ZOOM_HIGHLIGHT 레이어가 일괄 삭제된다.
+        /// </summary>
+        private static void AddActionHighlight(
+            double x1, double y1, double x2, double y2, short aciColor = 150)
+        {
+            var doc = AcApp.DocumentManager.MdiActiveDocument;
+            if (doc == null) return;
+            try
+            {
+                using var lockDoc = doc.LockDocument();
+                using var tr = doc.Database.TransactionManager.StartTransaction();
+                var db  = doc.Database;
+                var bt  = (Autodesk.AutoCAD.DatabaseServices.BlockTable)tr.GetObject(
+                    db.BlockTableId, Autodesk.AutoCAD.DatabaseServices.OpenMode.ForRead);
+                var btr = (Autodesk.AutoCAD.DatabaseServices.BlockTableRecord)tr.GetObject(
+                    bt[Autodesk.AutoCAD.DatabaseServices.BlockTableRecord.ModelSpace],
+                    Autodesk.AutoCAD.DatabaseServices.OpenMode.ForWrite);
+
+                CadSllmAgent.Review.RevCloudDrawer.EnsureLayer(db, tr, ZoomHighlightLayer);
+                double span   = (x2 - x1) + (y2 - y1);
+                double margin = System.Math.Max(span * 0.06, 150.0);
+                var cloud = CadSllmAgent.Review.RevCloudDrawer.BuildCloudPolyline(
+                    x1 - margin, y1 - margin, x2 + margin, y2 + margin);
+                cloud.Layer = ZoomHighlightLayer;
+                cloud.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(
+                    Autodesk.AutoCAD.Colors.ColorMethod.ByAci, aciColor);
+                cloud.ConstantWidth = System.Math.Clamp(span * 0.003, 4.0, 30.0);
+                btr.AppendEntity(cloud);
+                tr.AddNewlyCreatedDBObject(cloud, true);
+                tr.Commit();
+                CadDebugLog.Info($"AddActionHighlight: aci={aciColor} bbox=({x1:F0},{y1:F0})-({x2:F0},{y2:F0})");
+            }
+            catch (Exception ex)
+            {
+                CadDebugLog.Exception("AddActionHighlight", ex);
+            }
         }
 
         private static async void CommitAutoFixDeltaAsync(List<string> handles, bool appended = false)

@@ -69,6 +69,16 @@ export interface AnnotatedEntity {
   violation?: Violation;
 }
 
+export interface CreationProposal {
+  proposal_id: string;
+  count: number;
+  handles: string[];
+  layers: string[];
+  description: string;
+  delete_count?: number;
+  proposal_type?: "create" | "replace" | "modify";
+}
+
 export interface DomainMismatchInfo {
   predicted_domain: string;
   predicted_domain_kr: string;
@@ -153,6 +163,9 @@ interface AgentState {
   setDrawingState: (state: DrawingState) => void;
   clearDrawingState: () => void;
   setFileFingerprint: (fp: string | null) => void;
+  pendingCreationProposals: CreationProposal[];
+  addCreationProposal: (p: CreationProposal) => void;
+  removeCreationProposal: (proposalId: string) => void;
 }
 
 export const useAgentStore = create<AgentState>((set) => ({
@@ -169,6 +182,7 @@ export const useAgentStore = create<AgentState>((set) => ({
   domainMismatch: null,
   fileFingerprint: null,
   drawingState: null,
+  pendingCreationProposals: [],
 
   addMessage: (msg) => set((state) => ({ messages: [...state.messages, msg] })),
   setMessages: (msgs) => set({ messages: msgs }),
@@ -243,6 +257,19 @@ export const useAgentStore = create<AgentState>((set) => ({
   setDrawingState: (state) => set({ drawingState: state }),
   clearDrawingState: () => set({ drawingState: null }),
   setFileFingerprint: (fp) => set({ fileFingerprint: fp }),
+  addCreationProposal: (p) =>
+    set((s) => ({
+      pendingCreationProposals: [
+        ...s.pendingCreationProposals.filter((x) => x.proposal_id !== p.proposal_id),
+        p,
+      ],
+    })),
+  removeCreationProposal: (proposalId) =>
+    set((s) => ({
+      pendingCreationProposals: s.pendingCreationProposals.filter(
+        (x) => x.proposal_id !== proposalId,
+      ),
+    })),
 }));
 
 export default useAgentStore;

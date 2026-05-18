@@ -27,9 +27,9 @@ namespace CadSllmAgent.Review
 
         private static readonly Dictionary<string, short> SeverityColor = new()
         {
-            ["Critical"] = 1,
-            ["Major"] = 30,
-            ["Minor"] = 50,
+            ["Critical"] = 6,   // 자홍(Magenta) — 상위반
+            ["Major"]    = 200, // 보라(Purple)  — 중위반
+            ["Minor"]    = 130, // 회청색(Steel Blue) — 경미위반
         };
 
         public static void DrawAll(List<AnnotatedEntity> entities)
@@ -215,9 +215,9 @@ namespace CadSllmAgent.Review
             double maxX = baseBounds.Max(b => b.X2);
             double maxY = baseBounds.Max(b => b.Y2);
 
-            short colorIdx = 50;
-            if (cluster.Any(e => e.Violation?.Severity == "Critical")) colorIdx = 1;
-            else if (cluster.Any(e => e.Violation?.Severity == "Major")) colorIdx = 30;
+            short colorIdx = 130; // 경미(Minor) 기본 — 회청색
+            if (cluster.Any(e => e.Violation?.Severity == "Critical")) colorIdx = 6;   // 자홍
+            else if (cluster.Any(e => e.Violation?.Severity == "Major")) colorIdx = 200; // 보라
 
             double margin = Math.Max((maxX - minX + maxY - minY) * 0.08, 10.0);
             double x1 = minX - margin, y1 = minY - margin;

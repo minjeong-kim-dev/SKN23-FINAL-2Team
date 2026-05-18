@@ -20,9 +20,11 @@ import { Header, TabBar, InputBar } from "./chat/ChatLayout";
 import { ViolationPane } from "./cad/ViolationReview";
 import { getDocumentApiHeaders, isAgentApiRegistered } from "../utils/documentApiAuth";
 import DogLoadingGame from "./chat/loading/DogLoadingGame";
+import TetrisLoadingGame from "./chat/loading/TetrisLoadingGame";
 
 type View = "idle" | "sessions" | "chat";
 type TabId = "chat" | "violations";
+type LoadingGameKind = "dog" | "tetris";
 
 const fmtDate = (iso: string) => {
   if (!iso) return "";
@@ -45,9 +47,11 @@ const startReviewErrorDetail = (error: unknown) => {
 const DOCUMENT_API_BASE =
   ((import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, "") ||
     "http://localhost:8000") + "/api/v1/documents";
+const PROJECT_ID_STORAGE_KEY = "skn23_current_project_id";
 
 const filterExistingTempSpecIds = async (ids: string[]) => {
   const orgId = localStorage.getItem("skn23_org_id") || "";
+  if (localStorage.getItem("skn23_api_key_registered") !== "true") return [];
   const uniqueIds = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
   if (!orgId || uniqueIds.length === 0) return [];
 
@@ -66,8 +70,27 @@ const filterExistingTempSpecIds = async (ids: string[]) => {
   }
 };
 
+const fetchProjectTempSpecIds = async (projectId: string) => {
+  const orgId = localStorage.getItem("skn23_org_id") || "";
+  if (localStorage.getItem("skn23_api_key_registered") !== "true") return [];
+  if (!orgId || !projectId) return [];
+  try {
+    const res = await fetch(
+      `${DOCUMENT_API_BASE}/temp/projects/${encodeURIComponent(projectId)}/specs?org_id=${encodeURIComponent(orgId)}`,
+      { headers: { ...getDocumentApiHeaders() } },
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.documents || [])
+      .map((doc: { temp_document_id?: unknown }) => String(doc.temp_document_id || ""))
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+};
+
 export default function ChatApp() {
-  const { sendMessage, isConnected, connectionStatus } = useSocket();
+  const { sendMessage, isConnected, connectionStatus, viewCenter } = useSocket();
   const {
     messages: chat,
     reviewResults: violations,
@@ -88,6 +111,8 @@ export default function ChatApp() {
     setActiveObjectIds,
     drawingState,
     fileFingerprint,
+    pendingCreationProposals,
+    removeCreationProposal,
   } = useAgentStore();
 
   const [view, setView] = useState<View>("idle");
@@ -103,11 +128,14 @@ export default function ChatApp() {
   const [showDomainDropdown, setShowDomainDropdown] = useState(false);
   const [buttonReviewing, setButtonReviewing] = useState(false);
   const [chatGenerating, setChatGenerating] = useState(false);
+  const [loadingGameKind, setLoadingGameKind] = useState<LoadingGameKind>("dog");
+  const [loadingGameOpen, setLoadingGameOpen] = useState(false);
   const [loadingDots, setLoadingDots] = useState("");
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatRequestIdRef = useRef(0);
   const sessionIdRef = useRef("");
+  const prevLoadingGameActiveRef = useRef(false);
   const reviewTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReviewRef = useRef<{
     domain: string;
@@ -162,6 +190,7 @@ export default function ChatApp() {
       !resolved.has(String(v.violation.id)),
   ).length;
   const selectedObjectCount = activeObjectIds?.length || 0;
+  const loadingGameActive = reviewing || chatGenerating;
   const drawingReviewBlocked =
     drawingState?.changeMode === "INCREMENTAL_PENDING" ||
     drawingState?.changeMode === "FULL_RESYNC_PENDING" ||
@@ -178,11 +207,12 @@ export default function ChatApp() {
     if (view !== "chat" || activeTab !== "chat") return;
     const el = chatScrollRef.current;
     if (!el) return;
+    el.scrollTop = el.scrollHeight;
     const t = requestAnimationFrame(() => {
       el.scrollTop = el.scrollHeight;
     });
     return () => cancelAnimationFrame(t);
-  }, [view, activeTab, chat, reviewing, progressLine]);
+  }, [view, activeTab, chat, reviewing, chatGenerating, progressLine]);
 
   // 분석 중 마침표 애니메이션 로직
   useEffect(() => {
@@ -195,6 +225,17 @@ export default function ChatApp() {
     }, 500);
     return () => clearInterval(interval);
   }, [buttonReviewing]);
+
+  useEffect(() => {
+    if (loadingGameActive && !prevLoadingGameActiveRef.current) {
+      setLoadingGameKind(Math.random() < 0.5 ? "dog" : "tetris");
+      setLoadingGameOpen(false);
+    }
+    if (!loadingGameActive) {
+      setLoadingGameOpen(false);
+    }
+    prevLoadingGameActiveRef.current = loadingGameActive;
+  }, [loadingGameActive]);
 
   useEffect(() => {
     if (view === "sessions") {
@@ -232,6 +273,11 @@ export default function ChatApp() {
       } catch { }
     }
   }, [clearResults]);
+
+  const clearProjectSpecLinkState = useCallback(() => {
+    localStorage.removeItem(PROJECT_ID_STORAGE_KEY);
+    setSelectedTempSpecIds([]);
+  }, [setSelectedTempSpecIds]);
 
   const handleClearSelection = useCallback(() => {
     setActiveObjectIds([], "full");
@@ -289,6 +335,7 @@ export default function ChatApp() {
         const msg = JSON.parse((event as any).data);
         if (msg.action === "OPEN_AGENT") openAgent(msg.payload.agent, msg.payload.dwg);
         if (msg.action === "DWG_CHANGED") {
+          clearProjectSpecLinkState();
           const nextDwg = String(msg.payload?.dwg || "").trim();
           if (nextDwg) setDwg(nextDwg);
         }
@@ -298,14 +345,37 @@ export default function ChatApp() {
           localStorage.setItem("skn23_os_user", msg.payload.os_user || "");
           sendSessionInfoToCSharp();
         }
-        if (msg.action === "TEMP_SPEC_LINK_LOADED" && Array.isArray(msg.payload?.documents)) {
+        if (msg.action === "TEMP_SPEC_LINK_LOADED") {
           const org = localStorage.getItem("skn23_org_id") || "";
           const payloadOrg = msg.payload.org_id as string | undefined;
-          if (payloadOrg && org && payloadOrg !== org) return;
+          if (payloadOrg && org && payloadOrg !== org) {
+            clearProjectSpecLinkState();
+            return;
+          }
+          if (localStorage.getItem("skn23_api_key_registered") !== "true" || !org) {
+            clearProjectSpecLinkState();
+            return;
+          }
+          const projectId = String(msg.payload?.project_id || "").trim();
+          if (projectId) {
+            localStorage.setItem(PROJECT_ID_STORAGE_KEY, projectId);
+            void fetchProjectTempSpecIds(projectId).then((ids) => {
+              setSelectedTempSpecIds(ids);
+            });
+            return;
+          }
+          if (!Array.isArray(msg.payload?.documents)) return;
           const ids = (msg.payload.documents as { temp_document_id?: string }[])
             .map((d) => d.temp_document_id)
             .filter((id): id is string => !!id);
+          if (ids.length === 0) {
+            setSelectedTempSpecIds([]);
+            return;
+          }
           void filterExistingTempSpecIds(ids).then(setSelectedTempSpecIds);
+        }
+        if (msg.action === "TEMP_SPEC_LINK_CLEARED") {
+          clearProjectSpecLinkState();
         }
         if (msg.action === "CAD_ANALYZE_COMPLETE" && msg.session_id) {
           const id = String(msg.session_id).trim();
@@ -343,7 +413,7 @@ export default function ChatApp() {
       sendSessionInfoToCSharp();
     }
     return () => window.chrome?.webview?.removeEventListener("message", handleCSharpMessage);
-  }, [openAgent, setSelectedTempSpecIds]);
+  }, [clearProjectSpecLinkState, openAgent, setSelectedTempSpecIds]);
 
   const pickSession = useCallback(
     async (sid: string) => {
@@ -435,6 +505,7 @@ export default function ChatApp() {
         session_id: sid,
         active_object_ids: activeObjectIds,
         cad_session_id: cadSid,
+        ...(viewCenter ? { view_center_x: viewCenter.x, view_center_y: viewCenter.y } : {}),
       });
     },
     [
@@ -511,6 +582,7 @@ export default function ChatApp() {
       const latestStore = useAgentStore.getState();
       const requestSpecIds = latestStore.selectedSpecIds;
       const requestTempSpecIds = latestStore.selectedTempSpecIds;
+      const requestProjectId = localStorage.getItem(PROJECT_ID_STORAGE_KEY) || "";
       agentApi
         .startReview({
           sessionId: sid,
@@ -523,6 +595,7 @@ export default function ChatApp() {
           userPrompt: prompt,
           specDocumentIds: requestSpecIds,
           tempSpecIds: requestTempSpecIds,
+          projectId: requestProjectId || undefined,
           orgId: localStorage.getItem("skn23_org_id") || "",
         })
         .catch((error) => {
@@ -561,7 +634,8 @@ export default function ChatApp() {
     const latestStore = useAgentStore.getState();
     const requestSpecIds = latestStore.selectedSpecIds;
     const requestTempSpecIds = latestStore.selectedTempSpecIds;
-    const hasSpecs = requestSpecIds.length > 0 || requestTempSpecIds.length > 0;
+    const requestProjectId = localStorage.getItem(PROJECT_ID_STORAGE_KEY) || "";
+    const hasSpecs = requestSpecIds.length > 0 || requestTempSpecIds.length > 0 || !!requestProjectId;
     const mode = hasSpecs ? "HYBRID" : "KEC_ONLY";
     const nSel = activeObjectIds?.length || 0;
     const defaultReview =
@@ -642,6 +716,7 @@ export default function ChatApp() {
         userPrompt: defaultReview,
         specDocumentIds: requestSpecIds,
         tempSpecIds: requestTempSpecIds,
+        projectId: requestProjectId || undefined,
         orgId,
       }).catch((error) => {
         const detail = startReviewErrorDetail(error);
@@ -699,6 +774,7 @@ export default function ChatApp() {
     const latestStore = useAgentStore.getState();
     const requestSpecIds = latestStore.selectedSpecIds;
     const requestTempSpecIds = latestStore.selectedTempSpecIds;
+    const requestProjectId = localStorage.getItem(PROJECT_ID_STORAGE_KEY) || "";
     agentApi
       .confirmReview({
         sessionId: sid,
@@ -707,9 +783,10 @@ export default function ChatApp() {
         fileFingerprint: fileFingerprint || undefined,
         domain: domainMismatch.original_domain,
         activeObjectIds,
-        reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0) ? "HYBRID" : "KEC_ONLY",
+        reviewMode: (requestSpecIds.length > 0 || requestTempSpecIds.length > 0 || !!requestProjectId) ? "HYBRID" : "KEC_ONLY",
         specDocumentIds: requestSpecIds,
         tempSpecIds: requestTempSpecIds,
+        projectId: requestProjectId || undefined,
         orgId: localStorage.getItem("skn23_org_id") || "",
       })
       .catch((error) => {
@@ -815,6 +892,16 @@ export default function ChatApp() {
       console.error("승인 처리 중 오류 발생:", error);
       alert("서버에 결과를 저장하는 중 문제가 발생했습니다.");
     }
+  };
+
+  const approveProposal = (proposalId: string) => {
+    sendMessage("APPROVE_ENTITY", { proposal_id: proposalId });
+    removeCreationProposal(proposalId);
+  };
+
+  const rejectProposal = (proposalId: string, handles: string[]) => {
+    sendMessage("REJECT_ENTITY", { proposal_id: proposalId, handles });
+    removeCreationProposal(proposalId);
   };
 
   const reject = async (vid: string) => {
@@ -998,7 +1085,7 @@ export default function ChatApp() {
           />
           <div ref={chatScrollRef} className="flex-1 overflow-y-auto min-h-0 relative">
             {/* CHAT TAB */}
-            <div className={`flex flex-col gap-4 px-3.5 py-5 max-w-3xl w-full mx-auto ${activeTab !== "chat" ? "hidden" : ""}`}>
+            <div className={`flex w-full flex-col gap-4 px-3.5 py-5 ${activeTab !== "chat" ? "hidden" : ""}`}>
               {pendingFixCount > 0 && (
                 <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-4 space-y-3 shadow-lg shadow-blue-500/5">
                   <p className="text-sm text-blue-200">
@@ -1021,15 +1108,51 @@ export default function ChatApp() {
                   onSuggestQuery={(query) => void send(query)}
                 />
               ))}
-              {(reviewing || chatGenerating) && (
-                <DogLoadingGame
-                  active={reviewing || chatGenerating}
-                  title={reviewing ? "도면을 분석하는 중입니다..." : "답변을 생성하는 중입니다..."}
-                />
-              )}
               {reviewing && (
                 <div className="px-2" aria-live="polite">
                   <ChatStatusStrip agentName={agent} />
+                </div>
+              )}
+              {loadingGameActive && (
+                <div className="px-6">
+                  <div className="rounded-lg border border-slate-800/70 bg-slate-950/20 px-3 py-2">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="h-2 w-2 rounded-full bg-orange-500 shadow-[0_0_10px_rgba(249,115,22,0.75)]" />
+                        <span className="truncate text-[12px] font-semibold text-orange-300">
+                          대기 게임
+                        </span>
+                        <span className="truncate text-[11px] text-slate-500">
+                          {loadingGameKind === "dog" ? "강아지 점프" : "테트리스"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setLoadingGameOpen((value) => !value)}
+                        className="shrink-0 rounded-md border border-slate-700/70 bg-slate-900/60 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition hover:border-slate-600 hover:bg-slate-800 hover:text-slate-100"
+                      >
+                        {loadingGameOpen ? "접기" : "게임 열기"}
+                      </button>
+                    </div>
+
+                    {loadingGameOpen && (
+                      <div className="mt-3">
+                        {loadingGameKind === "dog" ? (
+                          <DogLoadingGame
+                            active={loadingGameActive}
+                            title="강아지 점프"
+                            subtitle="Space로 점프하고 뼈다귀를 먹어 점수를 얻을 수 있습니다."
+                          />
+                        ) : (
+                          <TetrisLoadingGame
+                            active={loadingGameActive}
+                            title="테트리스"
+                            subtitle="방향키와 Space로 조작할 수 있습니다."
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
               {domainMismatch && (
@@ -1056,9 +1179,23 @@ export default function ChatApp() {
                 resolved={resolved}
                 onApprove={approve}
                 onReject={reject}
-                onZoom={(e: any) => sendMessage("ZOOM_TO_ENTITY", { handle: e.handle, bbox: e.bbox })}
+                onZoom={(e: any) => {
+                  const v = e?.violation || {};
+                  const violationType = String(v.violation_type || v.type || v.issue_type || "");
+                  const source = String(v._source || v.source || "");
+                  sendMessage("ZOOM_TO_ENTITY", {
+                    handle: e?.handle,
+                    bbox: e?.bbox,
+                    violation_type: violationType,
+                    source,
+                    prefer_bbox: source === "drawing_qa" || violationType.startsWith("drawing_quality_"),
+                  });
+                }}
                 onApproveAll={() => approve("ALL")}
                 onRejectAll={() => reject("ALL")}
+                pendingProposals={pendingCreationProposals}
+                onApproveProposal={approveProposal}
+                onRejectProposal={rejectProposal}
               />
             </div>
           </div>

@@ -53,6 +53,7 @@ from backend.services.agents.elec.entity_role_classifier import (
 )
 from backend.services.agents.elec.workflow_handler import ElecWorkflowHandler
 from backend.services.graph.prompt_utils import build_memory_prompt_from_state
+from backend.services.cad_progress import emit_pipeline_step
 from backend.services.payload_service import CONTEXT_MODE_FULL_WITH_FOCUS
 from backend.services.graph.state import (
     AgentState,
@@ -190,10 +191,32 @@ async def _classify_intent(user_message: str) -> str:
 async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
     import time as _time
     t0 = _time.time()
+    t0m = _time.monotonic()
+    w0 = _time.time()
+    progress_last = t0m
+    progress_session_id = str(
+        state.get("session_id")
+        or (state.get("session_meta") or {}).get("session_id")
+        or ""
+    )
+
+    async def _progress(stage: str, message_: str) -> None:
+        nonlocal progress_last
+        progress_last = await emit_pipeline_step(
+            session_id=progress_session_id or None,
+            stage=stage,
+            message=message_,
+            t0_monotonic=t0m,
+            wall_start_ts=w0,
+            last_t=progress_last,
+        )
+
     def _lap(label: str, since: float) -> float:
         now = _time.time()
         print(f"[ElectricNode TRACK]  {label:<30} {now - since:5.1f}s  (누적 {now - t0:5.1f}s)")
         return now
+
+    await _progress("elec_review_enter", "전기 review 노드 진입 — 도면/대화 컨텍스트 확인")
 
     message = state.get("user_request") or ""
     history = state.get("recent_chat") or []
@@ -239,6 +262,7 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
             intent = "review"
             print(f"[ElectricNode ROUTE] 키워드 보정 → review (LLM was answer)")
     print(f"[ElectricNode ROUTE] 의도 분류 결과: {intent} (매핑={'스킵(Fast Path)' if intent == 'action' else '실행'})")
+    await _progress("elec_intent", f"의도 분석 완료: {intent}")
     lap_t = _lap("1. 의도 분석", t0)
 
     # ── 2. 갈래별 컨텍스트 준비 ───────────────────────────────────────
@@ -319,6 +343,18 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         # LLM raw_layout_data = CORE + ELECTRIC_CONTEXT (ARCH/FORM/NOISE 제외)
         domain_tags  = mapping_result.get("domain_tags", {})
         all_elements = drawing_data.get("entities", [])
+        if obj_mappings and all_elements:
+            label_by_handle: dict[str, list[str]] = {}
+            for pair in obj_mappings:
+                bh = str(pair.get("block_handle") or "")
+                label = str(pair.get("label") or "").strip()
+                if bh and label:
+                    label_by_handle.setdefault(bh, []).append(label)
+            for el in all_elements:
+                h = str(el.get("handle") or el.get("id") or "")
+                labels = label_by_handle.get(h)
+                if labels and not el.get("name"):
+                    el["name"] = " / ".join(labels[:3])
 
         scope_buckets, signal_counts = classify_all_entities(all_elements, domain_tags)
 
@@ -345,6 +381,10 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         logging.info(
             "[ElectricNode] scope split total=%d core=%d context=%d arch=%d form=%d noise=%d cad_deleted=0",
             len(all_elements), n_core, n_ectx, n_arch, n_form, n_noise,
+        )
+        await _progress(
+            "elec_layout_split",
+            f"도면 엔티티 역할 분류 완료 (전체 {len(all_elements)}개, 핵심 {n_core}개, 컨텍스트 {n_ectx}개)",
         )
 
         # ── [디버그] 역할 분류 결과 저장 ──────────────────────────────────────────
@@ -382,6 +422,10 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
         auto_cnt = sum(1 for m in obj_mappings if m.get("method") == "auto")
         llm_cnt = sum(1 for m in obj_mappings if m.get("method") == "llm_fallback")
         print(f"[ElectricNode MAP]  객체 매핑 결과: 총={len(obj_mappings)}쌍 (자동={auto_cnt}, LLM={llm_cnt})")
+        await _progress(
+            "elec_mapping",
+            f"전기 이름·위치 매핑 완료 (총 {len(obj_mappings)}쌍, 자동={auto_cnt}, LLM={llm_cnt})",
+        )
         for pair in obj_mappings[:3]:
             print(f"[ElectricNode MAP]    {pair.get('label','?')}: text={pair.get('text_handle')} → block={pair.get('block_handle')} ({pair.get('method')}, score={pair.get('score',0):.1f})")
 
@@ -463,8 +507,12 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
 
     tool_names = [c["function"]["name"] for c in tool_calls]
     print(f"[ElectricNode TRACK]  선택된 tool: {tool_names}")
+    await _progress("elec_tool_select", f"전기 도구 선택: {', '.join(tool_names)}")
 
     # 6. Tool 실행 (WorkflowHandler)
+    context["session_id"] = progress_session_id
+    context["_progress_t0m"] = t0m
+    context["_progress_w0"] = w0
     workflow        = ElecWorkflowHandler(session=context, db=db)
     workflow_results= await workflow.handle_tool_calls(tool_calls, context)
     for _b in workflow_results or []:
@@ -475,6 +523,7 @@ async def _run_electric(state: AgentState, db: AsyncSession) -> AgentState:
             intent,
             has_drawing,
         )
+    await _progress("elec_tool_run", f"전기 서브 에이전트 실행 완료 ({', '.join(tool_names)})")
     lap_t = _lap(f"6. Tool 실행 ({','.join(tool_names)})", lap_t)
 
     # 7a. [TABLE EXPAND] query 결과에 표 참조가 있으면 인접 table chunk 자동 보완

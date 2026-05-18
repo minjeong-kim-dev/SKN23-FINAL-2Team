@@ -8,6 +8,7 @@ Description : 도메인별 agent 실행 요청을 받고 LangGraph review workfl
 import time
 import json
 import logging
+import re
 from uuid import UUID
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -190,6 +191,7 @@ class AgentReviewRequest(BaseModel):
     active_object_ids: List[str]
     spec_document_ids: Optional[List[str]] = None
     temp_spec_ids: Optional[List[str]] = None
+    project_id: Optional[UUID] = None
     review_mode: str = "KEC_ONLY"
     user_prompt: Optional[str] = None
     org_id: Optional[str] = None
@@ -333,15 +335,25 @@ async def start_agent_review(
         else:
             org_id = auth_org_id
 
-        if body.temp_spec_ids:
-            for tid in body.temp_spec_ids:
+        temp_spec_ids = [x for x in (body.temp_spec_ids or []) if x]
+        project_id = str(body.project_id) if body.project_id else None
+        if not temp_spec_ids and project_id and org_id:
+            linked_specs = await document_service.get_project_spec_links(db, org_id, project_id)
+            temp_spec_ids = [
+                str(row.get("temp_document_id") or "")
+                for row in linked_specs
+                if row.get("temp_document_id")
+            ]
+
+        if temp_spec_ids:
+            for tid in temp_spec_ids:
                 doc_org = await document_service.get_temp_document_org(db, tid)
                 if not doc_org:
                     raise HTTPException(status_code=404, detail=f"임시 시방서를 찾을 수 없습니다: {tid}")
                 if doc_org != auth_org_id:
                     raise HTTPException(status_code=403, detail="temp_spec_id가 인증된 org와 일치하지 않습니다.")
 
-        spec_guid = body.temp_spec_ids[0] if body.temp_spec_ids else None
+        spec_guid = temp_spec_ids if temp_spec_ids else None
 
         payload = {
             "session_id": body.session_id,
@@ -352,6 +364,7 @@ async def start_agent_review(
             "review_mode": body.review_mode,
             "org_id": org_id,
             "spec_guid": spec_guid,
+            "project_id": project_id,
             "intent_hint": "review",
             "skip_classification": body.skip_classification,
         }
@@ -976,13 +989,128 @@ def _bbox_from_entity(ent: dict) -> dict | None:
     return None
 
 
+def _is_drawing_quality_violation_for_cad(v: dict) -> bool:
+    source = str(v.get("_source") or v.get("source") or "")
+    kind = str(v.get("violation_type") or v.get("issue_type") or "")
+    return source == "drawing_qa" or kind.startswith("drawing_quality_")
+
+
+def _point_xy_for_bbox(point: object) -> tuple[float, float] | None:
+    if isinstance(point, dict):
+        try:
+            return float(point.get("x")), float(point.get("y"))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(point, (list, tuple)) and len(point) >= 2:
+        try:
+            return float(point[0]), float(point[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _bbox_from_points_for_cad(points: list[tuple[float, float]], pad: float = 50.0) -> dict | None:
+    if not points:
+        return None
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return {
+        "x1": min(xs) - pad,
+        "y1": min(ys) - pad,
+        "x2": max(xs) + pad,
+        "y2": max(ys) + pad,
+    }
+
+
+def _bbox_from_violation_geometry(v: dict, fix: dict | None) -> dict | None:
+    sources: list[dict] = []
+    pa = v.get("proposed_action")
+    if isinstance(pa, dict):
+        sources.append(pa)
+    proposed_fix = (fix or {}).get("proposed_fix")
+    if isinstance(proposed_fix, dict):
+        sources.append(proposed_fix)
+
+    for source in sources:
+        for a_key, b_key in (
+            ("cloud_from", "cloud_to"),
+            ("touch_point", "overshoot_end"),
+            ("new_start", "new_end"),
+            ("new_center", "new_center"),
+        ):
+            pts = [
+                p
+                for p in (
+                    _point_xy_for_bbox(source.get(a_key)),
+                    _point_xy_for_bbox(source.get(b_key)),
+                )
+                if p is not None
+            ]
+            bbox = _bbox_from_points_for_cad(pts)
+            if bbox:
+                return bbox
+        vertices = source.get("new_vertices")
+        if isinstance(vertices, list):
+            pts = [p for p in (_point_xy_for_bbox(x) for x in vertices) if p is not None]
+            bbox = _bbox_from_points_for_cad(pts)
+            if bbox:
+                return bbox
+    return None
+
+
+def _iter_key_values(value: object):
+    if value is None or value == "":
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield item
+    else:
+        yield value
+
+
+def _candidate_entity_keys(v: dict, fix: dict | None) -> list[str]:
+    raw_values: list[object] = [
+        v.get("object_id"),
+        v.get("equipment_id"),
+        (fix or {}).get("equipment_id"),
+        (fix or {}).get("handle"),
+    ]
+
+    for source in (v, fix or {}):
+        raw_values.extend(_iter_key_values(source.get("related_handles")) or [])
+        raw_values.append(source.get("display_object_id"))
+
+    for source in (v.get("proposed_action"), (fix or {}).get("proposed_fix")):
+        if not isinstance(source, dict):
+            continue
+        for key in ("target_handle", "handle", "equipment_id"):
+            raw_values.append(source.get(key))
+        for key in ("target_handles", "related_handles", "symbol_cluster_handles"):
+            raw_values.extend(_iter_key_values(source.get(key)) or [])
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        for value in _iter_key_values(raw) or []:
+            text = str(value or "").strip()
+            if not text:
+                continue
+            parts = [text]
+            if "<->" in text or "," in text or ";" in text or " " in text:
+                parts.extend(p for p in re.split(r"<->|[,;\s]+", text) if p)
+            for part in parts:
+                key = str(part or "").strip()
+                if key and key not in seen:
+                    seen.add(key)
+                    candidates.append(key)
+    return candidates
+
+
 def _resolve_entity_for_violation(
     v: dict, fix: dict, entities: list, entity_by: dict
 ) -> dict:
-    for raw in (v.get("object_id"), (fix or {}).get("equipment_id"), (fix or {}).get("handle")):
-        if raw is None or raw == "":
-            continue
-        e = _entity_by_object_id(str(raw), entities, entity_by)
+    for raw in _candidate_entity_keys(v, fix):
+        e = _entity_by_object_id(raw, entities, entity_by)
         if e:
             return e
     return {}
@@ -1025,6 +1153,7 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
 
     fix_by_equip: dict = {}
     fix_by_pair: dict[tuple[str, str], dict] = {}
+    fix_by_group: dict[str, dict] = {}
 
     def _index_fix_key(key: object, fix: dict) -> None:
         key_s = str(key or "").strip()
@@ -1036,8 +1165,11 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             continue
         eq = str(f.get("equipment_id") or "").strip()
         vtype = str(f.get("violation_type") or "").strip()
+        group = str(f.get("group_id") or "").strip()
         if eq and vtype:
             fix_by_pair.setdefault((eq, vtype), f)
+        if group:
+            fix_by_group.setdefault(group, f)
         _index_fix_key(eq, f)
         _index_fix_key(f.get("handle"), f)
         _index_fix_key(f.get("display_object_id"), f)
@@ -1065,20 +1197,37 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
     ncs_mep = getattr(settings, "NCS_DISCIPLINE_MEP_PREFIX", True)
 
     annotated_entities = []
+    skipped_arch = 0
+    unresolved = 0
+    print(
+        f"[AgentCAD REVIEW] session={session_id} violations={len(violations)} "
+        f"pending={len(pending_fixes)} entities={len(entities)}"
+    )
     for v in violations:
         if not isinstance(v, dict):
             continue
         obj_id = str(v.get("object_id", "") or "").strip()
         vtype = str(v.get("violation_type", "") or "").strip()
-        fix = fix_by_pair.get((obj_id, vtype)) or fix_by_equip.get(obj_id) or {}
+        group = str(v.get("group_id") or "").strip()
+        fix = (
+            fix_by_group.get(group)
+            or fix_by_pair.get((obj_id, vtype))
+            or fix_by_equip.get(obj_id)
+            or {}
+        )
         ent = _resolve_entity_for_violation(v, fix, entities, entity_by)
+        is_drawing_quality = _is_drawing_quality_violation_for_cad(v)
+        if not ent:
+            unresolved += 1
 
         if (
             domain_type == "pipe"
             and isinstance(ent, dict)
             and ent
+            and not is_drawing_quality
             and entity_layer_role(ent, db_layer_roles, ncs_mep_prefix=ncs_mep) == "arch"
         ):
+            skipped_arch += 1
             continue
         
         proposed = fix.get("proposed_fix") or {}
@@ -1115,7 +1264,7 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             "violation_type": v.get("violation_type", ""),
             "source":      v.get("_source", "llm"),
             "_source":     v.get("_source", "llm"),
-            "severity":    _severity(v.get("violation_type", "")),
+            "severity":    v.get("severity") or _severity(v.get("violation_type", "")),
             "rule":        v.get("legal_reference", ""),
             "description": v.get("reason", ""),
             "suggestion":  v.get("suggestion", ""),
@@ -1126,6 +1275,9 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
         }
         if v.get("proposed_action"):
             _violation_dict["proposed_action"] = v["proposed_action"]
+        for extra_key in ("related_handles", "group_id", "display_object_id"):
+            if v.get(extra_key) is not None:
+                _violation_dict[extra_key] = v.get(extra_key)
             
         # handle: 실제 CAD hex 핸들 우선. 엔티티를 못 찾은 경우 obj_id가 fallback이 되어
         # C#에서 Convert.ToInt64(hex, 16) 실패 가능성이 있으므로 가능한 한 실제 handle을 사용.
@@ -1142,8 +1294,12 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             if isinstance(stored, dict) and all(k in stored for k in ("x1", "y1", "x2", "y2")):
                 _bbox = stored
                 break
+        if _bbox is None and is_drawing_quality:
+            _bbox = _bbox_from_violation_geometry(v, fix)
         if _bbox is None:
             _bbox = _bbox_from_entity(ent)
+        if _bbox is None:
+            _bbox = _bbox_from_violation_geometry(v, fix)
 
         annotated_entities.append({
             "handle": _handle,
@@ -1152,6 +1308,18 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
             "bbox":   _bbox,
             "violation": _violation_dict,
         })
+
+    sample = ""
+    if annotated_entities:
+        first = annotated_entities[0]
+        sample = (
+            f" handle={first.get('handle')} "
+            f"type={(first.get('violation') or {}).get('violation_type')}"
+        )
+    print(
+        f"[AgentCAD REVIEW] annotated={len(annotated_entities)} "
+        f"skipped_arch={skipped_arch} unresolved={unresolved}{sample}"
+    )
 
     payload = {
         "session_id":         session_id,
@@ -1166,11 +1334,23 @@ async def _send_review_websocket(session_id: str, state: dict, reply: str) -> No
 
 
 def _severity(violation_type: str) -> str:
-    if violation_type in {"pressure_overload", "fire_penetration_error", "seismic_support_error"}:
+    if violation_type in {
+        "pressure_overload", "fire_penetration_error", "seismic_support_error",
+        "open_circuit_error",               # 미결선 — 전원 미공급
+        "wire_count_violation",             # 1가닥 불가 (Critical 케이스)
+    }:
         return "Critical"
-    if violation_type in {"pipe_size_mismatch", "material_mismatch", "slope_error",
-                          "expansion_joint_missing", "fire_compartment_area",
-                          "exit_distance_error", "voltage_drop_exceeded"}:
+    if violation_type in {
+        "pipe_size_mismatch", "material_mismatch", "slope_error",
+        "expansion_joint_missing", "fire_compartment_area",
+        "exit_distance_error", "voltage_drop_exceeded",
+        "grounding_rod_spacing_violation",  # KEC 140.6 접지봉 이격거리
+        "grounding_rod_count_mismatch",     # 접지봉 수량 부족
+        "breaker_pole_mismatch",            # 차단기 극수 불일치
+        "nonstandard_voltage",              # 비표준 전압
+        "outlet_height_violation",          # KEC 232.56 콘센트 설치 높이
+        "wire_count_violation",             # 배선 가닥 수 불일치
+    }:
         return "Major"
     return "Minor"
 
@@ -1178,7 +1358,8 @@ def _severity(violation_type: str) -> str:
 _CAD_AUTOFIX_TYPES = frozenset(
     "ATTRIBUTE LAYER TEXT_CONTENT TEXT_HEIGHT COLOR LINETYPE LINEWEIGHT "
     "DELETE MOVE ROTATE SCALE GEOMETRY BLOCK_REPLACE DYNAMIC_BLOCK_PARAM "
-    "CREATE_ENTITY CREATE_LINE CREATE_CIRCLE CREATE_POLYLINE CREATE_BLOCK".split()
+    "RECTANGLE_RESIZE STRETCH_RECT "
+    "CREATE_ENTITY CREATE_LINE CREATE_CIRCLE CREATE_POLYLINE CREATE_BLOCK CREATE_TEXT".split()
 )
 
 # ✨ [핵심 수정] proposed_action 을 받아 C#이 이해하는 auto_fix 구조로 정규화

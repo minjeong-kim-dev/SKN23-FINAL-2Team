@@ -128,6 +128,7 @@ export const useSocket = () => {
   const connId = useRef(0);
   const [isConnected, setIsConnected] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<SocketConnectionStatus>("connecting");
+  const [viewCenter, setViewCenter] = useState<{ x: number; y: number } | null>(null);
   const analysisStartedAt = useRef<number | null>(null);
 
   const setAnalyzing        = useAgentStore((state) => state.setAnalyzing);
@@ -373,6 +374,14 @@ export const useSocket = () => {
           break;
         }
 
+        case "VIEW_CENTER": {
+          const vc = extractPayload(data);
+          if (typeof vc?.x === "number" && typeof vc?.y === "number") {
+            setViewCenter({ x: vc.x, y: vc.y });
+          }
+          break;
+        }
+
         case "PIPELINE_PROGRESS": {
           const p = extractPayload(data) as {
             message?: string;
@@ -544,6 +553,11 @@ export const useSocket = () => {
           break;
         }
 
+        case "SELECTION_CLEARED": {
+          setActiveObjectIds([], "full");
+          break;
+        }
+
         case "FIX_RESULT": {
           const p = extractPayload(data) as {
             violation_id?: string;
@@ -630,7 +644,10 @@ export const useSocket = () => {
             type?: string;
             layer?: string;
             message?: string;
+            batch_proposal_id?: string;
           } | undefined;
+          // 배치 생성의 일부인 경우 개별 채팅 메시지 표시 안 함 (BATCH_PROPOSAL에서 처리)
+          if (p?.batch_proposal_id) break;
           setPipelineProgress(null);
           setAnalyzing(false);
           analysisStartedAt.current = null;
@@ -640,10 +657,45 @@ export const useSocket = () => {
             ts: t,
             sender: "agent",
             text: p?.message ?? (p?.success
-              ? `새 객체가 CAD에 추가되었습니다 (레이어: ${p?.layer ?? "AI_PROPOSAL"}).`
-              : "객체 생성 실패: 좌표 또는 블록명을 확인하세요."),
+              ? `요청하신 객체를 CAD에 추가했습니다. 새 객체는 ${p?.layer ?? "AI_PROPOSAL"} 레이어에서 확인할 수 있습니다.`
+              : "객체를 만들지 못했습니다. 입력한 좌표나 블록명이 올바른지 한 번 확인해 주세요."),
             timestamp: new Date().toISOString(),
           });
+          break;
+        }
+
+        case "BATCH_PROPOSAL": {
+          const p = extractPayload(data);
+          setPipelineProgress(null);
+          setAnalyzing(false);
+          analysisStartedAt.current = null;
+          if (p?.proposal_id) {
+            const ptype = (p.proposal_type as string | undefined) ?? "create";
+            useAgentStore.getState().addCreationProposal({
+              proposal_id: String(p.proposal_id),
+              count: Number(p.count ?? 0),
+              handles: Array.isArray(p.handles) ? p.handles.map(String) : [],
+              layers: Array.isArray(p.layers) ? p.layers.map(String) : [],
+              description: String(p.description ?? `새 객체 ${p.count ?? 0}개를 생성하는 제안을 준비했습니다.`),
+              delete_count: p.delete_count != null ? Number(p.delete_count) : undefined,
+              proposal_type: ptype as "create" | "replace" | "modify",
+            });
+            // 검토 탭으로 안내 메시지
+            const t = Date.now();
+            const noticeText =
+              ptype === "replace"
+                ? `기존 객체 ${p.delete_count ?? 0}개를 새 객체 ${p.count ?? 0}개로 교체하는 제안을 준비했습니다. **수정 및 검토** 탭에서 승인하거나 취소할 수 있어요.`
+                : ptype === "modify"
+                ? `선택한 객체를 수정하는 제안을 준비했습니다. **수정 및 검토** 탭에서 승인하거나 취소할 수 있어요.`
+                : `새 객체 ${p.count ?? 0}개를 생성하는 제안을 준비했습니다. **수정 및 검토** 탭에서 승인하거나 취소할 수 있어요.`;
+            addMessage({
+              id: `bp-${t}`,
+              ts: t,
+              sender: "agent",
+              text: noticeText,
+              timestamp: new Date().toISOString(),
+            });
+          }
           break;
         }
 
@@ -729,5 +781,5 @@ export const useSocket = () => {
     }
   }, []);
 
-  return { sendMessage, isConnected, connectionStatus };
+  return { sendMessage, isConnected, connectionStatus, viewCenter };
 };

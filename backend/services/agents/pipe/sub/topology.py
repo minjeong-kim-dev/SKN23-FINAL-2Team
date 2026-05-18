@@ -1175,8 +1175,9 @@ class PipeTopologyBuilder:
                     adj[hb].add(ha)
 
         # TEXT/MTEXT labels such as "G" or "20A" often sit inside a plotted
-        # pipe gap. Record that context, but do not join the graph: QA should
-        # still surface the missing physical connection.
+        # pipe gap. Record that context without joining the graph; drawing QA
+        # suppresses the same pair because the interruption is intentional
+        # drafting notation, not a missing physical connection.
         virtual_connections: list[dict] = []
         if annotations:
             gap_max = max(tol * 3.0, _ANNOTATION_GAP_MAX_MM / uf)
@@ -1198,6 +1199,11 @@ class PipeTopologyBuilder:
                     )
                     if bridge:
                         virtual_connections.append(bridge)
+        virtual_pair_keys = {
+            frozenset((str(vc.get("from_handle") or ""), str(vc.get("to_handle") or "")))
+            for vc in virtual_connections
+            if vc.get("from_handle") and vc.get("to_handle")
+        }
 
         # If no pipe annotation bridges the gap, keep the same-style collinear
         # gap as a deterministic continuity candidate.
@@ -1206,6 +1212,8 @@ class PipeTopologyBuilder:
         for idx, ha in enumerate(hs):
             for hb in hs[idx + 1:]:
                 if hb in adj[ha]:
+                    continue
+                if frozenset((ha, hb)) in virtual_pair_keys:
                     continue
                 gap = _find_broken_pipe_gap(
                     line_map[ha],

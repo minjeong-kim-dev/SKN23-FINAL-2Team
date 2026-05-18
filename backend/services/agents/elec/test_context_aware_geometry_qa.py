@@ -44,6 +44,18 @@ def _line(handle: str, sx: float, sy: float, ex: float, ey: float, layer: str = 
     }
 
 
+def _arc(handle: str, x1: float, y1: float, x2: float, y2: float, layer: str = "E-WIRE") -> dict:
+    return {
+        "handle": handle,
+        "type": "ARC",
+        "layer": layer,
+        "linetype": "ByLayer",
+        "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+        "start": {"x": x1, "y": y1},
+        "end": {"x": x2, "y": y2},
+    }
+
+
 def _topology(circles: list[dict], drawing_intent: str = "DETAIL_DRAWING") -> dict:
     return {
         "terminal_candidates": [
@@ -153,6 +165,20 @@ def test_grounding_plan_intent_and_disconnected_ground_line() -> None:
     fixes = RevisionAgent().calculate_fix([v for v in violations if v["violation_type"] == "open_circuit_error"], {})
     assert fixes[0]["proposed_fix"]["action"] == "move_entity", fixes
     assert fixes[0]["proposed_fix"]["auto_fix"]["type"] == "BRIDGE_WIRE", fixes
+
+
+def test_arc_elbow_between_ground_lines_is_not_disconnected() -> None:
+    elements = [
+        _line("G1", 0, 0, 100, 0, "E-GROUND"),
+        _line("G2", 200, 100, 200, 500, "E-GROUND"),
+        _arc("A1", 100, 0, 200, 100, "E-GROUND"),
+        _text("GT", "접지선 E1 E2", 10, 20),
+    ]
+    topology = ElecTopologyBuilder().build(elements)
+    assert topology.get("arc_bridge_connections"), topology
+    assert not topology.get("broken_segments"), topology.get("broken_segments")
+    violations = run_deterministic_checks(elements, {}, topology)
+    assert not [v for v in violations if v["violation_type"] == "open_circuit_error"], violations
 
 
 def test_grounding_fgv_annotation_maps_to_nearby_wire() -> None:

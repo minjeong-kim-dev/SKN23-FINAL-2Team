@@ -125,11 +125,72 @@ def _is_weak_generic_continuity_handle(el: dict | None) -> bool:
     )
 
 
+def _has_strong_continuity_context(el: dict | None) -> bool:
+    if not isinstance(el, dict):
+        return False
+    layer = str(el.get("layer") or "")
+    role = str(el.get("layer_role") or "").lower()
+    if _is_weak_generic_continuity_handle(el):
+        return bool(_has_local_pipe_attrs(el) or _PIPE_SYMBOL_LAYER_RE.search(layer))
+    return bool(
+        _has_local_pipe_attrs(el)
+        or role == "mep"
+        or _PIPE_SYMBOL_LAYER_RE.search(layer)
+    )
+
+
+def _continuity_violation_handles(violation: dict) -> list[str]:
+    handles: list[str] = []
+    seen: set[str] = set()
+    raw_handles = [
+        violation.get("equipment_id"),
+        violation.get("object_id"),
+        *(violation.get("related_handles") or []),
+    ]
+    for raw in raw_handles:
+        h = str(raw or "").strip()
+        if h and h not in seen:
+            handles.append(h)
+            seen.add(h)
+    return handles
+
+
+def _continuity_evidence_for_handle(el: dict | None, handle: str) -> dict:
+    if not isinstance(el, dict):
+        return {
+            "handle": handle,
+            "layer": "",
+            "layer_role": "",
+            "topology_pipe_evidence": "",
+            "local_pipe_attrs": False,
+            "strong_continuity_context": False,
+            "weak_generic": False,
+        }
+    return {
+        "handle": str(el.get("handle") or el.get("id") or handle),
+        "layer": str(el.get("layer") or ""),
+        "layer_role": str(el.get("layer_role") or ""),
+        "topology_pipe_evidence": str(el.get("topology_pipe_evidence") or ""),
+        "local_pipe_attrs": _has_local_pipe_attrs(el),
+        "strong_continuity_context": _has_strong_continuity_context(el),
+        "weak_generic": _is_weak_generic_continuity_handle(el),
+    }
+
+
+def _continuity_evidence_strength(handle_evidence: list[dict]) -> str:
+    if any(item.get("strong_continuity_context") for item in handle_evidence):
+        return "strong"
+    if any(item.get("weak_generic") for item in handle_evidence):
+        return "weak"
+    return "none"
+
+
 def _filter_weak_generic_continuity_violations(
     violations: list[dict],
     elements: list[dict],
     *,
     source_name: str,
+    diagnostics: list[dict] | None = None,
 ) -> list[dict]:
     """Drop continuity claims based only on weak inferred pipe-style hints."""
     if not violations:
@@ -149,12 +210,47 @@ def _filter_weak_generic_continuity_violations(
         if vtype not in _PIPE_CONTINUITY_VIOLATION_TYPES:
             kept.append(violation)
             continue
-        handles = [
-            str(violation.get("equipment_id") or violation.get("object_id") or "")
+        handles = _continuity_violation_handles(violation)
+        involved = [by_handle.get(h) for h in handles if h]
+        handle_evidence = [
+            _continuity_evidence_for_handle(el, handle)
+            for handle, el in zip(handles, involved)
         ]
-        handles.extend(str(h) for h in (violation.get("related_handles") or []) if h)
-        if any(_is_weak_generic_continuity_handle(by_handle.get(h)) for h in handles if h):
+        evidence_strength = _continuity_evidence_strength(handle_evidence)
+        violation["evidence_strength"] = evidence_strength
+        violation["pipe_evidence"] = {
+            "source": source_name,
+            "reason": "pipe_continuity_context",
+            "handles": handle_evidence,
+        }
+        has_weak_generic = any(_is_weak_generic_continuity_handle(el) for el in involved)
+        has_strong_context = any(_has_strong_continuity_context(el) for el in involved)
+        weak_context_allowed = (
+            vtype in {"connection_overshoot", "drawing_quality_connection_overshoot"}
+            and bool(
+                violation.get("_weak_annotation_context_allowed")
+                or violation.get("weak_annotation_context_allowed")
+            )
+        )
+        if (
+            has_weak_generic
+            and not has_strong_context
+            and not weak_context_allowed
+        ):
             dropped += 1
+            if diagnostics is not None:
+                diagnostics.append({
+                    "source": source_name,
+                    "action": "candidate_suppressed",
+                    "reason": "weak_generic_continuity_without_strong_context",
+                    "violation_type": vtype,
+                    "equipment_id": str(violation.get("equipment_id") or ""),
+                    "related_handles": [
+                        str(h) for h in (violation.get("related_handles") or []) if h
+                    ],
+                    "evidence_strength": evidence_strength,
+                    "handles": handle_evidence,
+                })
             continue
         kept.append(violation)
     if dropped:
@@ -194,6 +290,15 @@ _PIPE_TEXT_LAYER_RE = _re.compile(
     _re.IGNORECASE,
 )
 _PIPE_TEXT_INVALID_CORRECTION_RE = _re.compile(r"육가스|육가\s*스")
+_PIPE_TEXT_SPACING_FIX_COMPACT_TERMS = frozenset(
+    {
+        "가스누설경보기",
+        "가스누설차단기",
+        "가스계량기",
+        "가스봄베함",
+    }
+)
+_PIPE_TEXT_BARE_LABEL_RE = _re.compile(r"^\s*(?:G|GAS|LPG|LNG)\s*$", _re.IGNORECASE)
 _TITLE_TEXT_RE = _re.compile(
     r"평면도|도면|SCALE|DRAWING|DWG|DATE|PROJECT|A1\s*:|A3\s*:",
     _re.IGNORECASE,
@@ -809,6 +914,8 @@ def _pipe_text_review_candidates(elements: list[dict]) -> list[dict]:
             continue
         if _NUMERIC_ONLY_TEXT_RE.match(text):
             continue
+        if _PIPE_TEXT_BARE_LABEL_RE.match(text):
+            continue
         if _TITLE_TEXT_RE.search(text) or _TITLE_TEXT_FALLBACK_RE.search(text):
             continue
         role = str(el.get("layer_role") or "").lower()
@@ -907,6 +1014,42 @@ def _normalize_pipe_text_source_spacing(text: str) -> str:
     return " ".join(t for t in normalized if t)
 
 
+def _normalize_pipe_annotation_terms(text: str) -> str:
+    corrected = _re.sub(r"\s+", " ", str(text or "")).strip()
+    if not corrected:
+        return ""
+
+    corrected = _re.sub(r"노\s*설", "누설", corrected)
+    corrected = _re.sub(r"누\s+설", "누설", corrected)
+    corrected = _re.sub(r"경보\s+기", "경보기", corrected)
+    corrected = _re.sub(r"[Cc]\s*창\s*단\s*기", "차단기", corrected)
+    corrected = _re.sub(r"[Cc]\s*차\s*단\s*기", "차단기", corrected)
+    corrected = _re.sub(r"창\s*단\s*기", "차단기", corrected)
+    corrected = _re.sub(r"차\s*단\s*기", "차단기", corrected)
+    corrected = _re.sub(r"차단\s+기", "차단기", corrected)
+    corrected = _re.sub(r"계량\s+기", "계량기", corrected)
+    corrected = _re.sub(r"봄베\s+함", "봄베함", corrected)
+
+    corrected = _re.sub(r"가스\s*누설\s*경보기", "가스 누설 경보기", corrected)
+    corrected = _re.sub(r"가스\s*누설\s*차단기", "가스 누설 차단기", corrected)
+    corrected = _re.sub(r"가스\s*계량기", "가스 계량기", corrected)
+    return corrected
+
+
+def _is_allowed_pipe_text_spacing_fix(original: str, corrected: str) -> bool:
+    original_compact = _re.sub(r"\s+", "", str(original or ""))
+    corrected_compact = _re.sub(r"\s+", "", str(corrected or ""))
+    if not original_compact or original_compact != corrected_compact:
+        return False
+    normalized = _normalize_pipe_annotation_terms(original)
+    if normalized != corrected:
+        return False
+    compact = _re.sub(r"\s+", "", normalized)
+    return bool(
+        any(term in compact for term in _PIPE_TEXT_SPACING_FIX_COMPACT_TERMS)
+    )
+
+
 def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
     """Keep LLM text fixes scoped to the current CAD TEXT entity.
 
@@ -935,6 +1078,7 @@ def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
             rf"(?<![{_HANGUL_CHAR_CLASS}])[{_HANGUL_CHAR_CLASS}]\s+[{_HANGUL_CHAR_CLASS}](?![{_HANGUL_CHAR_CLASS}])",
             original,
         )
+        and not _is_allowed_pipe_text_spacing_fix(original, corrected)
     ):
         return None
     if (
@@ -981,12 +1125,21 @@ def _sanitize_pipe_text_correction(original: str, corrected: str) -> str | None:
 
 def _apply_pipe_text_typo_rules(text: str) -> tuple[str, str] | None:
     original = str(text or "").strip()
-    if not original or not _has_compat_jamo(original):
+    if not original:
         return None
-    corrected = _normalize_pipe_text_source_spacing(original)
+    reasons: list[str] = []
+    corrected = original
+    if _has_compat_jamo(original):
+        corrected = _normalize_pipe_text_source_spacing(original)
+        if corrected and corrected != original:
+            reasons.append("분리 자모 복원")
+    term_corrected = _normalize_pipe_annotation_terms(corrected)
+    if term_corrected and term_corrected != corrected:
+        corrected = term_corrected
+        reasons.append("배관 주석 맞춤법/띄어쓰기 교정")
     if not corrected or corrected == original:
         return None
-    return corrected, "분리 자모 복원"
+    return corrected, " / ".join(reasons) if reasons else "배관 주석 맞춤법/띄어쓰기 교정"
 
 
 def _clean_pipe_text_review_reason(reason: str) -> str:
@@ -1080,11 +1233,14 @@ async def _review_pipe_annotation_texts_llm(elements: list[dict]) -> list[dict]:
                             "include broken Korean jamo, letters split inside a word, obvious token typos, and "
                             "clear unit or standard-term mistakes. Do not rewrite numbers, pipe sizes, proper "
                             "nouns, drawing notes, or engineering meaning. "
-                            "Whitespace is not a reason to create an issue by itself. Preserve the original word "
-                            "boundaries between complete Korean terms unless a boundary is inside a broken word "
-                            "or broken jamo sequence. When restoring broken jamo, repair the syllable but keep "
-                            "the spacing between surrounding semantic terms. Do not concatenate adjacent complete "
-                            "terms merely because a compact form is also seen in drawings. "
+                            "Whitespace by itself is only a reason to create an issue for known pipe/gas annotation "
+                            "terms where the original splits a Korean word or hides a standard Korean term boundary, "
+                            "such as 가스 누설 경보기, 가스 누설 차단기, or 가스 계량기. Do not create an issue "
+                            "only to add spaces around unit/count packs such as 50KGX2EA. Preserve the original word "
+                            "boundaries between complete Korean terms unless a boundary is inside a broken word, "
+                            "a known pipe/gas term, or a broken jamo sequence. When restoring broken jamo, repair "
+                            "the syllable but keep the spacing between surrounding semantic terms. Do not concatenate "
+                            "adjacent complete terms merely because a compact form is also seen in drawings. "
                             "Do not add leading/trailing characters or absorb neighboring CAD text fragments into "
                             "this handle's corrected_text. If the intended term is uncertain, or the change is "
                             "only cosmetic spacing, set needs_fix=false. For each correction give a short Korean "
@@ -2077,11 +2233,15 @@ class PipeWorkflowHandler:
                 det_task = asyncio.create_task(_run_deterministic_checks())
                 qa_task = asyncio.create_task(_run_qa_checks())
 
+                continuity_filter_diagnostics: list[dict] = []
+                candidate_drawing_quality_count = 0
+
                 det_violations, t_det = await det_task
                 det_violations = _filter_weak_generic_continuity_violations(
                     det_violations,
                     elements,
                     source_name="deterministic",
+                    diagnostics=continuity_filter_diagnostics,
                 )
                 await _emit_review_progress(
                     context,
@@ -2090,6 +2250,7 @@ class PipeWorkflowHandler:
                 )
 
                 qa_issues, t_qa = await qa_task
+                candidate_drawing_quality_count = len(qa_issues)
                 if text_qa_issues:
                     by_key = {
                         (
@@ -2103,7 +2264,12 @@ class PipeWorkflowHandler:
                     qa_issues,
                     elements,
                     source_name="drawing_qa",
+                    diagnostics=continuity_filter_diagnostics,
                 )
+                candidate_drawing_quality_diagnostics = [
+                    d for d in continuity_filter_diagnostics
+                    if d.get("source") == "drawing_qa"
+                ]
                 await _emit_review_progress(
                     context,
                     "pipe_review_qa",
@@ -2115,6 +2281,7 @@ class PipeWorkflowHandler:
                     llm_violations,
                     elements,
                     source_name="llm",
+                    diagnostics=continuity_filter_diagnostics,
                 )
                 compliance_message = (
                     "시방/규정 검증 생략 - RAG 근거 없음(내장 fallback 위반 생성 차단)"
@@ -2219,6 +2386,12 @@ class PipeWorkflowHandler:
                             "low_conf_count":     len(low_conf),
                             "deterministic_count": len(det_violations),
                             "drawing_quality_count": len(qa_issues),
+                            "candidate_drawing_quality_count": candidate_drawing_quality_count,
+                            "visible_drawing_quality_count": len(qa_issues),
+                            "candidate_drawing_quality_suppressed_count": len(candidate_drawing_quality_diagnostics),
+                            "candidate_drawing_quality_diagnostics": candidate_drawing_quality_diagnostics[:50],
+                            "continuity_filter_suppressed_count": len(continuity_filter_diagnostics),
+                            "continuity_filter_diagnostics": continuity_filter_diagnostics[:50],
                             "rag_fallback_spec_used": fallback_spec_used,
                         },
                     },

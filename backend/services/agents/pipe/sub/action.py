@@ -282,14 +282,14 @@ def _command_result_from_cad_cmd(cad_cmd: dict | list, user_request: str) -> dic
                 "action": fix_type,
                 "auto_fix": base_fix,
             }],
-            "message": f"선택 객체 {len(target_handles)}개를 요청대로 수정합니다.",
+            "message": f"선택하신 {len(target_handles)}개 객체에 요청하신 수정 내용을 적용할 준비를 마쳤습니다.",
         }
 
     if per_handle_fixes:
         return {
             "analysis": f"LLM 명령 파서가 선택 객체 {len(per_handle_fixes)}개에 수정 명령을 생성했습니다.",
             "fixes": per_handle_fixes,
-            "message": f"선택 객체 {len(per_handle_fixes)}개를 요청대로 수정합니다.",
+            "message": f"선택하신 {len(per_handle_fixes)}개 객체에 각각 필요한 수정 내용을 준비했습니다.",
         }
 
     return None
@@ -1280,7 +1280,10 @@ class ActionAgent:
 
             result["fixes"] = clean_fixes
             result.setdefault("analysis", "분석 완료")
-            result.setdefault("message", f"선택 객체 {len(selected)}개 분석 완료. {len(result['fixes'])}개 수정 필요.")
+            result.setdefault(
+                "message",
+                f"선택하신 {len(selected)}개 객체를 살펴봤고, 그중 {len(result['fixes'])}개 수정 항목을 찾았습니다.",
+            )
             return _attach_action_plan(result, selected, surrounding)
         except Exception as e:
             logging.error("[ActionAgent] LLM 분석 실패: %s", e)

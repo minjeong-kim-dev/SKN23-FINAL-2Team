@@ -33,6 +33,7 @@ from backend.services.agents.elec.sub.candidate_generator import (
     candidate_to_dict,
 )
 from backend.services.agents.elec.sub.query_builder import ElecQueryBuilder
+from backend.services.cad_progress import emit_pipeline_step
 
 # ── 도메인별 RAG 쿼리 ─────────────────────────────────────────────────────────
 _DOMAIN_RAG: dict[str, str] = {
@@ -274,6 +275,21 @@ def _ensure_confidence(violations: list[dict], *, source: str) -> list[dict]:
     return violations
 
 
+_TOPOLOGY_VIOLATION_TYPES = {"open_circuit_error", "wire_disconnected", "device_not_connected"}
+
+
+def _drop_llm_topology_violations(violations: list[dict]) -> list[dict]:
+    """Topology continuity violations are owned by the deterministic checker."""
+    filtered: list[dict] = []
+    for v in violations or []:
+        if not isinstance(v, dict):
+            continue
+        if str(v.get("violation_type") or "") in _TOPOLOGY_VIOLATION_TYPES:
+            continue
+        filtered.append(v)
+    return filtered
+
+
 class ElecWorkflowHandler(BaseWorkflowHandler):
     def __init__(self, session: Any, db: AsyncSession):
         super().__init__(session, db)
@@ -316,6 +332,22 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
 
         if func_name == "call_review_agent":
             t0 = time.time()
+            t0m = context.get("_progress_t0m") or time.monotonic()
+            w0  = context.get("_progress_w0") or time.time()
+            _sid = context.get("session_id") or ""
+            _prog_last = time.monotonic()
+
+            async def _wf_progress(stage: str, msg: str) -> None:
+                nonlocal _prog_last
+                _prog_last = await emit_pipeline_step(
+                    session_id=_sid or None,
+                    stage=stage,
+                    message=msg,
+                    t0_monotonic=t0m,
+                    wall_start_ts=w0,
+                    last_t=_prog_last,
+                )
+
             target_id  = args.get("target_id", "ALL")
             raw_layout = context.get("raw_layout_data", "{}")
 
@@ -323,6 +355,7 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             parsed   = self.parser_agent.parse(raw_layout, mapping_table=context.get("mapping_table"))
             elements = parsed.get("elements", [])
             t_parse  = time.time() - t0
+            await _wf_progress("elec_review_parse", f"도면 요소 파싱 완료 ({len(elements)}개 전기 요소)")
 
             # ── [핵심] object_mapping 주입: 블록 핸들 → 설비명(라벨) 매핑 정보 ──
             # compliance AI가 각 블록의 의미(설비명)를 알 수 있도록 매핑 결과를 주입한다.
@@ -398,6 +431,7 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 e for e in (context.get("arch_reference_entities") or [])
                 if isinstance(e, dict)
             ]
+            await _wf_progress("elec_review_rag_topology", "Topology/Geometry/RAG 병렬 처리 중...")
             topology, geo, base_rag_results, drawing_quality_issues = await asyncio.gather(
                 asyncio.to_thread(self.topology_builder.build, elements, unit_factor),
                 asyncio.to_thread(
@@ -504,6 +538,7 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             })
 
             # 5. 규정 검증 — 120초 타임아웃
+            await _wf_progress("elec_review_compliance", "시방·규정 검증 중 (최대 120초)...")
             if spec_context:
                 try:
                     violations = await asyncio.wait_for(
@@ -523,6 +558,7 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             # ── [핵심] 확정적(코드 기반) 위반 검출 ──────────────────────────────
             # LLM 판단에 의존하지 않고, 추출된 전기 속성 + topology로
             # 전압 불일치, 접지 미연결 등을 직접 검출한다.
+            await _wf_progress("elec_review_deterministic", "확정 규칙 검사 중...")
             from backend.services.agents.elec.sub.deterministic_checker import run_deterministic_checks
 
             det_violations = run_deterministic_checks(
@@ -537,6 +573,14 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                 _save_debug("debug_topology.json", topology)
             det_violations = _ensure_confidence(det_violations, source="deterministic")
             violations = _ensure_confidence(violations, source="llm")
+            before_topology_filter = len(violations)
+            violations = _drop_llm_topology_violations(violations)
+            if before_topology_filter != len(violations):
+                logging.info(
+                    "[ElecWorkflow] LLM topology violations filtered: %d -> %d (deterministic checker owns continuity)",
+                    before_topology_filter,
+                    len(violations),
+                )
             if det_violations:
                 logging.info(
                     "[ElecWorkflow] 확정적 위반 %d건 추가 (코드 기반)",
@@ -556,6 +600,38 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
                     key = _violation_key(dv)
                     if key not in existing_keys:
                         violations.append(dv)
+
+                # ── 확정적 위반의 legal_reference로 RAG 추가 조회 ────────────
+                # 신호 기반 RAG에서 누락된 KEC 조항을 보완한다.
+                det_refs = list({
+                    str(dv.get("legal_reference") or "")
+                    for dv in det_violations
+                    if dv.get("legal_reference")
+                })
+                det_rag_batches: list[list[dict]] = []
+                for ref in det_refs:
+                    try:
+                        batch = await self.query_agent.execute(
+                            ref,
+                            spec_guid=context.get("spec_guid"),
+                            org_id=context.get("org_id"),
+                            domain="elec",
+                            limit=3,
+                            target_doc=target_doc,
+                            strict_target_doc=False,
+                        )
+                        if batch:
+                            det_rag_batches.append(batch)
+                            logging.info(
+                                "[ElecWorkflow] 확정적 위반 RAG 보완 ref=%r chunks=%d",
+                                ref, len(batch),
+                            )
+                    except Exception as exc:
+                        logging.warning(
+                            "[ElecWorkflow] 확정적 위반 RAG 조회 실패 ref=%r err=%s", ref, exc
+                        )
+                if det_rag_batches:
+                    rag_results = _merge_rag_results([rag_results, *det_rag_batches])
 
             selected_handles = {str(x) for x in (context.get("active_object_ids") or []) if x}
             if selected_handles and target_id != "ALL":
@@ -615,11 +691,13 @@ class ElecWorkflowHandler(BaseWorkflowHandler):
             # ─────────────────────────────────────────────────────────────────
 
             # 6. 리포트
+            await _wf_progress("elec_review_report", f"검토 리포트 생성 중 (위반 {len(high_conf)}건)...")
             report = self.report_agent.generate(
                 high_conf, drawing_id=context.get("current_drawing_id", "")
             )
 
             # 7. 수정안
+            await _wf_progress("elec_review_revision", "수정안 계산 중...")
             current_layout = {
                 (el.get("id") or el.get("handle") or ""): el.get("position", {})
                 for el in elements
