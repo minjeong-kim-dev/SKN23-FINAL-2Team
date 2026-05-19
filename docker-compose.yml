@@ -5,6 +5,9 @@
 #   1) .env.ec2 값 설정
 #   2) python scripts/download_models.py  → BGE-M3 + Qwen3-Reranker 로컬 다운로드
 #   3) docker compose --env-file .env.ec2 up -d
+#      - 기본값은 RDS(PostgreSQL)를 사용
+#      - 로컬 pgvector 컨테이너가 필요하면:
+#        DB_HOST=db docker compose --env-file .env.ec2 --profile local-db up -d
 #
 # GPU EC2 (g4dn/p3) 배포:
 #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
@@ -24,6 +27,7 @@ volumes:
 services:
   # ── 1. RAG 지식 저장소 DB (pgvector) ────────────────────────────────────────
   db:
+    profiles: ["local-db"]
     image: pgvector/pgvector:pg16
     container_name: db_container
     restart: unless-stopped
@@ -72,8 +76,6 @@ services:
     restart: unless-stopped
     networks: [backend_net]
     depends_on:
-      db:
-        condition: service_healthy
       redis_cache:
         condition: service_healthy
     env_file:
@@ -86,8 +88,8 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://15.164.110.240:5173}
       AUTH_SECURITY_ENABLED: ${AUTH_SECURITY_ENABLED:-true}
       # DB
-      DB_HOST:     db
-      DB_PORT:     "5432"
+      DB_HOST:     ${DB_HOST}
+      DB_PORT:     ${DB_PORT:-5432}
       DB_NAME:     ${DB_NAME}
       DB_USER:     ${DB_USER}
       DB_PASSWORD: ${DB_PASSWORD}
