@@ -139,3 +139,9 @@ build_output/
 
 codebase-mentor/SKILL.md
 codebase-mentor.skill
+
+# 로컬 백업 폴더 및 메모 파일
+fire_*/
+commits.txt
+md_files.txt
+my_code_changes.txt
